@@ -29,11 +29,13 @@ jobs:
       - name: SQL scripts parse, and the installer runs them all
         shell: pwsh
         run: ./tests/Test-SqlSyntax.ps1
-      - name: The database for real, on SQL Server LocalDB (install, merge, shred, search, purge)
+      # LocalDB refuses encrypted connections, and every script here asks for one: a real instance instead.
+      - name: Install SQL Server Express
         shell: pwsh
-        run: |
-          sqllocaldb start MSSQLLocalDB
-          ./tests/Test-SqlIntegration.ps1 -SqlServer '(localdb)\MSSQLLocalDB' -TrustServerCertificate
+        run: choco install sql-server-express -y --no-progress
+      - name: The database for real (install, merge, shred, search, purge)
+        shell: pwsh
+        run: ./tests/Test-SqlIntegration.ps1 -SqlServer 'localhost\SQLEXPRESS' -TrustServerCertificate
       - name: PSScriptAnalyzer
         shell: pwsh
         run: |
