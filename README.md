@@ -6,6 +6,9 @@ Server, keeps them for **180 days** (six months, as long as Purview itself keeps
 
 - **The raw record is kept.** Every record's full JSON is stored as Purview returned it, compressed, beside the
   columns the search uses.
+- **Every element is a column.** Each source has a shredded table (`shred.SharePoint`, `shred.PowerBI` ...) with
+  one column for every top-level element of its records' JSON. When a load brings an element not seen before,
+  its column is added before that load is merged. Any element can be searched by name.
 - **Nothing is stored twice.** One row per Purview record id, enforced by the merge and by a unique index.
 - **180 days, then gone.** One setting (`RetentionDays`) decides what the load accepts, what the purge deletes and
   what a search can return. Retention is counted from the time of the event, in UTC.
@@ -25,12 +28,14 @@ It is built on the framework of [copilot-audit-backfill](https://github.com/Jose
 | `tools/Install-AuditSearchJobServer.ps1` | Stores the sign-in settings and registers the scheduled task |
 | `web/AuditSearch/` | The search site: ASP.NET Core Razor Pages (`.cshtml`) on IIS, Windows sign-in |
 | `web/Install-AuditSearchSite.ps1` | Installs or updates the site on IIS |
+| `tools/Set-AuditSearchSource.ps1` | Lists the sources; adds or changes one |
 | `tests/`, `web/AuditSearch.Tests/` | Tests |
-| `docs/` | [Deployment](docs/DEPLOYMENT.md), [operations](docs/OPERATIONS.md), [decisions](docs/DECISIONS.md) |
+| `docs/` | [Deployment](docs/DEPLOYMENT.md), [what is retrieved and how to add to it](docs/SOURCES.md), [operations](docs/OPERATIONS.md), [decisions](docs/DECISIONS.md) |
 
 ## The sources
 
 Each source is one row of `audit.Source` and one audit-search filter. Turn one off in **Admin > Sources**.
+[docs/SOURCES.md](docs/SOURCES.md) lists the interactions each one holds and how to add a workload.
 
 | Source | Search filter | Kept |
 |---|---|---|
@@ -74,6 +79,6 @@ tenant with hundreds of millions of records is loaded over days without one unbo
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) has the sizing and how long the first load takes.
 
 Version 1.0.0 has not been installed anywhere. The engine, the site's rules and the installers' decisions are
-tested; the SQL scripts are checked for syntax only and have not run on a SQL Server; nothing has run against a
-live tenant or IIS. [CHANGELOG.md](CHANGELOG.md) lists what was checked and what was not, under "Known limits".
+tested, and the database is installed and exercised on SQL Server Express in CI on every push. Nothing has run
+against a live tenant or IIS, and nothing has been measured at volume. [CHANGELOG.md](CHANGELOG.md) lists what was checked and what was not, under "Known limits".
 Read it before the first install.

@@ -26,6 +26,9 @@ jobs:
       - name: Site installer decisions
         shell: pwsh
         run: ./tests/Test-SiteInstaller.ps1
+      - name: Source tool rules
+        shell: pwsh
+        run: ./tests/Test-SourceTool.ps1
       - name: SQL scripts parse, and the installer runs them all
         shell: pwsh
         run: ./tests/Test-SqlSyntax.ps1

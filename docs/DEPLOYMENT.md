@@ -23,7 +23,7 @@ of the load (Admin > Health shows the records held by each source) before you fi
 | | 100 million records | 300 million | 500 million |
 |---|---|---|---|
 | A day, over 180 days | 0.6 million | 1.7 million | 2.8 million |
-| Data file, at about 1 KB a record with its six indexes | 100 GB | 300 GB | 500 GB |
+| Data file, at about 2 KB a record: the record, its six indexes and its shredded row | 200 GB | 600 GB | 1,000 GB |
 | Audit searches for the first load, at about 600,000 records each | 170 | 500 | 850 |
 | First load at 100 searches a day (the default) | 2 days | 5 days | 9 days |
 | First load at 180 searches a day | 1 day | 3 days | 5 days |
@@ -74,7 +74,7 @@ logins:
 ./Install-AuditSearch.ps1 -SqlServer sql01 -ServiceAccount 'CONTOSO\svc-auditsearch$' -WebAppAccount 'CONTOSO\svc-auditweb$'
 ```
 
-It creates `PurviewAuditSearch` (SIMPLE recovery), runs the four scripts in `sql\`, stores `RetentionDays` (180)
+It creates `PurviewAuditSearch` (SIMPLE recovery), runs the five scripts in `sql\`, stores `RetentionDays` (180)
 and `ReportingTimeZone` (UTC), makes the load's account owner of the data and adds the site's account to
 `AuditSearchWebApp`.
 
@@ -125,8 +125,20 @@ This version has not run against a live tenant. Four things about Microsoft's da
    know is in someone's OneDrive: it must not be found.
 3. **Search each source** for the last day and open one record. Check that Item and Location are filled. Where
    they are empty, the raw JSON on the record page shows the field name to add to `audit.fnShredAuditRecord`.
+   Then open **Admin > Fields**: each source lists the elements found in its records, each with a column. A red
+   notice there means some elements got no column; it says why.
 4. **Compare one hour** of one source with the same search in the Purview portal. The counts should match, less
    what the exclusion rules left out.
+
+### Before the first install: run the database test
+
+`tests/Test-SqlIntegration.ps1` installs into a scratch database on a SQL Server you name, merges two small loads
+and checks the merge, the shredding, the search and the purge, then drops the database. Run it against your own
+server's version and collation before the real install:
+
+```powershell
+./tests/Test-SqlIntegration.ps1 -SqlServer sql01
+```
 
 ## 4. The site
 

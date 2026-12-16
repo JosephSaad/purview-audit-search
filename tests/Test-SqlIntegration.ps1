@@ -5,9 +5,8 @@
     and checks what the merge, the shredding, the search and the purge did.
 
 .DESCRIPTION
-    This is the test the SQL scripts have not had: as shipped in 1.0.0 it had never been run, because the machine
-    it was written on had no SQL Server. Run it before the first install, on any SQL Server 2017 or later you can
-    create a database on. It creates a database named AuditSearchTest_<random>, and drops it at the end unless
+    CI runs it on SQL Server Express on every push. Run it yourself before the first install, against your own
+    server's version and collation, on any SQL Server 2017 or later you can create a database on. It creates a database named AuditSearchTest_<random>, and drops it at the end unless
     -Keep is given. It touches nothing else and calls nothing outside the server.
 
     It checks: no record stored twice; OneDrive and the excluded accounts left out and counted; every JSON element
@@ -92,7 +91,8 @@ try {
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(Records), 0) FROM audit.LoadExclusion WHERE Reason LIKE N'Service: OneDrive%'") -eq 1) 'the OneDrive record is counted as left out'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(Records), 0) FROM audit.LoadExclusion WHERE Reason LIKE N'Rule %app@sharepoint%'") -eq 1) 'the app@sharepoint record is counted under its rule'
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2) 'each stored record has one shredded row'
-    $cols = @(Invoke-TestSql -Sql "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint')" | ForEach-Object { [string] $_.name })
+    $colRows = Invoke-TestSql -Sql "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint')"
+    $cols = @(foreach ($row in $colRows) { [string] $row.name })
     foreach ($c in 'Workload', 'SiteUrl', 'ClientIP', 'UserId', 'SourceFileName', 'AppAccessContext', 'Custom_Field') {
         Check ($cols -contains $c) "the element behind [$c] is a column"
     }
@@ -147,6 +147,16 @@ try {
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'r1'") -eq 0) 'the purge deleted the record past retention'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId = 'r1'") -eq 0) 'and its shredded row'
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2) 'and nothing else'
+
+    # ---- The source tool ------------------------------------------------------------------------------
+    $tool = Join-Path $root 'tools' 'Set-AuditSearchSource.ps1'
+    & $tool @installArgs -SourceKey Teams -DisplayName 'Microsoft Teams' -Services MicrosoftTeams
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT CONCAT(DisplayName, N'|', Services, N'|', Enabled) FROM audit.Source WHERE SourceKey = 'Teams'") -eq 'Microsoft Teams|MicrosoftTeams|1') 'the source tool adds a source'
+    & $tool @installArgs -SourceKey Teams -Disable
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT CONCAT(DisplayName, N'|', Services, N'|', Enabled) FROM audit.Source WHERE SourceKey = 'Teams'") -eq 'Microsoft Teams|MicrosoftTeams|0') 'and changes one, keeping what it is not given'
+    $refused = $false
+    try { & $tool @installArgs -SourceKey Teams -Services '' } catch { $refused = $true }
+    Check ($refused -and [string] (Invoke-TestSql -Scalar -Sql "SELECT Services FROM audit.Source WHERE SourceKey = 'Teams'") -eq 'MicrosoftTeams') 'and refuses to leave one with no filter'
 
     # ---- Again ------------------------------------------------------------------------------------
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs

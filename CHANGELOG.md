@@ -15,6 +15,18 @@ The first version. It has not been installed anywhere: read "Known limits" befor
   created once and are yours to edit from then on. A re-install does not bring back a rule you removed.
 - **Stores the raw record.** Each record's JSON is kept whole, compressed, and shown on the record page and in
   the export.
+- **Shreds every element into a column, and adds columns by themselves.** Each source has a table in the schema
+  `shred` with one row a record and one column for every top-level element of the JSON. Before a load is merged,
+  every element name in it is read; one the source has not carried before is added to `audit.ShredField` and its
+  column to the table. The record and its shredded row are stored in one transaction. An object or list is kept
+  as JSON text in its column. Names that would collide (`Workload` and `workload`) get `_2`. A source stops at
+  400 columns; what is past that, or has a name that cannot be used, is listed in Admin > Fields and stays in
+  the raw record. The purge deletes shredded rows with their records.
+- **Search by any element.** The search form takes a field name and a value, for one source at a time. Admin >
+  Fields lists every element, its column and when it was first seen.
+- **A command to add or change a source.** `tools/Set-AuditSearchSource.ps1` lists what is retrieved, adds a
+  workload, and changes a source's filter, keeping what it is not given and refusing a source the load could not
+  search. `docs/SOURCES.md` lists the interactions each source holds.
 - **Stores no record twice.** The merge skips a record id already stored, and a unique index refuses a duplicate
   whatever writes it. Each run re-reads the last 24 hours, so most of what it downloads is already there; Admin >
   Health shows how many were added and how many were already loaded.
@@ -53,27 +65,32 @@ and license endpoints, which nothing here calls.
 
 ### Checked
 
-On macOS, PowerShell 7.6.5, .NET 10 SDK, with no SQL Server:
+On macOS (PowerShell 7.6.5, .NET 10 SDK) and in CI on Windows Server with SQL Server Express:
 
 | Check | Result |
 |---|---|
 | `tests/Test-Engine.ps1`: the engine against a mock audit API. 36,000 records by service filter and by record type, none missing or duplicated; a run stopped part-way and resumed; raw JSON round-trips through the compression; earlier searches counted against the allowance; the load's range and filter rules; a 180-day, 540-million-record first load walked as the loader cuts it, every hour covered with no gap in 109 loads (the arithmetic only, with no records) | 59 checks passed |
-| `web/AuditSearch.Tests`: 27 tests of the access rules, the CSV formula guard, the reporting time zone and the search criteria | Passed |
+| `web/AuditSearch.Tests`: 29 tests of the access rules, the CSV formula guard, the reporting time zone and the search criteria | Passed |
 | `tests/Test-SiteInstaller.ps1`: 19 checks that a re-run of the site installer keeps what it is not given | Passed |
-| `tests/Test-SqlSyntax.ps1`: the four SQL scripts parse with Microsoft's T-SQL parser (SQL Server 2022 grammar); the installer runs every script in `sql\` | Passed |
+| `tests/Test-SourceTool.ps1`: 11 checks of the source tool's rules | Passed |
+| `tests/Test-SqlSyntax.ps1`: the five SQL scripts parse with Microsoft's T-SQL parser (SQL Server 2022 grammar); the installer runs every script in `sql\` | Passed |
+| `tests/Test-SqlIntegration.ps1`, in CI on SQL Server Express: the database installer creates and upgrades a real database; two small loads merged; no record stored twice; OneDrive and `app@sharepoint` left out and counted; every element a column; a new element in the second load added as a column; an object kept as JSON; a name differing only by case given its own column; search by item and by shredded field; the purge of records and their shredded rows; the source tool; the installer and the merge run again. About ten records in all | 40 checks passed |
 | The site builds with warnings as errors | 0 warnings |
 | PSScriptAnalyzer over every script, with the repository's settings | 0 findings |
 
 ### Known limits
 
+**The database has run, on ten records.** The integration test proves the SQL is correct on SQL Server Express
+with its default collation. It says nothing about speed, or about a case-sensitive or non-Latin collation: run
+`tests/Test-SqlIntegration.ps1` against your own server before the first install.
+
 **Not run at all.** None of these has executed once. Expect to fix things at the first install.
 
-- The SQL scripts on a SQL Server. They parse; no table has been created and no procedure has run. The merge
-  (`audit.usp_MergeAuditSearchLoad`), the purge and the search procedure, including its dynamic SQL, are untested.
-  There is no SQL integration test yet; it is the first thing to add once a SQL Server is at hand.
 - The loader's own path from download to merge (`Invoke-AuditSearchLoad.ps1` beyond its pure functions), and
-  `Invoke-AuditSearchPipeline.ps1`.
-- The three installers. They are Windows-only and were only parsed and linted here.
+  `Invoke-AuditSearchPipeline.ps1`: the engine is tested against a mock and the merge against a real database,
+  but the two have not run joined together.
+- The job-server and site installers. They are Windows-only and were only parsed and linted. The database
+  installer has run, in CI.
 - The site in a browser, on IIS, with Windows sign-in. It compiles; no page has been opened.
 - Anything against a live tenant.
 
@@ -96,8 +113,17 @@ producing more than about 60 million records a day outruns the default allowance
 **Admin > Health counts every record.** Its records-held column reads a whole index: seconds at 10 million
 records, possibly a minute or more at 500 million. It is the one page not designed for that size.
 
-**The purge deletes in batches from one table.** There is no partitioning. At 3 million records a day that is
-about 150 batches each run.
+**The purge deletes in batches.** There is no partitioning. At 3 million records a day that is about 150 batches
+each run for the records, and as many again for the shredded rows.
+
+**Shredding costs time and space that have not been measured.** Each load's JSON is read three times at the merge:
+once for the fixed columns, once to list its element names, once to shred it. The shredded tables roughly double
+the database. No shredded column is indexed, so a search by field reads every record the other filters leave.
+
+**Shredding goes one level deep.** An object or list inside a record is one column of JSON text.
+
+**Records loaded before an element was listed as over the limit or skipped are not re-shredded** if the limit is
+raised later, and there is no command to rebuild the shredded tables from the raw records.
 
 **While a load waits on its allowance, the purge waits behind it.** Records past retention are hidden from search
 at once but can stay in the database until the run reaches its purge step: up to 20 hours, when the scheduled

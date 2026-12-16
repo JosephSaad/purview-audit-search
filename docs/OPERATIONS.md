@@ -20,10 +20,11 @@ for most services and up to 24 hours for some.
 
 | Page | Who | What |
 |---|---|---|
-| Search | Searcher, Admin | Filter by time, source, operation, user, item, location, client IP, record id, or text anywhere in the object. A filter matches the whole value; end it with `*` to match what starts with it. Export to CSV. |
+| Search | Searcher, Admin | Filter by time, source, operation, user, item, location, client IP, record id, text anywhere in the object, or any element of the record's JSON by name (choose its source first). A filter matches the whole value; end it with `*` to match what starts with it. Export to CSV. |
 | Record | Searcher, Admin | One record: its fields and its raw JSON |
 | Admin > Health | Admin | Each source's last load and position, rows per source, what was left out and why, the last runs and purges |
 | Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; the reporting time zone |
+| Admin > Fields | Admin | Every element found in each source's JSON, the column it has in the source's shredded table, and when it was first seen |
 | Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group |
 | Admin > Log | Admin | Who searched for what, opened which record, exported how many rows, and who was refused |
 
@@ -42,6 +43,9 @@ A CSV export holds at most 50,000 rows (10,000 with the raw JSON) and says so wh
 | Give someone access | Admin > Access. Grant an AD group where you can: leavers lose access when they leave the group. |
 | Remove someone's access | Admin > Access > Revoke. It takes effect at their next click. |
 | Change retention | Admin > Sources. Shortening it hides the older records from search at once; the next run deletes them. Lengthening it does not bring back what was deleted: the load carries on from where each source's data ends. |
+| See what is retrieved | `./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -List`, or Admin > Sources. [SOURCES.md](SOURCES.md) describes each |
+| Add a workload, or change what a source asks for | `tools\Set-AuditSearchSource.ps1`: examples in [SOURCES.md](SOURCES.md) |
+| Allow a source more than 400 columns | Not from the site in this version: the setting `MaxShredColumns` in `audit.PipelineSetting`, 1,000 at most. Elements already listed as over the limit stay so |
 | Stop loading a source | Admin > Sources > turn it off. Its records stay until they age out. |
 | Leave an account's records out | Admin > Sources > add an exclusion rule. It applies to records loaded from then on; records already stored stay until they age out. |
 | Change the load's schedule or limits | Run `tools\Install-AuditSearchJobServer.ps1` again with `-EveryHours`, `-LookbackHours`, `-MaxSubmissionsPer24h` or `-MaxRunHours` |
@@ -75,6 +79,18 @@ returns records for that filter in the portal.
 
 **The site answers 503.** It could not write its access log, so it showed nothing. Check that SQL Server is up
 and that the site's account is in `AuditSearchWebApp` (run `Install-AuditSearch.ps1 -WebAppAccount` again).
+
+**A new element appeared in the records.** Nothing to do. The load that first meets it adds its column and says
+so in its log ("1 new element(s) in this load, each now a column of shred.SharePoint: ..."). Admin > Fields
+shows it with the date. Records loaded before it have NULL in that column, which is true: they did not carry it.
+
+**Admin > Fields shows a red notice.** Some elements got no column. "Over the limit": the source reached 400
+columns, usually because a record type uses ids as element names. "Skipped": the name holds a quote, a backslash
+or a control character, or is longer than 128 characters. Both stay in each record's raw JSON.
+
+**Reading the shredded tables from Power BI or SQL.** `shred.<SourceKey>` joins to `audit.AuditRecord` on
+`CreatedUtc` and `RecordId`. Every column is text; an object or list is JSON text for `JSON_VALUE` and
+`OPENJSON`. The site's own account cannot read them: give a reporting account `SELECT` on the schema `shred`.
 
 **A search times out.** A search may run 60 seconds. Narrow the time range, or use a filter that starts a value
 (`report*`) in place of text anywhere in the object, which reads every record in the range.

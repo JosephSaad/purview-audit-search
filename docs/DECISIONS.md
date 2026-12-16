@@ -17,6 +17,20 @@ What was decided, by whom, and what it changes. A decision is changed here first
 |---|---|---|
 | 5 | **Get all data for the last 6 months; there may be hundreds of millions of records.** This replaces the 30 days first asked for. | `RetentionDays` defaults to 180, which is also the longest Purview keeps these records, so the store holds everything Purview has. The first load is cut into loads of about 5 million records, oldest first, one a source in turn. Sizing and the first load's duration are in DEPLOYMENT.md. |
 
+| 6 | **Shred the JSON, and add columns by themselves when a record carries an element the shredded tables do not have.** | One shredded table a source (`shred.<SourceKey>`), one column an element, listed in `audit.ShredField`. A load's new elements become columns before it is merged. |
+
+Assumed in building number 6, not asked:
+
+- **Top-level elements only.** An element that is an object or a list is one column holding JSON text, not a
+  column for each thing inside it. Going deeper multiplies the columns and has no natural end.
+- **One table a source**, not one wide table: SharePoint and Power BI records share few elements.
+- **Every column is text** (`NVARCHAR(MAX)`). An element's type can differ between records, and a column's type
+  cannot be changed cheaply once hundreds of millions of rows have it.
+- **400 columns a source at most** (`MaxShredColumns`, never more than 1,000, which is near SQL Server's own
+  limit). Elements past that stay in the raw record and are listed as over the limit in Admin > Fields.
+- **Columns are never dropped or renamed.**
+- **No shredded column is indexed.** A search by field reads every record the other filters leave.
+
 ## Assumed, not asked
 
 Each of these was chosen to keep the build moving. Say so if one is wrong; each is one place in the code.
