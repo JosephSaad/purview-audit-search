@@ -74,7 +74,7 @@ On macOS (PowerShell 7.6.5, .NET 10 SDK) and in CI on Windows Server with SQL Se
 | `tests/Test-SiteInstaller.ps1`: 19 checks that a re-run of the site installer keeps what it is not given | Passed |
 | `tests/Test-SourceTool.ps1`: 11 checks of the source tool's rules | Passed |
 | `tests/Test-SqlSyntax.ps1`: the five SQL scripts parse with Microsoft's T-SQL parser (SQL Server 2022 grammar); the installer runs every script in `sql\` | Passed |
-| `tests/Test-SqlIntegration.ps1`, in CI on SQL Server Express: the database installer creates and upgrades a real database; two small loads merged; no record stored twice; OneDrive and `app@sharepoint` left out and counted; every element a column; a new element in the second load added as a column; an object kept as JSON; a name differing only by case given its own column; search by item and by shredded field; the purge of records and their shredded rows; the source tool; the installer and the merge run again. About ten records in all | 40 checks passed |
+| `tests/Test-SqlIntegration.ps1`, in CI on SQL Server Express: the database installer creates and upgrades a real database; two small loads merged; no record stored twice; OneDrive and `app@sharepoint` left out and counted; every element a column; a new element in the second load added as a column; an object kept as JSON; a name differing only by case given its own column; search by item and by shredded field; the purge of records and their shredded rows; the source tool; the installer and the merge run again. About ten records in all | 42 checks passed |
 | The site builds with warnings as errors | 0 warnings |
 | PSScriptAnalyzer over every script, with the repository's settings | 0 findings |
 
