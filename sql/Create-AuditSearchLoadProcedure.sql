@@ -18,8 +18,16 @@
          a lookback again, because Purview can deliver a record hours after the
          event; those are counted, never stored twice. The unique index on
          RecordId is the guarantee behind this step.
-      5. Appends the rest, records the load's figures and its searches, all in
-         one transaction, then empties the window and stage tables.
+      5. Appends the rest, shreds each appended record's JSON into its
+         source's table (shred.<source>, audit.usp_ShredCandidates), records
+         the load's figures and its searches, all in one transaction, then
+         empties the window and stage tables.
+
+    Before the transaction it runs audit.usp_DiscoverShredField: an element
+    of the JSON this source has not carried before becomes a column of the
+    source's shredded table first, so step 5 never meets one it has no column
+    for. A column is added outside the transaction because adding one takes
+    the table for an instant, and the merge's transaction can last minutes.
 
     Re-runnable: with nothing waiting it says so and returns. One merge at a
     time: steps 1 to 5 hold a transaction-owned application lock, taken before
@@ -37,6 +45,17 @@ BEGIN
 
     DECLARE @msg NVARCHAR(800), @loadId INT, @source VARCHAR(32), @start DATETIME2(0), @end DATETIME2(0),
             @downloaded DATETIME2(0), @lock INT, @required VARCHAR(128);
+
+    /* ---- 0. New JSON elements become columns, before the transaction ------- */
+    /* One run at a time is the run lock's job (AuditSearch.Run), so the load found here is the load merged below.
+       Were it not, the worst case is an element listed and never used. */
+    DECLARE @preLoad INT, @preSource VARCHAR(32);
+    SELECT TOP (1) @preLoad = LoadId, @preSource = CASE WHEN DownloadedUtc IS NOT NULL THEN SourceKey END
+    FROM audit.Load
+    WHERE MergedUtc IS NULL
+    ORDER BY LoadId;
+    IF @preSource IS NOT NULL
+        EXEC audit.usp_DiscoverShredField @SourceKey = @preSource, @LoadId = @preLoad;
 
     BEGIN TRANSACTION;
     EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
@@ -209,6 +228,9 @@ BEGIN
            c.UserPrincipalName, c.ObjectId, c.ClientIp, c.AdministrativeUnits, c.ItemName, c.Location, c.ResultStatus,
            c.AuditDataGz, @loadId
     FROM #cand AS c;
+
+    /* The same records, every element a column. In this transaction: a record and its shredded row arrive together. */
+    EXEC audit.usp_ShredCandidates @SourceKey = @source;
 
     DELETE FROM audit.LoadExclusion WHERE LoadId = @loadId;
     INSERT INTO audit.LoadExclusion (LoadId, Reason, Records)

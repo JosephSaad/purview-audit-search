@@ -67,6 +67,13 @@ GO
     the object id, which reads every record in the date range that the other
     filters leave, so it is slow alone over many days.
 
+    @Field and @FieldValue search one shredded element of one source
+    (audit.ShredField, shred.<source>): @Field is the element's name as the
+    JSON writes it, and needs @SourceKey. The column's name is read from
+    audit.ShredField, never taken from the caller. An element the source
+    does not have as a column matches nothing. No shredded column is
+    indexed, so this too reads every record the other filters leave.
+
     Returns one page of rows, newest first, and one row of counts. The count
     stops at @CountCap + 1: counting forty million matches to show "page 1"
     costs more than the page. @IncludeRaw adds the record's JSON (the export
@@ -87,6 +94,8 @@ CREATE OR ALTER PROCEDURE app.usp_SearchAuditRecords
     @ObjectContains NVARCHAR(400)   = NULL,
     @ClientIp       NVARCHAR(128)   = NULL,
     @RecordId       VARCHAR(64)     = NULL,
+    @Field          NVARCHAR(256)   = NULL,
+    @FieldValue     NVARCHAR(400)   = NULL,
     @Page           INT             = 1,
     @PageSize       INT             = 50,
     @CountCap       INT             = 10000,
@@ -139,6 +148,31 @@ BEGIN
         SET @where += N' AND a.ObjectId LIKE @pObject ESCAPE N''\''';
     END;
 
+    DECLARE @pField NVARCHAR(900) = NULL;
+    IF NULLIF(LTRIM(RTRIM(@Field)), N'') IS NOT NULL AND NULLIF(LTRIM(RTRIM(@FieldValue)), N'') IS NOT NULL
+    BEGIN
+        DECLARE @shredColumn SYSNAME = NULL, @shredSource VARCHAR(32) = NULL, @fv NVARCHAR(400) = LTRIM(RTRIM(@FieldValue));
+        SELECT @shredColumn = f.ColumnName, @shredSource = f.SourceKey
+        FROM audit.ShredField AS f
+        WHERE f.SourceKey = @SourceKey AND f.JsonKey = LTRIM(RTRIM(@Field)) AND f.Status = 'Column'
+          AND EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = OBJECT_ID(N'shred.' + QUOTENAME(f.SourceKey)) AND c.name = f.ColumnName);
+
+        IF @shredColumn IS NULL
+            SET @where += N' AND 1 = 0';     -- no such element in that source: nothing matches
+        ELSE IF RIGHT(@fv, 1) = N'*'
+        BEGIN
+            SET @pField = REPLACE(REPLACE(REPLACE(REPLACE(LEFT(@fv, LEN(@fv) - 1), N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%';
+            SET @where += N' AND EXISTS (SELECT 1 FROM shred.' + QUOTENAME(@shredSource) + N' AS x WHERE x.CreatedUtc = a.CreatedUtc AND x.RecordId = a.RecordId AND x.'
+                        + QUOTENAME(@shredColumn) + N' LIKE @pField ESCAPE N''\'')';
+        END
+        ELSE
+        BEGIN
+            SET @pField = @fv;
+            SET @where += N' AND EXISTS (SELECT 1 FROM shred.' + QUOTENAME(@shredSource) + N' AS x WHERE x.CreatedUtc = a.CreatedUtc AND x.RecordId = a.RecordId AND x.'
+                        + QUOTENAME(@shredColumn) + N' = @pField)';
+        END;
+    END;
+
     DECLARE @sql NVARCHAR(MAX) = N'
 SELECT a.CreatedUtc, a.RecordId, a.SourceKey, a.RecordType, a.Operation, a.Service, a.UserId, a.UserType, a.ItemName, a.Location,
        a.ObjectId, a.ClientIp, a.ResultStatus'
@@ -156,9 +190,9 @@ OPTION (RECOMPILE);';
     EXEC sys.sp_executesql @sql,
         N'@FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32), @RecordId VARCHAR(64), @pOperation NVARCHAR(300),
           @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp NVARCHAR(300), @pObject NVARCHAR(900),
-          @Page INT, @PageSize INT, @CountCap INT',
+          @pField NVARCHAR(900), @Page INT, @PageSize INT, @CountCap INT',
         @FromUtc, @ToUtc, @SourceKey, @RecordId, @pOperation, @pUserId, @pItemName, @pLocation, @pClientIp, @pObject,
-        @Page, @PageSize, @CountCap;
+        @pField, @Page, @PageSize, @CountCap;
 END;
 GO
 
@@ -243,4 +277,5 @@ GRANT SELECT ON audit.PipelineRun TO AuditSearchWebApp;
 GRANT SELECT ON audit.PipelineRunStep TO AuditSearchWebApp;
 GRANT SELECT ON audit.PurgeRun TO AuditSearchWebApp;
 GRANT SELECT ON audit.SearchSubmission TO AuditSearchWebApp;
+GRANT SELECT ON audit.ShredField TO AuditSearchWebApp;           -- the list of elements; the shredded tables themselves are not granted
 GO

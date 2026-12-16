@@ -171,3 +171,29 @@ public class SearchCriteriaTests
         Assert.Equal("", SearchService.Pretty(null));
     }
 }
+
+public class FieldCriteriaTests
+{
+    [Fact]
+    public void A_field_search_is_normalized_described_and_repeated()
+    {
+        var c = new SearchCriteria { Source = "SharePoint", Field = " UserAgent ", FieldValue = " Mozilla* " }.Normalized();
+        Assert.Equal("UserAgent", c.Field);
+        Assert.Equal("Mozilla*", c.FieldValue);
+        var json = c.Describe(new DateTime(2026, 12, 1), new DateTime(2026, 12, 2));
+        Assert.Contains("\"field\":\"UserAgent\"", json);
+        Assert.Contains("\"fieldValue\":\"Mozilla*\"", json);
+        var v = c.RouteValues();
+        Assert.Equal("UserAgent", v["Field"]);
+        Assert.Equal("Mozilla*", v["FieldValue"]);
+    }
+
+    [Fact]
+    public void A_search_without_a_field_does_not_mention_one()
+    {
+        var c = new SearchCriteria { User = "avery@contoso.com" }.Normalized();
+        Assert.Null(c.Field);
+        Assert.DoesNotContain("field", c.Describe(new DateTime(2026, 12, 1), new DateTime(2026, 12, 2)));
+        Assert.False(c.RouteValues().ContainsKey("Field"));
+    }
+}

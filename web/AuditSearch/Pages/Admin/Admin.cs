@@ -195,3 +195,17 @@ public sealed class LogModel(AdminData admin) : AdminPage
         await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Log", $"viewed{(Account is null ? "" : $", user {Account}")}{(Action is null ? "" : $", action {Action}")}");
     }
 }
+
+/// <summary>Every element of the records' JSON, by source, and the column each has in the source's shredded table.</summary>
+public sealed class FieldsModel(AdminData admin) : AdminPage
+{
+    public List<ShredFieldRow> Fields { get; private set; } = [];
+    public string MaxColumns { get; private set; } = "400";
+
+    public async Task OnGetAsync()
+    {
+        Fields = await admin.ShredFieldsAsync();
+        MaxColumns = await admin.SettingAsync("MaxShredColumns", "400");
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Fields", "viewed");
+    }
+}

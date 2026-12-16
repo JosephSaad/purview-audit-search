@@ -56,6 +56,28 @@ BEGIN
         UPDATE audit.PurgeRun SET RecordsDeleted = @deleted WHERE PurgeId = @purgeId;   -- a stopped purge shows how far it got
     END;
 
+    /* The shredded rows of the same records, table by table. After the records, so a purge stopped part-way leaves
+       shredded rows without a record (which no search can reach: every search starts from the record) and never
+       a record that claims fields it has lost. */
+    DECLARE @shredTable NVARCHAR(300), @shredSql NVARCHAR(MAX), @shredDeleted BIGINT = 0;
+    DECLARE shredTables CURSOR LOCAL FAST_FORWARD FOR
+        SELECT N'shred.' + QUOTENAME(t.name) FROM sys.tables AS t WHERE t.schema_id = SCHEMA_ID(N'shred') ORDER BY t.name;
+    OPEN shredTables;
+    FETCH NEXT FROM shredTables INTO @shredTable;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @shredSql = N'DELETE TOP (@BatchRows) FROM ' + @shredTable + N' WHERE CreatedUtc < @cutoff OPTION (RECOMPILE); SET @n = @@ROWCOUNT;';
+        SET @n = 1;
+        WHILE @n > 0
+        BEGIN
+            EXEC sys.sp_executesql @shredSql, N'@BatchRows INT, @cutoff DATETIME2(0), @n INT OUTPUT', @BatchRows, @cutoff, @n OUTPUT;
+            SET @shredDeleted += @n;
+        END;
+        FETCH NEXT FROM shredTables INTO @shredTable;
+    END;
+    CLOSE shredTables;
+    DEALLOCATE shredTables;
+
     DELETE x FROM audit.LoadExclusion AS x
     JOIN audit.Load AS l ON l.LoadId = x.LoadId
     WHERE l.MergedUtc < DATEADD(DAY, -90, SYSUTCDATETIME());

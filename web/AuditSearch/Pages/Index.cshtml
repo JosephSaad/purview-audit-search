@@ -33,12 +33,24 @@
         <label>Object contains <input name="ObjectContains" value="@q.ObjectContains" placeholder="any part of the path" maxlength="400" /></label>
         <label>Client IP <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
         <label>Record id <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
+    </div>
+    <div class="row">
+        <label>Field (any element of the record)
+            <input name="Field" value="@q.Field" list="fields" placeholder="UserAgent" maxlength="256" autocomplete="off" />
+        </label>
+        <datalist id="fields">
+            @foreach (var f in Model.Fields.Select(f => f.JsonKey).Distinct(StringComparer.Ordinal).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                <option value="@f"></option>
+            }
+        </datalist>
+        <label>has the value <input name="FieldValue" value="@q.FieldValue" placeholder="exact, or Mozilla*" maxlength="400" /></label>
         <span class="actions">
             <button type="submit">Search</button>
             <a asp-page="/Index">Clear</a>
         </span>
     </div>
-    <p class="hint">A value matches exactly; end it with * to match what starts with it. "Object contains" reads every record the other filters leave, so pair it with a short date range or another filter.</p>
+    <p class="hint">A value matches exactly; end it with * to match what starts with it. "Object contains" reads every record the other filters leave, so pair it with a short date range or another filter. So does a field: every element of a record's JSON can be searched by name, in one source at a time.</p>
 </form>
 
 @if (Model.Error is not null)

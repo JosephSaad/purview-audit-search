@@ -18,6 +18,8 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
 
     public List<(string SourceKey, string DisplayName)> Sources { get; private set; } = [];
     public SearchResult? Result { get; private set; }
+    /// <summary>The JSON elements that have a column, by source: what the field filter can name.</summary>
+    public List<(string SourceKey, string JsonKey)> Fields { get; private set; } = [];
     public string? Error { get; private set; }
     public int RetentionDays { get; private set; } = 180;
     public int MaxExport => Math.Clamp(options.Value.MaxExportRows, 1, 50000);
@@ -35,6 +37,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
     async Task PrepareAsync()
     {
         Sources = await admin.SourceNamesAsync();
+        Fields = await admin.SearchableFieldsAsync();
         RetentionDays = await admin.RetentionDaysAsync();
         if (P < 1) P = 1;
         /* The form opens on the last 24 hours, in the reporting zone. */
@@ -49,6 +52,22 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
     {
         if (Q.From >= Q.To) { Error = "From must be before To."; return null; }
         if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That source is not one of the sources collected."; return null; }
+        /* A field is an element of one source's records: the same name in two sources is two columns. */
+        var field = string.IsNullOrWhiteSpace(Q.Field) ? null : Q.Field.Trim();
+        var value = string.IsNullOrWhiteSpace(Q.FieldValue) ? null : Q.FieldValue.Trim();
+        if (field is null != value is null) { Error = "To search a field, give both its name and the value to match."; return null; }
+        if (field is not null)
+        {
+            if (string.IsNullOrWhiteSpace(Q.Source)) { Error = "To search a field, choose the source it belongs to: fields are kept per source."; return null; }
+            if (!Fields.Any(f => f.SourceKey == Q.Source && string.Equals(f.JsonKey, field, StringComparison.Ordinal)))
+            {
+                var near = Fields.FirstOrDefault(f => f.SourceKey == Q.Source && string.Equals(f.JsonKey, field, StringComparison.OrdinalIgnoreCase));
+                Error = near.JsonKey is not null
+                    ? $"No record of that source has a field named \"{field}\". Field names match by case: did you mean \"{near.JsonKey}\"?"
+                    : $"No record of that source has a field named \"{field}\". The field list offers the names that exist.";
+                return null;
+            }
+        }
         return (Zone.ToUtc(Q.From!.Value), Zone.ToUtc(Q.To!.Value));
     }
 
@@ -96,7 +115,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
         try { return await search.SearchAsync(Q, range.FromUtc, range.ToUtc, page, size, raw); }
         catch (SearchTimeoutException ex)
         {
-            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the date range, or add a filter that matches exactly or by its start (user, operation, item name, client IP). \"Object contains\" alone reads every record in the range.";
+            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the date range, or add a filter that matches exactly or by its start (user, operation, item name, client IP). \"Object contains\" and the field filter read every record the other filters leave.";
         }
         catch (SqlException)
         {

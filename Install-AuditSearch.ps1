@@ -45,6 +45,7 @@ $ErrorActionPreference = 'Stop'
 # The scripts, in the order they must run. A new script is added here; none is renamed to make room.
 $script:SqlScripts = @(
     'Create-AuditSearchSchema.sql'
+    'Create-AuditSearchShredProcedure.sql'
     'Create-AuditSearchLoadProcedure.sql'
     'Create-AuditSearchPurgeProcedure.sql'
     'Create-AuditSearchAppSchema.sql'

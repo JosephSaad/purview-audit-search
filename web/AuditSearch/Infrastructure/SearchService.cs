@@ -21,6 +21,9 @@ public sealed class SearchCriteria
     public string? ObjectContains { get; set; }
     public string? ClientIp { get; set; }
     public string? RecordId { get; set; }
+    /// <summary>One element of the record's JSON, by its name as the JSON writes it, and the value it must have. Needs Source.</summary>
+    public string? Field { get; set; }
+    public string? FieldValue { get; set; }
 
     static string? Clean(string? s, int max)
     {
@@ -35,7 +38,7 @@ public sealed class SearchCriteria
         From = From, To = To,
         Source = Clean(Source, 32), Operation = Clean(Operation, 128), User = Clean(User, 512), Item = Clean(Item, 400),
         Location = Clean(Location, 1000), ObjectContains = Clean(ObjectContains, 400), ClientIp = Clean(ClientIp, 128),
-        RecordId = Clean(RecordId, 64),
+        RecordId = Clean(RecordId, 64), Field = Clean(Field, 256), FieldValue = Clean(FieldValue, 400),
     };
 
     /// <summary>The filters as one line of JSON, for the access log: what was searched for, not what was found.</summary>
@@ -45,6 +48,7 @@ public sealed class SearchCriteria
         void Add(string k, string? v) { if (v is not null) d[k] = v; }
         Add("source", Source); Add("operation", Operation); Add("user", User); Add("item", Item); Add("location", Location);
         Add("objectContains", ObjectContains); Add("clientIp", ClientIp); Add("recordId", RecordId);
+        Add("field", Field); Add("fieldValue", FieldValue);
         return JsonSerializer.Serialize(d);
     }
 
@@ -57,6 +61,7 @@ public sealed class SearchCriteria
         if (To is { } t) d["To"] = t.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
         Add("Source", Source); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location);
         Add("ObjectContains", ObjectContains); Add("ClientIp", ClientIp); Add("RecordId", RecordId);
+        Add("Field", Field); Add("FieldValue", FieldValue);
         return d;
     }
 }
@@ -139,6 +144,8 @@ public sealed class SearchService(Db db, IOptions<AppOptions> options)
         args.Add("ObjectContains", c.ObjectContains);
         args.Add("ClientIp", c.ClientIp);
         args.Add("RecordId", c.RecordId, DbType.AnsiString, size: 64);
+        args.Add("Field", c.Field);
+        args.Add("FieldValue", c.FieldValue);
         args.Add("Page", Math.Clamp(page, 1, 100000));
         args.Add("PageSize", pageSize);
         args.Add("IncludeRaw", includeRaw);

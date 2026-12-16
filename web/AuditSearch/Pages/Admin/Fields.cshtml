@@ -1,0 +1,44 @@
+@page
+@model AuditSearch.Pages.Admin.FieldsModel
+@{
+    ViewData["Title"] = "Fields";
+    string T(DateTime utc) => Model.Zone.Show(utc);
+    var notColumns = Model.Fields.Count(f => f.Status != "Column");
+}
+<h1>Fields</h1>
+<p class="lede">Every element found in the records' JSON, by source. Each is a column of the source's shredded table, added by the load that first met it. Times are @Model.Zone.Name.</p>
+@if (Model.Fields.Count == 0)
+{
+    <p class="empty">No load has been merged yet, so no field is known.</p>
+}
+else
+{
+    @if (notColumns > 0)
+    {
+        <p class="error" role="alert">@notColumns element(s) have no column and cannot be searched as a field. They are still in each record's raw JSON. "Over the limit" means the source reached @Model.MaxColumns columns (the setting MaxShredColumns); "Skipped" means the name cannot be used.</p>
+    }
+    @foreach (var g in Model.Fields.GroupBy(f => f.SourceKey))
+    {
+        <h2>@g.Key <small>@g.Count(f => f.Status == "Column") columns in shred.@g.Key</small></h2>
+        <div class="tablewrap">
+        <table>
+            <thead><tr><th scope="col">Element in the JSON</th><th scope="col">Column</th><th scope="col">State</th><th scope="col">Holds</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col" class="num">Records downloaded with it</th></tr></thead>
+            <tbody>
+            @foreach (var f in g)
+            {
+                <tr>
+                    <td>@f.JsonKey</td>
+                    <td>@f.ColumnName</td>
+                    <td>@(f.Status switch { "Column" => "Column", "OverLimit" => "Over the limit", _ => "Skipped" })</td>
+                    <td>@(f.IsJson ? "Text, or JSON for an object or list" : "Text")</td>
+                    <td class="nowrap">@T(f.FirstSeenUtc)</td>
+                    <td class="nowrap">@T(f.LastSeenUtc)</td>
+                    <td class="num">@f.TimesSeen.ToString("N0")</td>
+                </tr>
+            }
+            </tbody>
+        </table>
+        </div>
+    }
+    <p class="hint">"Records downloaded with it" counts each download, so a record re-read by a later load counts again: read it as how common the element is, not as a count of records held.</p>
+}
