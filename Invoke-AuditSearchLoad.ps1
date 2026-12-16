@@ -1,0 +1,740 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Loads Microsoft Purview audit records for SharePoint and Power Platform into SQL Server, one source at a time.
+
+.DESCRIPTION
+    For each enabled row of audit.Source, in order:
+
+      1. Opens a load from where that source's data ends, less a lookback over what Purview may have delivered
+         late, up to the start of the current hour. A source never loaded starts at the retention boundary
+         (180 days back unless set). A long range is loaded oldest first as several loads of about
+         -TargetRecordsPerLoad records each, one a source in turn, so no merge is unbounded and no source waits
+         behind another. A load a previous run left unfinished is resumed first, whichever source it belongs to.
+      2. Runs the engine (AuditSearchEngine.cs): audit searches sized to stay under the per-search record cap,
+         adaptive download streams, parallel bulk load into audit.LoadStage. Every window's state is a row in
+         audit.LoadWindow, so a stop, a crash or a reboot loses only what was in flight.
+      3. Merges the load (audit.usp_MergeAuditSearchLoad): one row per RecordId, nothing stored twice, OneDrive and
+         the exclusion rules left out and counted, nothing older than the retention boundary.
+
+    Run the same command again after any failure: it resumes. A source that fails does not stop the others; the
+    script then exits 1, so a scheduled run never finishes clean with a hole.
+
+    Sign-in is app-only by certificate when -ClientId, -TenantId and -CertificateThumbprint are given (the
+    scheduled run), else interactive. The app needs the application permission AuditLogsQuery.Read.All; an
+    interactive account needs the delegated permission and a Purview audit role as well.
+
+    Taken from copilot-audit-backfill 3.9.16 (Invoke-CopilotAuditBackfill.ps1, the -Incremental path).
+
+.PARAMETER Source
+    Load only these sources (SourceKey). Default: every enabled source.
+
+.PARAMETER Status
+    Show each source's position and the load in progress, and change nothing.
+
+.EXAMPLE
+    ./Invoke-AuditSearchLoad.ps1 -SqlServer sql01 -Database PurviewAuditSearch -TenantId contoso.onmicrosoft.com
+
+.EXAMPLE
+    ./Invoke-AuditSearchLoad.ps1 -SqlServer sql01 -Database PurviewAuditSearch -Status
+#>
+[CmdletBinding(DefaultParameterSetName = 'Server')]
+param(
+    [Parameter(ParameterSetName = 'Server')] [string] $SqlServer,
+    [Parameter(ParameterSetName = 'Server')] [string] $Database,
+    [Parameter(ParameterSetName = 'Server')] [pscredential] $SqlCredential,
+    [Parameter(ParameterSetName = 'Server')] [switch] $TrustServerCertificate,
+    [Parameter(ParameterSetName = 'ConnStr')] [string] $ConnectionString,
+
+    [string[]] $Source,
+    [switch]   $Status,
+
+    [string]   $TenantId,
+    [ValidateSet('Browser', 'DeviceCode')]
+    [string]   $AuthMode = 'Browser',
+    [string]   $ClientId,
+    [string]   $CertificateThumbprint,
+
+    [ValidateRange(0, 168)]        [int]    $LookbackHours          = 24,
+    [ValidateRange(1, 32)]         [int]    $MaxDownloadStreams     = 8,
+    [ValidateRange(1, 32)]         [int]    $InitialDownloadStreams = 4,
+    [ValidateRange(1, 40)]         [int]    $MaxQueriesInFlight     = 8,
+    # Tenant-wide, and shared with every other tool that searches the audit log (copilot-audit-backfill among
+    # them): Microsoft allows about 200 submissions in any 24 hours. 100 leaves the rest to them.
+    [ValidateRange(1, 200)]        [int]    $MaxSubmissionsPer24h   = 100,
+    [ValidateRange(30, 1440)]      [int]    $QueryTimeoutMinutes    = 240,
+    [ValidateRange(10000, 5000000)][long]   $TargetRecordsPerWindow = 600000,
+    # A load is one merge. Past this many records a long range is loaded as several loads, oldest first, each
+    # sized from what the source's last load held: a 180-day first load of a busy source is never one transaction.
+    [ValidateRange(100000, 100000000)][long] $TargetRecordsPerLoad  = 5000000,
+    # Stop starting new loads after this long (0: no limit). The load in hand is finished; the next run carries on.
+    [ValidateRange(0, 168)]        [double] $MaxRunHours            = 0,
+    [ValidateRange(0.25, 168)]     [double] $InitialWindowHours     = 6,
+    [ValidateRange(1, 16)]         [int]    $SqlWriters             = 4,
+    [ValidateRange(100, 50000)]    [int]    $BatchRows              = 2000,
+    [ValidateRange(10, 1000)]      [int]    $PageSize               = 1000,
+
+    # For the tests: another Graph endpoint, and a token given instead of a sign-in.
+    [string]   $GraphBaseUrl,
+    [string]   $AccessToken,
+
+    [string]   $LogPath
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# A 'Modules' folder next to this script takes precedence over the machine's module paths: that is how a server
+# with no PSGallery access gets Microsoft.Graph.Authentication (Save-Module on a machine that can reach the gallery).
+$script:BundledModules = Join-Path $PSScriptRoot 'Modules'
+if (Test-Path -LiteralPath $script:BundledModules -PathType Container) {
+    $sep = [System.IO.Path]::PathSeparator
+    $existing = ($env:PSModulePath -split [regex]::Escape($sep)) | Where-Object { $_ -ne $script:BundledModules }
+    $env:PSModulePath = (@($script:BundledModules) + $existing) -join $sep
+}
+
+. (Join-Path $PSScriptRoot 'Import-AuditSearchEngine.ps1')
+. (Join-Path $PSScriptRoot 'tools' 'RunLock.ps1')
+
+# ===========================================================================
+# Logging
+# ===========================================================================
+
+$script:LogFile = $null
+
+function Write-LogLine {
+    param([string] $Line)
+    $color = if ($Line -match '\[ERROR\]') { 'Red' } elseif ($Line -match '\[WARN') { 'Yellow' } else { $null }
+    if ($Line -match '\[DEBUG\]') { Write-Verbose $Line }
+    elseif ($color) { Write-Host $Line -ForegroundColor $color }
+    else { Write-Host $Line }
+    if ($script:LogFile) { [System.IO.File]::AppendAllText($script:LogFile, $Line + [Environment]::NewLine) }
+}
+
+function Write-Log {
+    param([Parameter(Mandatory)][string] $Message, [ValidateSet('INFO', 'WARN', 'ERROR', 'DEBUG')][string] $Level = 'INFO')
+    Write-LogLine ('{0:yyyy-MM-dd HH:mm:ss}Z [{1,-5}] {2}' -f [datetime]::UtcNow, $Level, $Message)
+}
+
+# ===========================================================================
+# SQL helpers
+# ===========================================================================
+
+function New-SqlConnectionString {
+    # Built from the string, not assigned afterwards: PowerShell routes $b.ConnectionString = x through the
+    # builder's keyword indexer, which rejects it. The constructor overload is the only form that works.
+    $csb = if ($ConnectionString) { [System.Data.SqlClient.SqlConnectionStringBuilder]::new($ConnectionString) }
+           else { [System.Data.SqlClient.SqlConnectionStringBuilder]::new() }
+    if (-not $ConnectionString) {
+        if (-not $SqlServer -or -not $Database) { throw 'Specify -SqlServer and -Database (or -ConnectionString).' }
+        $csb['Data Source'] = $SqlServer
+        $csb['Initial Catalog'] = $Database
+        if ($SqlCredential) {
+            $csb['User ID'] = $SqlCredential.UserName
+            $csb['Password'] = $SqlCredential.GetNetworkCredential().Password
+        }
+        else { $csb['Integrated Security'] = $true }
+        $csb['Encrypt'] = $true
+        $csb['TrustServerCertificate'] = [bool] $TrustServerCertificate
+    }
+    $csb['Application Name'] = 'AuditSearchLoad'
+    if ($csb['Max Pool Size'] -lt ($SqlWriters * 2 + 10)) { $csb['Max Pool Size'] = $SqlWriters * 2 + 10 }
+    return $csb.ConnectionString
+}
+
+function Invoke-Sql {
+    <# Runs one batch. -As NonQuery | Scalar | Table. PRINT / RAISERROR(0) messages are logged live. #>
+    param(
+        [Parameter(Mandatory)][string] $Sql,
+        [ValidateSet('NonQuery', 'Scalar', 'Table')][string] $As = 'NonQuery',
+        [hashtable] $Parameters = @{},
+        [int] $TimeoutSeconds = 120
+    )
+    $conn = [System.Data.SqlClient.SqlConnection]::new($script:SqlConnStr)
+    $conn.add_InfoMessage({ param($source, $e) foreach ($m in $e.Errors) { Write-Log ('SQL: ' + $m.Message) } })
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = $Sql
+        $cmd.CommandTimeout = $TimeoutSeconds
+        foreach ($k in $Parameters.Keys) {
+            $v = $Parameters[$k]
+            [void] $cmd.Parameters.AddWithValue($k, $(if ($null -eq $v) { [DBNull]::Value } else { $v }))
+        }
+        switch ($As) {
+            'Scalar' { return $cmd.ExecuteScalar() }
+            'Table'  {
+                $dt = [System.Data.DataTable]::new()
+                $reader = $cmd.ExecuteReader()
+                try { $dt.Load($reader) } finally { $reader.Dispose() }
+                return ,$dt
+            }
+            default  { [void] $cmd.ExecuteNonQuery() }
+        }
+    }
+    finally { $conn.Dispose() }
+}
+
+function Invoke-SqlScript {
+    <# Runs a script file with GO batch separators, split the way sqlcmd does: GO alone on a line (CRLF or LF). #>
+    param([Parameter(Mandatory)][string] $Path, [int] $TimeoutSeconds = 600)
+    $text = Get-Content -LiteralPath $Path -Raw
+    foreach ($batch in [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*(?:--[^\r\n]*)?\r?$')) {
+        if (-not [string]::IsNullOrWhiteSpace($batch)) { Invoke-Sql -Sql $batch -TimeoutSeconds $TimeoutSeconds }
+    }
+}
+
+function Initialize-AuditSearchDatabase {
+    try { Invoke-Sql -Sql 'SELECT 1' -As Scalar | Out-Null }
+    catch {
+        $m = $_.Exception.GetBaseException().Message
+        if ($m -match 'certificate') { throw "Could not connect to SQL Server: $m`nIf the instance uses a self-signed certificate, add -TrustServerCertificate." }
+        throw "Could not connect to SQL Server: $m"
+    }
+    # Run at every start, so the loader works against a database the installer has not touched since an upgrade.
+    Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchSchema.sql')
+    Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchLoadProcedure.sql')
+}
+
+function Enter-RunLock {
+    <#
+        Holds the database for this run alone, as the pipeline and the installer do: an exclusive application lock
+        on a connection of its own, kept open to the end of the run. As one of the pipeline's own steps, the
+        pipeline holds it already (AuditSearchRunLock). Returns the connection, or nothing under the pipeline's lock.
+    #>
+    $b = [System.Data.SqlClient.SqlConnectionStringBuilder]::new($script:SqlConnStr)
+    if ($env:AuditSearchRunLock -eq "$($b['Data Source'])/$($b['Initial Catalog'])") { return $null }
+    $b['Pooling'] = $false   # closing a pooled connection keeps its session, and the session's lock with it
+    $c = [System.Data.SqlClient.SqlConnection]::new($b.ConnectionString)
+    try {
+        $c.Open()
+        $cmd = $c.CreateCommand()
+        $cmd.CommandText = "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = N'AuditSearch.Run', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @r;"
+        $granted = [int] $cmd.ExecuteScalar() -ge 0
+    }
+    catch { $c.Dispose(); throw }
+    if (-not $granted) {
+        $c.Dispose()
+        throw "Another run is using $($b['Initial Catalog']) now: the pipeline, the installer or another load. Nothing was loaded. $(Get-RunLockHolder $b.ConnectionString)"
+    }
+    $c
+}
+
+# ===========================================================================
+# Sources and load ranges
+# ===========================================================================
+
+function ConvertTo-FilterList {
+    <# 'a, b,,c' -> a, b, c. Empty or NULL -> an empty array. #>
+    param($Value)
+    if ($null -eq $Value -or $Value -is [DBNull]) { return ,@() }
+    return ,@(([string] $Value) -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Get-SourceFilterText {
+    <# A source's filter as one line, kept with each load: what was asked for, for anyone reading the load later. #>
+    param([Parameter(Mandatory)] $SourceRow)
+    $parts = @()
+    foreach ($name in 'Services', 'RecordTypes', 'Operations') {
+        $list = ConvertTo-FilterList $SourceRow.$name
+        if ($list.Count -gt 0) { $parts += ('{0}={1}' -f $name, ($list -join ',')) }
+    }
+    return ($parts -join '; ')
+}
+
+function Get-LoadSpan {
+    <#
+        How many hours the next load of a source may cover, from what its last merged load held: enough hours to
+        hold about TargetRecords, never more than four times the last load's, between MinHours and MaxHours, in
+        whole hours. A source never loaded starts with FirstHours; one whose last load was empty grows fourfold,
+        so a quiet source crosses 180 days in a handful of loads and a busy one in loads of a day or two.
+        Pure, for the tests.
+    #>
+    param(
+        [Nullable[double]] $LastHours,
+        [Nullable[long]] $LastRecords,
+        [long] $TargetRecords = 5000000,
+        [double] $FirstHours = 24, [double] $MinHours = 6, [double] $MaxHours = 720
+    )
+    if ($null -eq $LastHours -or $LastHours -le 0) { return $FirstHours }
+    $grow = [double] $LastHours * 4
+    $records = if ($null -eq $LastRecords) { 0 } else { [long] $LastRecords }
+    $hours = if ($records -le 0) { $grow } else { [Math]::Min($grow, [double] $TargetRecords / ([double] $records / [double] $LastHours)) }
+    return [Math]::Floor([Math]::Max($MinHours, [Math]::Min($MaxHours, $hours)))
+}
+
+function Get-FirstWindowSpan {
+    <#
+        The size of a load's first audit search, from what the source's last load held: sized for TargetRecords
+        like every later one, so a busy source does not open each load with a search over the record cap that
+        has to be split and asked again. A source with no history, or an empty last load, takes Default.
+        Pure, for the tests.
+    #>
+    param([Nullable[double]] $LastHours, [Nullable[long]] $LastRecords, [long] $TargetRecords = 600000, [double] $Default = 6)
+    if ($null -eq $LastHours -or $LastHours -le 0 -or $null -eq $LastRecords -or $LastRecords -le 0) { return $Default }
+    $hours = [Math]::Max([double] 0.25, [Math]::Min([double] 168, [double] $TargetRecords / ([double] $LastRecords / [double] $LastHours)))
+    if ($hours -ge 1) { return [Math]::Floor($hours) }
+    return [Math]::Round($hours * 4) / 4
+}
+
+function Resolve-LoadRange {
+    <#
+        The next load's range for one source. A source with no data starts at the retention boundary. One with
+        data starts where it ends, less a lookback, never before the boundary. The range ends at the start of the
+        current hour (a whole hour, so a load never catches an hour half-delivered and misses its tail), or
+        MaxLoadHours after its start when that is sooner: a long range is loaded oldest first, a piece at a time.
+
+        The lookback is for records Purview delivers late: an event can arrive up to LookbackHours after it
+        happened. What the last load could have missed is therefore only the events less than LookbackHours old
+        when it ran (BaseLoadedUtc). A load that ran yesterday over yesterday's data is re-read in full; a load
+        that ran today over data five months old missed nothing, and is not re-read at all. Without
+        BaseLoadedUtc the whole lookback is taken.
+        Returns $null when there is nothing to load. Pure, for the tests.
+    #>
+    param(
+        [Nullable[datetime]] $BaseEndUtc,
+        [Parameter(Mandatory)][datetime] $NowUtc,
+        [Parameter(Mandatory)][datetime] $RetentionCutoffUtc,
+        [int] $LookbackHours = 24,
+        [Nullable[datetime]] $BaseLoadedUtc,
+        [double] $MaxLoadHours = 0
+    )
+    $end = [datetime]::new($NowUtc.Year, $NowUtc.Month, $NowUtc.Day, $NowUtc.Hour, 0, 0, [DateTimeKind]::Utc)
+    $c = $RetentionCutoffUtc
+    # The boundary cut to its hour, so windows start on whole hours.
+    $floor = [datetime]::new($c.Year, $c.Month, $c.Day, $c.Hour, 0, 0, [DateTimeKind]::Utc)
+    if ($null -eq $BaseEndUtc) { $start = $floor }
+    else {
+        $base = [datetime]::SpecifyKind([datetime] $BaseEndUtc, [DateTimeKind]::Utc)
+        if ($end -le $base) { return $null }
+        $back = [double] $LookbackHours
+        if ($null -ne $BaseLoadedUtc) {
+            $age = ([datetime]::SpecifyKind([datetime] $BaseLoadedUtc, [DateTimeKind]::Utc) - $base).TotalHours
+            $back = [Math]::Ceiling([Math]::Max([double] 0, [Math]::Min([double] $LookbackHours, [double] $LookbackHours - $age)))
+        }
+        $start = $base.AddHours(-$back)
+        if ($start -lt $floor) { $start = $floor }
+    }
+    if ($MaxLoadHours -gt 0 -and $start.AddHours($MaxLoadHours) -lt $end) { $end = $start.AddHours($MaxLoadHours) }
+    if ($end -le $start) { return $null }
+    return [pscustomobject]@{ Start = $start; End = $end }
+}
+
+function Get-EnabledSource {
+    $rows = Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled FROM audit.Source ORDER BY SortOrder, SourceKey'
+    $all = @($rows.Rows)
+    if ($Source) {
+        foreach ($s in $Source) {
+            if (-not ($all | Where-Object { $_.SourceKey -eq $s })) { throw "No source named '$s' in audit.Source. Sources: $(($all | ForEach-Object SourceKey) -join ', ')." }
+        }
+        return @($all | Where-Object { $Source -contains $_.SourceKey })
+    }
+    return @($all | Where-Object { $_.Enabled })
+}
+
+function Assert-SourceFilter {
+    <# Refuses a source the engine cannot search as written, before a search is spent on it. #>
+    param([Parameter(Mandatory)] $SourceRow)
+    $services = ConvertTo-FilterList $SourceRow.Services
+    $types = ConvertTo-FilterList $SourceRow.RecordTypes
+    $ops = ConvertTo-FilterList $SourceRow.Operations
+    if ($services.Count + $types.Count + $ops.Count -eq 0) {
+        throw "Source $($SourceRow.SourceKey) names no service, record type or operation: it would ask for every audit record in the tenant."
+    }
+    if ($types.Count -gt 0 -and $services.Count -gt 1) {
+        throw "Source $($SourceRow.SourceKey) names record types and $($services.Count) services. A search by record type takes one service: split it into one source per service."
+    }
+}
+
+function Show-LoadState {
+    $t = Invoke-Sql -As Table -Sql @'
+SELECT s.SourceKey, s.Enabled,
+       (SELECT MAX(l.RangeEndUtc) FROM audit.Load AS l WHERE l.SourceKey = s.SourceKey AND l.MergedUtc IS NOT NULL) AS DataEndsUtc,
+       (SELECT MAX(l.MergedUtc)   FROM audit.Load AS l WHERE l.SourceKey = s.SourceKey) AS LastMergedUtc,
+       (SELECT SUM(l.RowsAdded)   FROM audit.Load AS l WHERE l.SourceKey = s.SourceKey) AS RowsAdded
+FROM audit.Source AS s ORDER BY s.SortOrder, s.SourceKey
+'@
+    foreach ($r in $t.Rows) {
+        $ends = if ($r.DataEndsUtc -is [DBNull]) { 'never loaded' } else { '{0:yyyy-MM-dd HH:mm}Z' -f $r.DataEndsUtc }
+        Write-Log ('{0,-14} {1,-8} data ends {2}; {3:N0} record(s) added in the loads kept.' -f $r.SourceKey, $(if ($r.Enabled) { 'enabled' } else { 'off' }), $ends,
+                   $(if ($r.RowsAdded -is [DBNull]) { 0 } else { $r.RowsAdded }))
+    }
+    $p = Invoke-Sql -As Table -Sql 'SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, DownloadedUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId'
+    if ($p.Rows.Count -gt 0) {
+        $w = Invoke-Sql -As Table -Sql 'SELECT Status, COUNT(*) AS N FROM audit.LoadWindow GROUP BY Status'
+        $states = (@($w.Rows) | ForEach-Object { '{0} {1}' -f $_.N, $_.Status }) -join ', '
+        Write-Log ('Load {0} ({1}) is in progress: {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z; windows: {4}.' -f $p.Rows[0].LoadId, $p.Rows[0].SourceKey,
+                   $p.Rows[0].RangeStartUtc, $p.Rows[0].RangeEndUtc, $(if ($states) { $states } else { 'none planned yet' }))
+    }
+    else { Write-Log 'No load is in progress.' }
+    $cut = Invoke-Sql -As Scalar -Sql 'SELECT audit.RetentionCutoffUtc()'
+    $used = Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())'
+    Write-Log ('Retention boundary: {0:yyyy-MM-dd HH:mm}Z. Searches submitted by merged loads in the last 24 hours: {1} of {2}.' -f $cut, $used, $MaxSubmissionsPer24h)
+}
+
+# ===========================================================================
+# Graph sign-in and token hand-off
+# ===========================================================================
+
+$script:GraphScope = 'AuditLogsQuery.Read.All'
+$script:CurrentGraphToken = $null
+$script:SignedIn = $false
+
+function Connect-AuditGraph {
+    foreach ($cmd in 'Connect-MgGraph', 'Invoke-MgGraphRequest', 'Get-MgContext') {
+        if (-not (Get-Command -Name $cmd -ErrorAction SilentlyContinue)) {
+            throw "$cmd not found. Install it first: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser. On a server with no gallery access, save the module into a Modules folder next to this script (Save-Module on a machine that can reach the gallery)."
+        }
+    }
+    if ($CertificateThumbprint) {
+        # App-only: no prompt, so a scheduled run can sign in by itself.
+        if (-not $ClientId -or -not $TenantId) { throw '-CertificateThumbprint needs -ClientId and -TenantId.' }
+        Connect-MgGraph -ClientId $ClientId -TenantId $TenantId -CertificateThumbprint $CertificateThumbprint -NoWelcome
+        $ctx = Get-MgContext
+        if (-not $ctx) { throw 'App-only sign-in did not complete.' }
+        if (@($ctx.Scopes).Count -gt 0 -and $ctx.Scopes -notcontains $script:GraphScope) {
+            throw "App $ClientId signed in, but its token lacks the application permission $($script:GraphScope). Add it under API permissions (Application, not Delegated) and grant admin consent."
+        }
+        Write-Log "Signed in app-only as app $ClientId (tenant $($ctx.TenantId))."
+        return
+    }
+    $connect = @{ Scopes = $script:GraphScope; NoWelcome = $true }
+    if ($TenantId) { $connect['TenantId'] = $TenantId }
+    if ($ClientId) { $connect['ClientId'] = $ClientId }
+    if ($AuthMode -eq 'DeviceCode') {
+        $connect['UseDeviceAuthentication'] = $true
+        Write-Log 'Signing in with a device code - follow the prompt below.'
+    }
+    else {
+        try { Set-MgGraphOption -DisableLoginByWAM $true -ErrorAction Stop } catch { Write-Verbose "Older Graph SDK without the WAM option: $($_.Exception.Message)" }
+        Write-Log 'Signing in - a browser window will open.'
+    }
+    Connect-MgGraph @connect
+    $ctx = Get-MgContext
+    if (-not $ctx) { throw 'Sign-in did not complete.' }
+    if ($ctx.Scopes -notcontains $script:GraphScope) {
+        throw "Signed in as $($ctx.Account), but the token lacks $($script:GraphScope). An administrator must grant consent for it on app $($ctx.ClientId)."
+    }
+    Write-Log "Signed in as $($ctx.Account) (tenant $($ctx.TenantId))."
+}
+
+function Get-GraphAccessToken {
+    <#
+        The engine makes its own HTTP calls, so it needs the bearer token the Graph SDK holds. Any SDK request
+        carries it on the request message; a cheap call exposes it. The SDK refreshes it through its token cache.
+    #>
+    if ($AccessToken) { return $AccessToken }
+    $resp = Invoke-MgGraphRequest -Method GET -Uri '/v1.0/security/auditLog/queries?$top=1' -OutputType HttpResponseMessage -SkipHttpErrorCheck
+    try {
+        $auth = $resp.RequestMessage.Headers.Authorization
+        if ($auth -and $auth.Scheme -eq 'Bearer' -and $auth.Parameter) { return $auth.Parameter }
+    }
+    finally { $resp.Dispose() }
+    throw 'Could not read the access token from the Graph session. Update Microsoft.Graph.Authentication and retry.'
+}
+
+function Initialize-GraphSession {
+    if ($script:SignedIn) { return }
+    if (-not $AccessToken) {
+        if (-not $TenantId) { Write-Log 'No -TenantId given; sign-in will use the account''s home tenant. Pass -TenantId to pin it.' -Level WARN }
+        Connect-AuditGraph
+    }
+    $script:CurrentGraphToken = Get-GraphAccessToken
+    $script:SignedIn = $true
+}
+
+# ===========================================================================
+# Monitor loop
+# ===========================================================================
+
+function Format-Duration {
+    param([timespan] $Span)
+    if ($Span.TotalHours -ge 1) { return '{0}h{1:D2}m' -f [int][math]::Floor($Span.TotalHours), $Span.Minutes }
+    return '{0}m{1:D2}s' -f $Span.Minutes, $Span.Seconds
+}
+
+function Write-LoadProgress {
+    param([Parameter(Mandatory)] $EngineStatus, [Parameter(Mandatory)] [hashtable] $Tracker)
+    $now = [datetime]::UtcNow
+    $cov = if ($EngineStatus.HoursTotal -gt 0) { $EngineStatus.HoursLoaded / $EngineStatus.HoursTotal } else { 0 }
+    $dt = ($now - $Tracker.Time).TotalSeconds
+    $rate = if ($dt -gt 0) { ($EngineStatus.RowsWritten - $Tracker.Rows) / $dt } else { 0 }
+    $note = ''
+    if ($EngineStatus.PausedUntilUtc -gt $now) { $note += (' | throttled, resuming in {0:N0}s' -f ($EngineStatus.PausedUntilUtc - $now).TotalSeconds) }
+    if ($EngineStatus.SubmitBlockedUntilUtc -gt $now) { $note += (' | submissions paused until {0:HH:mm}Z' -f $EngineStatus.SubmitBlockedUntilUtc) }
+    Write-Log ('{0,4:P0} covered | windows {1} loaded, {2} searching, {3} downloading | {4} streams | {5,7:N0} rows/s | {6:N0} rows in SQL | searches in 24 h {7} | 429s {8}{9}' -f `
+        $cov, $EngineStatus.WindowsLoaded, $EngineStatus.QueriesInFlight, ($EngineStatus.ReadyToDownload + $EngineStatus.Downloading),
+        $EngineStatus.DownloadStreams, $rate, $EngineStatus.RowsWritten, $EngineStatus.SubmissionsLast24h,
+        ($EngineStatus.PageThrottles + $EngineStatus.SubmitThrottles), $note)
+    $Tracker.Time = $now
+    $Tracker.Rows = $EngineStatus.RowsWritten
+}
+
+function Wait-LoadEngine {
+    <# Runs the engine to completion: drains its log, keeps its token fresh, prints progress. Ctrl+C stops it cleanly. #>
+    param(
+        [Parameter(Mandatory)] $Engine,
+        [Parameter(Mandatory)] [scriptblock] $GetToken,
+        [scriptblock] $Reauthenticate,
+        [int] $ProgressSeconds = 30,
+        [int] $PollMilliseconds = 500
+    )
+    $task = $Engine.Start()
+    $tracker = @{ Time = [datetime]::UtcNow; Rows = 0 }
+    $lastProgress = [datetime]::UtcNow
+    $lastTokenAttempt = [datetime]::MinValue
+    $staleWhileRequested = 0
+    $current = $script:CurrentGraphToken
+    try {
+        while (-not $task.IsCompleted) {
+            Start-Sleep -Milliseconds $PollMilliseconds
+            foreach ($line in $Engine.DrainLog()) { Write-LogLine $line }
+            $now = [datetime]::UtcNow
+            $requested = $Engine.TokenRefreshRequested
+            $expiring = $now -gt $Engine.TokenExpiresUtc.AddMinutes(-4)
+            $minGap = if ($requested) { 5 } else { 30 }
+            if (($requested -or $expiring) -and ($now - $lastTokenAttempt).TotalSeconds -ge $minGap) {
+                $lastTokenAttempt = $now
+                try {
+                    $token = & $GetToken
+                    if ($requested -and $token -eq $current) {
+                        # Graph rejected a token the cache still considers valid: a revoked session or a sign-in-frequency policy.
+                        if (++$staleWhileRequested -ge 2 -and $Reauthenticate) {
+                            Write-Log 'Graph keeps rejecting the cached token - signing in again.' -Level WARN
+                            & $Reauthenticate
+                            $token = & $GetToken
+                            $staleWhileRequested = 0
+                        }
+                    }
+                    if ($token -ne $current -or $requested) { $Engine.SetAccessToken($token); $current = $token }
+                }
+                catch { Write-Log ('Token refresh failed: ' + $_.Exception.Message) -Level WARN }
+            }
+            if (($now - $lastProgress).TotalSeconds -ge $ProgressSeconds) {
+                Write-LoadProgress -EngineStatus $Engine.GetStatus() -Tracker $tracker
+                $lastProgress = $now
+            }
+        }
+    }
+    finally {
+        if (-not $task.IsCompleted) {
+            Write-Log 'Stopping - letting in-flight SQL batches finish. Progress is saved; run the same command to resume.' -Level WARN
+            $Engine.RequestStop()
+            try { [void] $task.Wait([timespan]::FromSeconds(90)) } catch { Write-Verbose "The engine stopped with: $($_.Exception.Message)" }
+        }
+        foreach ($line in $Engine.DrainLog()) { Write-LogLine $line }
+        $script:CurrentGraphToken = $current
+    }
+    if ($task.IsFaulted) {
+        $ex = $task.Exception.GetBaseException()
+        if ($ex.InnerException) { $ex = $ex.InnerException }
+        throw $ex
+    }
+    return $Engine.GetStatus()
+}
+
+# ===========================================================================
+# One source's load
+# ===========================================================================
+
+function Invoke-SourceDownload {
+    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $Start, [Parameter(Mandatory)][datetime] $End)
+    $o = [AuditSearch.EngineOptions]::new()
+    if ($GraphBaseUrl) { $o.GraphBaseUrl = $GraphBaseUrl }
+    $o.RangeStartUtc          = $Start
+    $o.RangeEndUtc            = $End
+    $o.Services               = [string[]] (ConvertTo-FilterList $SourceRow.Services)
+    $o.RecordTypes            = [string[]] (ConvertTo-FilterList $SourceRow.RecordTypes)
+    $o.Operations             = [string[]] (ConvertTo-FilterList $SourceRow.Operations)
+    $o.SearchNamePrefix       = 'AuditSearch ' + $SourceRow.SourceKey
+    $prev = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
+SELECT TOP (1) DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS Hours, RowsStaged
+FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEndUtc DESC;
+'@
+    $first = $InitialWindowHours
+    if ($prev.Rows.Count -gt 0 -and $prev.Rows[0].RowsStaged -isnot [DBNull]) {
+        $first = Get-FirstWindowSpan -LastHours ([double] $prev.Rows[0].Hours) -LastRecords ([long] $prev.Rows[0].RowsStaged) -TargetRecords $TargetRecordsPerWindow -Default $InitialWindowHours
+    }
+    $o.InitialWindowHours     = $first
+    $o.TargetRecordsPerWindow = $TargetRecordsPerWindow
+    $o.MaxQueriesInFlight     = $MaxQueriesInFlight
+    $o.MaxSubmissionsPer24h   = $MaxSubmissionsPer24h
+    $o.QueryTimeoutMinutes    = $QueryTimeoutMinutes
+    $o.InitialDownloadStreams = [math]::Min($InitialDownloadStreams, $MaxDownloadStreams)
+    $o.MaxDownloadStreams     = $MaxDownloadStreams
+    $o.SqlWriters             = $SqlWriters
+    $o.BatchRows              = $BatchRows
+    $o.PageSize               = $PageSize
+    # The searches earlier loads submitted in the last 24 hours: their windows are gone, the budget is not.
+    $prior = Invoke-Sql -As Table -Sql 'SELECT SubmittedUtc FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())'
+    $o.PriorSubmissionsUtc = [datetime[]] @($prior.Rows | ForEach-Object { [datetime]::SpecifyKind($_.SubmittedUtc, [DateTimeKind]::Utc) })
+
+    $store = [AuditSearch.SqlWindowStore]::new($script:SqlConnStr, '[audit].[LoadWindow]')
+    $sink  = [AuditSearch.SqlBatchSink]::new($script:SqlConnStr, '[audit].[LoadStage]')
+    $engine = [AuditSearch.BackfillEngine]::new($o, $store, $sink, $null)
+    $engine.SetAccessToken($script:CurrentGraphToken)
+
+    $started = [datetime]::UtcNow
+    try { $final = Wait-LoadEngine -Engine $engine -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } }
+    finally { $engine.Dispose() }
+
+    $elapsed = [datetime]::UtcNow - $started
+    Write-Log ('{0}: download finished in {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,
+               (Format-Duration $elapsed), $final.RowsWritten, ($final.RowsWritten / [math]::Max(1, $elapsed.TotalSeconds)),
+               $final.Submissions, ($final.PageThrottles + $final.SubmitThrottles))
+    if ($final.TruncatedValues -gt 0) { Write-Log "$($final.TruncatedValues) oversized field value(s) were cut to fit their columns. The raw JSON keeps them whole." -Level WARN }
+    if ($final.SkippedRecords -gt 0)  { Write-Log "$($final.SkippedRecords) record(s) had no id or no time and were skipped." -Level WARN }
+    return $final
+}
+
+function Complete-Load {
+    <# Downloads what is left of a load and merges it. Throws when a window failed: the load stays for the next run. #>
+    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)] $Load)
+    if (-not $Load.Downloaded) {
+        Initialize-GraphSession
+        $final = Invoke-SourceDownload -SourceRow $SourceRow -Start $Load.Start -End $Load.End
+        if ($final.WindowsFailed -gt 0) {
+            throw "$($final.WindowsFailed) window(s) of load $($Load.LoadId) ($($SourceRow.SourceKey)) failed after retries. The next run resumes this load and retries them."
+        }
+        Invoke-Sql -Sql 'UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE LoadId = @id' -Parameters @{ '@id' = $Load.LoadId }
+    }
+    [void] (Invoke-Sql -As Table -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' -TimeoutSeconds 0)
+}
+
+function Get-PendingLoad {
+    $pending = Invoke-Sql -As Table -Sql 'SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, DownloadedUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId'
+    if ($pending.Rows.Count -eq 0) { return $null }
+    $p = $pending.Rows[0]
+    return [pscustomobject]@{
+        LoadId = [int] $p.LoadId; SourceKey = [string] $p.SourceKey
+        Start = [datetime]::SpecifyKind($p.RangeStartUtc, [DateTimeKind]::Utc)
+        End = [datetime]::SpecifyKind($p.RangeEndUtc, [DateTimeKind]::Utc)
+        Downloaded = $p.DownloadedUtc -isnot [DBNull]
+    }
+}
+
+function New-SourceLoad {
+    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $NowUtc)
+    $last = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
+SELECT TOP (1) RangeStartUtc, RangeEndUtc, StartedUtc, RowsStaged
+FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEndUtc DESC;
+'@
+    $cutoff = [datetime]::SpecifyKind((Invoke-Sql -As Scalar -Sql 'SELECT audit.RetentionCutoffUtc()'), [DateTimeKind]::Utc)
+    $base = $null; $loaded = $null; $lastHours = $null; $lastRecords = $null
+    if ($last.Rows.Count -gt 0) {
+        $l = $last.Rows[0]
+        $base = [datetime] $l.RangeEndUtc; $loaded = [datetime] $l.StartedUtc
+        $lastHours = ([datetime] $l.RangeEndUtc - [datetime] $l.RangeStartUtc).TotalHours
+        $lastRecords = if ($l.RowsStaged -is [DBNull]) { 0 } else { [long] $l.RowsStaged }
+    }
+    $chunk = Get-LoadSpan -LastHours $lastHours -LastRecords $lastRecords -TargetRecords $TargetRecordsPerLoad
+    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $LookbackHours -BaseLoadedUtc $loaded -MaxLoadHours $chunk
+    if (-not $range) {
+        Write-Log ('{0}: nothing more to load, the data reaches {1:yyyy-MM-dd HH:mm}Z.' -f $SourceRow.SourceKey, $base)
+        return $null
+    }
+    # Leftovers from a load whose merge committed but whose clean-up did not.
+    Invoke-Sql -Sql 'TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow;'
+    $id = Invoke-Sql -As Scalar -Parameters @{ '@k' = $SourceRow.SourceKey; '@s' = $range.Start; '@e' = $range.End; '@f' = (Get-SourceFilterText $SourceRow) } -Sql @'
+INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter) OUTPUT INSERTED.LoadId VALUES (@k, @s, @e, @f);
+'@
+    $behind = ($NowUtc - $range.End).TotalHours
+    $note = if ($null -eq $base) { ', the first load' } elseif ($range.Start -lt $base) { ', the first {0:N0} h a lookback over data already loaded' -f ($base - $range.Start).TotalHours } else { '' }
+    if ($behind -ge 1) { $note += ', {0:N0} h more behind it' -f $behind }
+    Write-Log ('{0}: new load {1}: {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z ({4:N0} h{5}).' -f $SourceRow.SourceKey, $id, $range.Start, $range.End,
+               ($range.End - $range.Start).TotalHours, $note)
+    return [pscustomobject]@{ LoadId = [int] $id; SourceKey = [string] $SourceRow.SourceKey; Start = $range.Start; End = $range.End; Downloaded = $false }
+}
+
+# ===========================================================================
+# Main
+# ===========================================================================
+
+function Invoke-Run {
+    $sources = Get-EnabledSource
+    $allRows = @((Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled FROM audit.Source').Rows)
+    $failed = [System.Collections.Generic.List[string]]::new()
+    # One "now" for the whole run: a source is done when it reaches this hour, however long the run takes.
+    $runStart = [datetime]::UtcNow
+    $deadline = if ($MaxRunHours -gt 0) { $runStart.AddHours($MaxRunHours) } else { $null }
+
+    # A load a previous run left unfinished goes first, whichever source it is of: the window and stage tables
+    # hold its rows, and no other load can start until it is merged.
+    $pending = Get-PendingLoad
+    if ($pending) {
+        $row = $allRows | Where-Object { $_.SourceKey -eq $pending.SourceKey } | Select-Object -First 1
+        if (-not $row) { throw "Load $($pending.LoadId) is of source '$($pending.SourceKey)', which audit.Source no longer has. Put the source back, or delete the load row and empty audit.LoadWindow and audit.LoadStage." }
+        Write-Log ('Resuming load {0} ({1}): {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z{4}.' -f $pending.LoadId, $pending.SourceKey, $pending.Start, $pending.End,
+                   $(if ($pending.Downloaded) { ', already downloaded - merging' } else { '' }))
+        try { Complete-Load -SourceRow $row -Load $pending }
+        catch {
+            # Nothing else can load while this one holds the tables: stop here, loudly.
+            throw "Load $($pending.LoadId) ($($pending.SourceKey)) did not finish: $($_.Exception.Message) No other source was loaded, because the unfinished load holds the load tables. Run the same command again."
+        }
+    }
+
+    if ($sources.Count -eq 0) { Write-Log 'No source is enabled in audit.Source: nothing to load.' -Level WARN; return }
+    # One load a source, in turn, until every source reaches this hour. A source far behind (the first load, or
+    # after days off) is brought up oldest first in loads of bounded size, and the others are not kept waiting
+    # behind it: each gets its turn every round.
+    $todo = [System.Collections.ArrayList]::new(); [void] $todo.AddRange(@($sources))
+    $outOfTime = $false; $blocked = $false
+    while ($todo.Count -gt 0 -and -not $outOfTime -and -not $blocked) {
+        foreach ($s in @($todo)) {
+            if ($deadline -and [datetime]::UtcNow -ge $deadline) { $outOfTime = $true; break }
+            try {
+                Assert-SourceFilter -SourceRow $s
+                $load = New-SourceLoad -SourceRow $s -NowUtc $runStart
+                if (-not $load) { $todo.Remove($s); continue }
+                Complete-Load -SourceRow $s -Load $load
+            }
+            catch {
+                $failed.Add($s.SourceKey)
+                $todo.Remove($s)
+                Write-Log ('{0}: {1}' -f $s.SourceKey, $_.Exception.Message) -Level ERROR
+                # Its unfinished load holds the load tables: the other sources wait for the next run.
+                if (Get-PendingLoad) {
+                    $waiting = @($todo | ForEach-Object SourceKey)
+                    if ($waiting.Count -gt 0) { Write-Log ("Not finished this run, behind the unfinished load: $($waiting -join ', ').") -Level WARN }
+                    $blocked = $true; break
+                }
+            }
+        }
+    }
+    if ($outOfTime) {
+        Write-Log ("The run's time limit ($MaxRunHours h) is reached with more to load for: $(@($todo | ForEach-Object SourceKey) -join ', '). The next run carries on from where each ends.") -Level WARN
+    }
+    Show-LoadState
+    if ($failed.Count -gt 0) { throw "These sources did not load: $($failed -join ', '). Run the same command again; it resumes." }
+    Write-Log 'Load complete.'
+}
+
+function Invoke-Main {
+    if (-not $LogPath) { $LogPath = Join-Path (Get-Location) ('AuditSearchLoad_{0:yyyyMMdd_HHmmss}.log' -f [datetime]::UtcNow) }
+    $script:LogFile = $LogPath
+    Write-Log "Log file: $LogPath"
+
+    Import-AuditSearchEngine 3>$null
+    $script:SqlConnStr = New-SqlConnectionString
+    if ($Status) {
+        # Reads only: no schema run, no lock.
+        try { Show-LoadState } catch { throw "Could not read the load state: $($_.Exception.GetBaseException().Message)" }
+        return
+    }
+    # One run at a time: held to the end of the run, and let go in the finally below.
+    $runLock = Enter-RunLock
+    try {
+        Initialize-AuditSearchDatabase
+        Invoke-Run
+    }
+    finally { if ($runLock) { $runLock.Dispose() } }
+}
+
+# Dot-sourcing (tests) loads the functions without running anything.
+if ($MyInvocation.InvocationName -ne '.') {
+    try { Invoke-Main }
+    catch {
+        Write-Log $_.Exception.Message -Level ERROR
+        exit 1
+    }
+}

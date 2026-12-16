@@ -1,0 +1,114 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = "Search";
+    var q = Model.Q;
+    string Local(DateTime? d) => d?.ToString("yyyy-MM-ddTHH:mm", System.Globalization.CultureInfo.InvariantCulture) ?? "";
+}
+<h1>Search audit records</h1>
+<p class="lede">SharePoint and Power Platform records from the last @Model.RetentionDays days. Times are @Model.Zone.Name.</p>
+
+<form method="get" class="filters" role="search">
+    <input type="hidden" name="run" value="1" />
+    <div class="row">
+        <label>From <input type="datetime-local" name="From" value="@Local(q.From)" required /></label>
+        <label>To <input type="datetime-local" name="To" value="@Local(q.To)" required /></label>
+        <label>Source
+            <select name="Source">
+                <option value="">All sources</option>
+                @foreach (var s in Model.Sources)
+                {
+                    <option value="@s.SourceKey" selected="@(s.SourceKey == q.Source)">@s.DisplayName</option>
+                }
+            </select>
+        </label>
+        <label>Operation <input name="Operation" value="@q.Operation" placeholder="FileDownloaded, or File*" maxlength="128" /></label>
+    </div>
+    <div class="row">
+        <label>User <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
+        <label>Item name <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
+        <label>Site, workspace or environment <input name="Location" value="@q.Location" placeholder="https://contoso.sharepoint.com/sites/finance*" maxlength="1000" /></label>
+    </div>
+    <div class="row">
+        <label>Object contains <input name="ObjectContains" value="@q.ObjectContains" placeholder="any part of the path" maxlength="400" /></label>
+        <label>Client IP <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
+        <label>Record id <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
+        <span class="actions">
+            <button type="submit">Search</button>
+            <a asp-page="/Index">Clear</a>
+        </span>
+    </div>
+    <p class="hint">A value matches exactly; end it with * to match what starts with it. "Object contains" reads every record the other filters leave, so pair it with a short date range or another filter.</p>
+</form>
+
+@if (Model.Error is not null)
+{
+    <p class="error" role="alert">@Model.Error</p>
+}
+
+@if (Model.Result is { } r)
+{
+    var last = Math.Max(1, (int)Math.Ceiling(Math.Min(r.Matches, r.CountCap) / (double)SearchService.PageSize));
+    <div class="resultbar">
+        <strong>@(r.CountCapped ? $"More than {r.CountCap:N0}" : r.Matches.ToString("N0")) record@(r.Matches == 1 ? "" : "s")</strong>
+        <span>@Model.Zone.Show(r.FromUtc) to @Model.Zone.Show(r.ToUtc) (@Model.Zone.Name)</span>
+        @if (r.Matches > 0)
+        {
+            <span class="export">
+                Export CSV:
+                <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route()">fields</a> ·
+                <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route(raw: true)">fields and raw JSON</a>
+                <span class="hint">(up to @Model.MaxExport.ToString("N0") rows; @Model.MaxExportRaw.ToString("N0") with raw JSON)</span>
+            </span>
+        }
+    </div>
+    @if (r.Matches == 0)
+    {
+        <p class="empty">No record matches. Widen the dates, or check that the source has loaded that far (Admin &gt; Health).</p>
+    }
+    else
+    {
+        <div class="tablewrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th scope="col">Time (@Model.Zone.Name)</th>
+                        <th scope="col">Source</th>
+                        <th scope="col">Operation</th>
+                        <th scope="col">User</th>
+                        <th scope="col">Item</th>
+                        <th scope="col">Site, workspace or environment</th>
+                        <th scope="col">Client IP</th>
+                        <th scope="col"><span class="sr">Open</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var row in r.Rows)
+                    {
+                        <tr>
+                            <td class="nowrap">@Model.Zone.Show(row.CreatedUtc)</td>
+                            <td>@row.SourceKey</td>
+                            <td>@row.Operation</td>
+                            <td>@row.UserId</td>
+                            <td class="wrap" title="@row.ObjectId">@(row.ItemName ?? row.ObjectId)</td>
+                            <td class="wrap">@row.Location</td>
+                            <td>@row.ClientIp</td>
+                            <td><a asp-page="/Record" asp-route-id="@row.RecordId">Open</a></td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        <nav class="pager" aria-label="Pages">
+            @if (Model.P > 1)
+            {
+                <a asp-page="/Index" asp-all-route-data="Model.Route(Model.P - 1)">Previous</a>
+            }
+            <span>Page @Model.P of @last@(r.CountCapped ? "+" : "")</span>
+            @if (r.Rows.Count == SearchService.PageSize && (Model.P < last || r.CountCapped))
+            {
+                <a asp-page="/Index" asp-all-route-data="Model.Route(Model.P + 1)">Next</a>
+            }
+        </nav>
+    }
+}

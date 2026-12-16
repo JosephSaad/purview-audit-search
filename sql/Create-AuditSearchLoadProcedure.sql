@@ -1,0 +1,252 @@
+/*
+    audit.usp_MergeAuditSearchLoad
+    ------------------------------------------------------------------------
+    Appends the one load that has finished downloading to audit.AuditRecord.
+    Structure taken from copilot-audit-backfill's audit.usp_MergeCopilotLoad.
+
+      1. Refuses unless every window of the load is Loaded and together they
+         cover its range with no gap. A load with a hole is never merged.
+      2. Keeps each window's final attempt only, one row per RecordId, and
+         reads each record's searchable fields once (audit.fnShredAuditRecord).
+      3. Leaves out, and counts by reason in audit.LoadExclusion:
+           - records older than the retention boundary (audit.RetentionCutoffUtc);
+           - records of another service than the source requires. This is the
+             exact check behind the search's service filter, and what keeps
+             OneDrive out of the SharePoint source;
+           - records an enabled exclusion rule matches.
+      4. Skips the records audit.AuditRecord already holds. Every load searches
+         a lookback again, because Purview can deliver a record hours after the
+         event; those are counted, never stored twice. The unique index on
+         RecordId is the guarantee behind this step.
+      5. Appends the rest, records the load's figures and its searches, all in
+         one transaction, then empties the window and stage tables.
+
+    Re-runnable: with nothing waiting it says so and returns. One merge at a
+    time: steps 1 to 5 hold a transaction-owned application lock, taken before
+    the load is chosen, so two merges never both find a record missing and
+    both append it.
+*/
+SET NOCOUNT ON;
+GO
+
+CREATE OR ALTER PROCEDURE audit.usp_MergeAuditSearchLoad
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @msg NVARCHAR(800), @loadId INT, @source VARCHAR(32), @start DATETIME2(0), @end DATETIME2(0),
+            @downloaded DATETIME2(0), @lock INT, @required VARCHAR(128);
+
+    BEGIN TRANSACTION;
+    EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
+                                   @LockOwner = N'Transaction', @LockTimeout = -1;
+    IF @lock < 0
+    BEGIN
+        ROLLBACK TRANSACTION;
+        RAISERROR('Merge refused: the merge lock on audit.AuditRecord was not granted (%d). Run the same command again.', 16, 1, @lock);
+        RETURN;
+    END;
+
+    SELECT TOP (1) @loadId = LoadId, @source = SourceKey, @start = RangeStartUtc, @end = RangeEndUtc, @downloaded = DownloadedUtc
+    FROM audit.Load
+    WHERE MergedUtc IS NULL
+    ORDER BY LoadId;
+
+    IF @loadId IS NULL
+    BEGIN
+        ROLLBACK TRANSACTION;
+        RAISERROR('Nothing to merge: no load is waiting.', 0, 1) WITH NOWAIT;
+        RETURN;
+    END;
+    IF @downloaded IS NULL
+    BEGIN
+        ROLLBACK TRANSACTION;
+        RAISERROR('Merge refused: load %d has not finished downloading. Run the same command again to finish it.', 16, 1, @loadId);
+        RETURN;
+    END;
+
+    /* ---- 1. Coverage ------------------------------------------------------ */
+
+    DECLARE @unfinished INT = (SELECT COUNT(*) FROM audit.LoadWindow WHERE Status NOT IN ('Loaded', 'Split'));
+    IF @unfinished > 0
+    BEGIN
+        ROLLBACK TRANSACTION;
+        RAISERROR('Merge refused: %d window(s) of load %d are not Loaded.', 16, 1, @unfinished, @loadId);
+        RETURN;
+    END;
+
+    DECLARE @gaps INT;
+    WITH w AS
+    (
+        SELECT StartUtc, LAG(EndUtc) OVER (ORDER BY StartUtc) AS PrevEnd
+        FROM audit.LoadWindow
+        WHERE Status = 'Loaded'
+    )
+    SELECT @gaps = COUNT(*) FROM w WHERE PrevEnd IS NOT NULL AND PrevEnd <> StartUtc;
+
+    IF ISNULL((SELECT MIN(StartUtc) FROM audit.LoadWindow WHERE Status = 'Loaded'), '19000101') <> @start
+       OR ISNULL((SELECT MAX(EndUtc) FROM audit.LoadWindow WHERE Status = 'Loaded'), '19000101') <> @end
+        SET @gaps += 1;
+
+    IF @gaps > 0
+    BEGIN
+        ROLLBACK TRANSACTION;
+        RAISERROR('Merge refused: the Loaded windows of load %d have %d gap(s) or overlap(s). Inspect audit.LoadWindow.', 16, 1, @loadId, @gaps);
+        RETURN;
+    END;
+
+    /* ---- 2. The load's records: final attempt, one per RecordId ----------- */
+
+    DROP TABLE IF EXISTS #cand;
+    CREATE TABLE #cand
+    (
+        RecordId            VARCHAR(64)     COLLATE DATABASE_DEFAULT NOT NULL,
+        CreatedDateTime     DATETIME2(7)    NOT NULL,
+        RecordType          VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        Operation           VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        OrganizationId      VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
+        UserType            VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
+        UserId              NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
+        UserPrincipalName   NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
+        Service             VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        ObjectId            NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
+        ClientIp            VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        AdministrativeUnits NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
+        ItemName            NVARCHAR(400)   COLLATE DATABASE_DEFAULT NULL,
+        Location            NVARCHAR(1000)  COLLATE DATABASE_DEFAULT NULL,
+        ResultStatus        NVARCHAR(64)    COLLATE DATABASE_DEFAULT NULL,
+        AuditDataGz         VARBINARY(MAX)  NULL
+    );
+
+    WITH final AS
+    (
+        SELECT s.RecordId, s.CreatedDateTime, s.RecordType, s.Operation, s.OrganizationId, s.UserType, s.UserId,
+               s.UserPrincipalName, s.Service, s.ObjectId, s.ClientIp, s.AdministrativeUnits, s.AuditDataGz,
+               ROW_NUMBER() OVER (PARTITION BY s.RecordId ORDER BY s.WindowId DESC) AS rn   -- a record on a window boundary comes back from both
+        FROM audit.LoadStage AS s
+        JOIN audit.LoadWindow AS w
+          ON  w.WindowId = s.WindowId
+          AND w.Status   = 'Loaded'
+          AND w.Attempts = s.Attempt
+    )
+    INSERT INTO #cand
+        (RecordId, CreatedDateTime, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
+         ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
+    SELECT f.RecordId, f.CreatedDateTime, f.RecordType, f.Operation, f.OrganizationId, f.UserType,
+           COALESCE(f.UserId, f.UserPrincipalName, x.JsonUserId), f.UserPrincipalName,
+           COALESCE(f.Service, x.JsonService), COALESCE(f.ObjectId, x.JsonObjectId), COALESCE(f.ClientIp, x.JsonClientIp),
+           f.AdministrativeUnits, x.ItemName, x.Location, x.ResultStatus, f.AuditDataGz
+    FROM final AS f
+    OUTER APPLY audit.fnShredAuditRecord(f.AuditDataGz) AS x
+    WHERE f.rn = 1;
+
+    DECLARE @staged BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
+    CREATE CLUSTERED INDEX CIX_cand ON #cand (RecordId);
+
+    /* ---- 3. What is left out ---------------------------------------------- */
+
+    DROP TABLE IF EXISTS #out;
+    CREATE TABLE #out (Reason NVARCHAR(200) COLLATE DATABASE_DEFAULT NOT NULL, Records BIGINT NOT NULL);
+
+    DECLARE @cutoff DATETIME2(0) = audit.RetentionCutoffUtc();
+    DELETE FROM #cand WHERE CreatedDateTime < @cutoff;
+    DECLARE @expired BIGINT = @@ROWCOUNT;
+
+    /* Another service than the source requires, by the record's own service. A record that names no service is
+       kept: the search asked for the source's service, and nothing says the record is anything else. */
+    SELECT @required = RequiredService FROM audit.Source WHERE SourceKey = @source;
+    IF @required IS NOT NULL
+    BEGIN
+        INSERT INTO #out (Reason, Records)
+        SELECT LEFT(CONCAT(N'Service: ', Service), 200), COUNT_BIG(*)
+        FROM #cand
+        WHERE Service IS NOT NULL AND Service <> @required
+        GROUP BY Service;
+
+        DELETE FROM #cand WHERE Service IS NOT NULL AND Service <> @required;
+    END;
+
+    /* Exclusion rules, one at a time in RuleId order, so each record is counted under the first rule that matches it. */
+    DECLARE @ruleId INT, @field VARCHAR(16), @value NVARCHAR(512), @n BIGINT;
+    DECLARE rules CURSOR LOCAL FAST_FORWARD FOR
+        SELECT RuleId, Field, MatchValue FROM audit.ExclusionRule
+        WHERE Enabled = 1 AND (SourceKey IS NULL OR SourceKey = @source)
+        ORDER BY RuleId;
+    OPEN rules;
+    FETCH NEXT FROM rules INTO @ruleId, @field, @value;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        DELETE FROM #cand
+        WHERE (@field = 'UserId'     AND UserId     = @value)
+           OR (@field = 'Operation'  AND Operation  = @value)
+           OR (@field = 'UserType'   AND UserType   = @value)
+           OR (@field = 'RecordType' AND RecordType = @value);
+        SET @n = @@ROWCOUNT;
+        IF @n > 0
+            INSERT INTO #out (Reason, Records) VALUES (LEFT(CONCAT(N'Rule ', @ruleId, N': ', @field, N' = ', @value), 200), @n);
+        FETCH NEXT FROM rules INTO @ruleId, @field, @value;
+    END;
+    CLOSE rules;
+    DEALLOCATE rules;
+
+    DECLARE @excluded BIGINT = ISNULL((SELECT SUM(Records) FROM #out), 0);
+
+    /* ---- 4. Skip what is already there ------------------------------------ */
+
+    DELETE c
+    FROM #cand AS c
+    WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.RecordId = c.RecordId);
+    DECLARE @already BIGINT = @@ROWCOUNT;
+    DECLARE @added BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
+
+    /* ---- 5. Append, in the same transaction ------------------------------- */
+
+    INSERT INTO audit.AuditRecord
+        (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, OrganizationId, UserType, UserId, UserPrincipalName,
+         ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz, LoadId)
+    SELECT c.CreatedDateTime, c.RecordId, @source, c.RecordType, c.Operation, c.Service, c.OrganizationId, c.UserType, c.UserId,
+           c.UserPrincipalName, c.ObjectId, c.ClientIp, c.AdministrativeUnits, c.ItemName, c.Location, c.ResultStatus,
+           c.AuditDataGz, @loadId
+    FROM #cand AS c;
+
+    DELETE FROM audit.LoadExclusion WHERE LoadId = @loadId;
+    INSERT INTO audit.LoadExclusion (LoadId, Reason, Records)
+    SELECT @loadId, Reason, SUM(Records) FROM #out GROUP BY Reason;
+
+    /* The searches the load took, kept past the windows emptied below: one row per submission, at the window's last
+       submission time, for the next load's 24-hour count. */
+    DECLARE @searches INT, @resubmitted INT;
+    SELECT @searches = COUNT(CASE WHEN Submissions > 0 THEN 1 END), @resubmitted = COUNT(CASE WHEN Submissions > 1 THEN 1 END)
+    FROM audit.LoadWindow;
+
+    INSERT INTO audit.SearchSubmission (SubmittedUtc, LoadId, SourceKey)
+    SELECT w.SubmittedUtc, @loadId, @source
+    FROM audit.LoadWindow AS w
+    CROSS APPLY (SELECT TOP (w.Submissions) 1 AS One FROM sys.all_objects) AS n
+    WHERE w.SubmittedUtc IS NOT NULL AND w.Submissions > 0;
+
+    DELETE FROM audit.SearchSubmission WHERE SubmittedUtc < DATEADD(DAY, -2, SYSUTCDATETIME());
+
+    UPDATE audit.Load
+    SET MergedUtc = SYSUTCDATETIME(), RowsStaged = @staged, RowsAdded = @added, RowsAlreadyLoaded = @already,
+        RowsExcluded = @excluded, RowsExpired = @expired, Searches = @searches, SearchesResubmitted = @resubmitted
+    WHERE LoadId = @loadId AND MergedUtc IS NULL;
+    IF @@ROWCOUNT = 0   -- cannot happen under the lock; if it ever does, nothing is appended twice
+        THROW 50120, N'Merge refused: the load was merged by another run meanwhile.', 1;
+
+    COMMIT TRANSACTION;
+
+    TRUNCATE TABLE audit.LoadStage;
+    TRUNCATE TABLE audit.LoadWindow;
+
+    SET @msg = CONCAT(N'Load ', @loadId, N' (', @source, N') merged: ', FORMAT(@staged, 'N0'), N' record(s) in ',
+                      CONVERT(NVARCHAR(16), @start, 120), N'Z -> ', CONVERT(NVARCHAR(16), @end, 120), N'Z; ',
+                      FORMAT(@added, 'N0'), N' new, ', FORMAT(@already, 'N0'), N' already loaded, ',
+                      FORMAT(@excluded, 'N0'), N' left out as not relevant, ', FORMAT(@expired, 'N0'), N' past retention.');
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+
+    SELECT @loadId AS LoadId, @source AS SourceKey, @start AS RangeStartUtc, @end AS RangeEndUtc, @staged AS RowsStaged,
+           @added AS RowsAdded, @already AS RowsAlreadyLoaded, @excluded AS RowsExcluded, @expired AS RowsExpired;
+END;
+GO

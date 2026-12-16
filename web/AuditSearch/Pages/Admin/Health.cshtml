@@ -1,0 +1,108 @@
+@page
+@model AuditSearch.Pages.Admin.HealthModel
+@{
+    ViewData["Title"] = "Health";
+    string T(DateTime? d) => d is { } v ? Model.Zone.Show(v) : "never";
+}
+<h1>Health</h1>
+<p class="lede">What is loaded, how far, and what the last runs did. Times are @Model.Zone.Name. Records are kept @Model.RetentionDays days.</p>
+
+@if (Model.Pending is { } p)
+{
+    <p class="notice">Load @p.LoadId (@p.SourceKey) is in progress or waiting to resume: @T(p.RangeStartUtc) to @T(p.RangeEndUtc), started @T(p.StartedUtc)@(p.DownloadedUtc is null ? "" : ", downloaded, waiting to merge"). The next run finishes it before any other source loads.</p>
+}
+<p>Audit searches submitted in the last 24 hours: <strong>@Model.Searches</strong> of the @Model.Budget this site allows itself. Microsoft allows about 200 for the whole tenant, shared with every other tool that searches the audit log.</p>
+
+<h2>Sources</h2>
+<div class="tablewrap">
+<table>
+    <thead><tr><th scope="col">Source</th><th scope="col">State</th><th scope="col" class="num">Records held</th><th scope="col">Oldest</th><th scope="col">Newest</th><th scope="col">Data ends</th><th scope="col">Last load merged</th><th scope="col" class="num">Added</th><th scope="col" class="num">Already loaded</th><th scope="col" class="num">Left out</th><th scope="col" class="num">Searches</th></tr></thead>
+    <tbody>
+    @foreach (var s in Model.Sources)
+    {
+        <tr>
+            <td>@s.DisplayName</td>
+            <td>@(s.Enabled ? "On" : "Off")</td>
+            <td class="num">@s.Records.ToString("N0")</td>
+            <td class="nowrap">@T(s.OldestUtc)</td>
+            <td class="nowrap">@T(s.NewestUtc)</td>
+            <td class="nowrap">@T(s.DataEndsUtc)</td>
+            <td class="nowrap">@T(s.LastMergedUtc)</td>
+            <td class="num">@s.LastAdded?.ToString("N0")</td>
+            <td class="num">@s.LastAlreadyLoaded?.ToString("N0")</td>
+            <td class="num">@s.LastExcluded?.ToString("N0")</td>
+            <td class="num">@s.LastSearches</td>
+        </tr>
+    }
+    </tbody>
+</table>
+</div>
+<p class="hint">"Data ends" is the end of the last merged load: a search past it finds nothing yet. "Already loaded" counts the lookback, which every load searches again because Purview can deliver a record hours after the event; those are never stored twice.</p>
+
+<h2>Left out by each source's last load</h2>
+@if (Model.Exclusions.Count == 0)
+{
+    <p class="empty">Nothing was left out.</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Source</th><th scope="col">Reason</th><th scope="col" class="num">Records</th></tr></thead>
+        <tbody>
+        @foreach (var x in Model.Exclusions)
+        {
+            <tr><td>@x.SourceKey</td><td>@x.Reason</td><td class="num">@x.Records.ToString("N0")</td></tr>
+        }
+        </tbody>
+    </table>
+    </div>
+}
+
+<h2>Pipeline runs</h2>
+@if (Model.Runs.Count == 0)
+{
+    <p class="empty">No run yet. Register the scheduled task with tools\Install-AuditSearchJobServer.ps1.</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Run</th><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">Status</th><th scope="col">Failed at</th><th scope="col">Detail</th><th scope="col">Server</th></tr></thead>
+        <tbody>
+        @foreach (var r in Model.Runs)
+        {
+            <tr>
+                <td>@r.RunId</td><td class="nowrap">@T(r.StartedUtc)</td><td class="nowrap">@(r.EndedUtc is null ? "" : T(r.EndedUtc))</td>
+                <td class="@(r.Status == "Failed" ? "bad" : "")">@(r.Status == "Running" && r.StartedUtc < DateTime.UtcNow.AddHours(-20) ? "Stopped without finishing" : r.Status)</td>
+                <td>@r.FailedStep</td><td class="wrap pre">@r.Detail</td><td>@r.Host</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+    @if (Model.CertificateExpires is { } e)
+    {
+        <p class="@(e < DateTime.UtcNow.AddDays(30) ? "error" : "hint")">The app certificate the load signs in with expires @e.ToString("yyyy-MM-dd"). The load stops when it does.</p>
+    }
+}
+
+<h2>Retention purges</h2>
+@if (Model.Purges.Count == 0)
+{
+    <p class="empty">No purge yet. The pipeline purges after every load.</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">Deleted records older than</th><th scope="col" class="num">Days kept</th><th scope="col" class="num">Records deleted</th></tr></thead>
+        <tbody>
+        @foreach (var x in Model.Purges)
+        {
+            <tr><td class="nowrap">@T(x.StartedUtc)</td><td class="nowrap">@(x.EndedUtc is null ? "not finished" : T(x.EndedUtc))</td><td class="nowrap">@T(x.CutoffUtc)</td><td class="num">@x.RetentionDays</td><td class="num">@x.RecordsDeleted?.ToString("N0")@(x.WhatIf ? " (report only)" : "")</td></tr>
+        }
+        </tbody>
+    </table>
+    </div>
+}

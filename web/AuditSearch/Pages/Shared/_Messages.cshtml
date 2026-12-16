@@ -1,0 +1,8 @@
+@{
+    var message = TempData.Peek("Message") as string;
+    var problem = TempData.Peek("Problem") as string;
+    TempData.Remove("Message");
+    TempData.Remove("Problem");
+}
+@if (!string.IsNullOrEmpty(message)) { <p class="notice" role="status">@message</p> }
+@if (!string.IsNullOrEmpty(problem)) { <p class="error" role="alert">@problem</p> }

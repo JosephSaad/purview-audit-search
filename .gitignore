@@ -1,0 +1,7 @@
+bin/
+obj/
+*.log
+logs/
+appsettings.Production.json
+.vs/
+*.user

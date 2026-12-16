@@ -1,0 +1,98 @@
+@page
+@model AuditSearch.Pages.Admin.SourcesModel
+@{
+    ViewData["Title"] = "Sources and retention";
+}
+<h1>Sources and retention</h1>
+<partial name="_Messages" />
+
+<h2>Retention</h2>
+<form method="post" asp-page-handler="Retention" class="inline">
+    <label>Keep records for <input type="number" name="days" value="@Model.RetentionDays" min="1" max="180" required /> days</label>
+    <button type="submit">Save</button>
+</form>
+<p class="hint">Counted from each record's own time, in UTC. A record older than this is not loaded, is not shown by any search, and is deleted by the next run. Shortening it takes effect on what is shown at once.</p>
+
+<h2>Time zone shown</h2>
+<form method="post" asp-page-handler="Zone" class="inline">
+    <label>Show times in <input name="zone" value="@Model.ZoneName" maxlength="64" required /></label>
+    <button type="submit">Save</button>
+</form>
+<p class="hint">A Windows zone name, such as Eastern Standard Time. It changes what pages and exports show; records are stored in UTC.</p>
+
+<h2>Sources</h2>
+<p class="hint">Each source is one audit search filter. Switching one off stops its loads; what is held stays until it ages out.</p>
+<div class="tablewrap">
+<table>
+    <thead><tr><th scope="col">Source</th><th scope="col">What it asks Purview for</th><th scope="col">Kept only when the service is</th><th scope="col">State</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
+    <tbody>
+    @foreach (var s in Model.Sources)
+    {
+        <tr>
+            <td><strong>@s.DisplayName</strong><br /><span class="hint">@s.Note</span></td>
+            <td class="wrap">
+                @if (s.Services is not null) { <div>Services: @s.Services</div> }
+                @if (s.RecordTypes is not null) { <div>Record types: @s.RecordTypes.Replace(",", ", ")</div> }
+                @if (s.Operations is not null) { <div>Operations: @s.Operations.Replace(",", ", ")</div> }
+            </td>
+            <td>@(s.RequiredService ?? "any")</td>
+            <td>@(s.Enabled ? "On" : "Off")</td>
+            <td>
+                <form method="post" asp-page-handler="Source">
+                    <input type="hidden" name="key" value="@s.SourceKey" />
+                    <input type="hidden" name="enabled" value="@(s.Enabled ? "false" : "true")" />
+                    <button type="submit" class="quiet">@(s.Enabled ? "Switch off" : "Switch on")</button>
+                </form>
+            </td>
+        </tr>
+    }
+    </tbody>
+</table>
+</div>
+
+<h2>Exclusion rules</h2>
+<p class="hint">Records a rule matches are left out as not relevant, and counted on Health. A value is matched exactly. OneDrive is left out of SharePoint by the source itself (its service must be SharePoint), not by a rule.</p>
+<div class="tablewrap">
+<table>
+    <thead><tr><th scope="col">Source</th><th scope="col">Field</th><th scope="col">Value</th><th scope="col">Why</th><th scope="col">State</th><th scope="col">Changed</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
+    <tbody>
+    @foreach (var r in Model.Rules)
+    {
+        <tr>
+            <td>@(r.SourceKey ?? "All sources")</td><td>@r.Field</td><td>@r.MatchValue</td><td class="wrap">@r.Note</td>
+            <td>@(r.Enabled ? "On" : "Off")</td><td class="nowrap">@Model.Zone.Show(r.UpdatedUtc) by @r.UpdatedBy</td>
+            <td class="buttons">
+                <form method="post" asp-page-handler="Rule">
+                    <input type="hidden" name="id" value="@r.RuleId" />
+                    <input type="hidden" name="enabled" value="@(r.Enabled ? "false" : "true")" />
+                    <button type="submit" class="quiet">@(r.Enabled ? "Switch off" : "Switch on")</button>
+                </form>
+                <form method="post" asp-page-handler="Rule">
+                    <input type="hidden" name="id" value="@r.RuleId" />
+                    <input type="hidden" name="delete" value="true" />
+                    <button type="submit" class="quiet danger">Delete</button>
+                </form>
+            </td>
+        </tr>
+    }
+    </tbody>
+</table>
+</div>
+<form method="post" asp-page-handler="AddRule" class="filters">
+    <div class="row">
+        <label>Source
+            <select name="source">
+                <option value="">All sources</option>
+                @foreach (var s in Model.Sources) { <option value="@s.SourceKey">@s.DisplayName</option> }
+            </select>
+        </label>
+        <label>Field
+            <select name="field">
+                @foreach (var f in AuditSearch.Pages.Admin.SourcesModel.Fields) { <option>@f</option> }
+            </select>
+        </label>
+        <label>Value <input name="value" maxlength="512" required /></label>
+        <label>Why <input name="note" maxlength="400" /></label>
+        <span class="actions"><button type="submit">Add rule</button></span>
+    </div>
+</form>

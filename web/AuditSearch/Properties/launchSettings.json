@@ -1,0 +1,9 @@
+{
+  "profiles": {
+    "AuditSearch": {
+      "commandName": "Project",
+      "applicationUrl": "https://localhost:5443",
+      "environmentVariables": { "ASPNETCORE_ENVIRONMENT": "Development" }
+    }
+  }
+}

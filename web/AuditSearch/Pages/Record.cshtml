@@ -1,0 +1,34 @@
+@page
+@model RecordModel
+@{
+    ViewData["Title"] = "Record";
+    var r = Model.Record;
+}
+@if (r is null)
+{
+    <h1>Record not found</h1>
+    <p class="empty">No record with that id is held. It may be older than the retention period, or left out as not relevant, or the id may be mistyped.</p>
+    <p><a asp-page="/Index">Back to search</a></p>
+}
+else
+{
+    <h1>@r.Operation <span class="muted">@r.SourceKey</span></h1>
+    <dl class="fields">
+        <dt>Time (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc)</dd>
+        <dt>Time (UTC)</dt><dd>@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff")</dd>
+        <dt>Record id</dt><dd>@r.RecordId</dd>
+        <dt>Record type</dt><dd>@r.RecordType</dd>
+        <dt>Service</dt><dd>@r.Service</dd>
+        <dt>User</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({r.UserType})")</dd>
+        <dt>Item</dt><dd>@r.ItemName</dd>
+        <dt>Site, workspace or environment</dt><dd>@r.Location</dd>
+        <dt>Object</dt><dd class="wrap">@r.ObjectId</dd>
+        <dt>Client IP</dt><dd>@r.ClientIp</dd>
+        <dt>Result</dt><dd>@r.ResultStatus</dd>
+        <dt>Loaded (UTC)</dt><dd>@r.LoadedUtc.ToString("yyyy-MM-dd HH:mm") in load @r.LoadId</dd>
+    </dl>
+    <h2>Raw record</h2>
+    <p class="hint">The record as Microsoft Purview returned it, unchanged.</p>
+    <pre class="json">@Model.Json</pre>
+    <p><a asp-page="/Index">Back to search</a></p>
+}

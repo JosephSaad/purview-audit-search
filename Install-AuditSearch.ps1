@@ -1,0 +1,191 @@
+#Requires -Version 7.2
+<#
+.SYNOPSIS
+    Creates or upgrades the Purview Audit Search database.
+
+.DESCRIPTION
+    Safe to run again at any time: it creates what is missing, upgrades what is there, and keeps every setting it is
+    not given. Run it once before the first load, and again after copying in a newer version.
+
+      1. Creates the database when it does not exist (SIMPLE recovery: the bulk loads are minimally logged, and the
+         data can be loaded again from Purview for as long as Purview keeps it).
+      2. Runs every script in sql\ in order.
+      3. Stores the settings given: -RetentionDays (180 unless set) and -ReportingTimeZone (UTC unless set).
+      4. Gives -ServiceAccount (the account the scheduled load runs as) ownership of the build, and adds
+         -WebAppAccount (the site's application pool account) to the role AuditSearchWebApp, which can run the
+         search procedures and cannot select the records.
+
+    Holds the run lock (AuditSearch.Run): it stops at once if a load or the pipeline is running.
+
+    The account running this needs to create the database (or be db_owner of one a DBA created) and, for the two
+    accounts, to create logins (securityadmin), or pass -SkipLogins and have a DBA create them.
+
+.EXAMPLE
+    ./Install-AuditSearch.ps1 -SqlServer sql01 -ServiceAccount 'CONTOSO\svc-auditsearch$' -WebAppAccount 'CONTOSO\svc-auditweb$'
+
+.EXAMPLE
+    ./Install-AuditSearch.ps1 -SqlServer sql01 -RetentionDays 180 -ReportingTimeZone 'Eastern Standard Time'
+#>
+[CmdletBinding(SupportsShouldProcess)]
+param(
+    [Parameter(Mandatory)] [string] $SqlServer,
+    [string] $Database = 'PurviewAuditSearch',
+    [switch] $TrustServerCertificate,
+    [string] $ServiceAccount,
+    [string] $WebAppAccount,
+    [switch] $SkipLogins,
+    [ValidateRange(1, 180)] [int] $RetentionDays,
+    [string] $ReportingTimeZone
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'tools' 'RunLock.ps1')
+
+# The scripts, in the order they must run. A new script is added here; none is renamed to make room.
+$script:SqlScripts = @(
+    'Create-AuditSearchSchema.sql'
+    'Create-AuditSearchLoadProcedure.sql'
+    'Create-AuditSearchPurgeProcedure.sql'
+    'Create-AuditSearchAppSchema.sql'
+)
+
+function Write-Step { param([string] $Message) Write-Host ('{0:HH:mm:ss}  {1}' -f (Get-Date), $Message) }
+
+function New-InstallConnectionString {
+    param([string] $Catalog, [switch] $Unpooled)
+    $b = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+    $b['Data Source'] = $SqlServer; $b['Initial Catalog'] = $Catalog; $b['Integrated Security'] = $true
+    $b['Encrypt'] = $true; $b['TrustServerCertificate'] = [bool] $TrustServerCertificate
+    $b['Application Name'] = 'AuditSearchInstall'
+    if ($Unpooled) { $b['Pooling'] = $false }
+    $b.ConnectionString
+}
+
+function Invoke-InstallSql {
+    param([Parameter(Mandatory)][string] $Sql, [string] $Catalog = $Database, [hashtable] $Parameters = @{}, [switch] $Scalar, [int] $TimeoutSeconds = 600)
+    $c = [System.Data.SqlClient.SqlConnection]::new((New-InstallConnectionString -Catalog $Catalog))
+    $c.add_InfoMessage({ param($source, $e) foreach ($m in $e.Errors) { Write-Host ('          ' + $m.Message) } })
+    try {
+        $c.Open()
+        $cmd = $c.CreateCommand(); $cmd.CommandText = $Sql; $cmd.CommandTimeout = $TimeoutSeconds
+        foreach ($k in $Parameters.Keys) { [void] $cmd.Parameters.AddWithValue($k, $(if ($null -eq $Parameters[$k]) { [DBNull]::Value } else { $Parameters[$k] })) }
+        if ($Scalar) { return $cmd.ExecuteScalar() }
+        [void] $cmd.ExecuteNonQuery()
+    }
+    finally { $c.Dispose() }
+}
+
+function Invoke-SqlFile {
+    <# Runs a script with GO separators, split the way sqlcmd does: GO alone on a line (CRLF or LF). #>
+    param([Parameter(Mandatory)][string] $Path)
+    $text = Get-Content -LiteralPath $Path -Raw
+    foreach ($batch in [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*(?:--[^\r\n]*)?\r?$')) {
+        if (-not [string]::IsNullOrWhiteSpace($batch)) { Invoke-InstallSql -Sql $batch }
+    }
+}
+
+function ConvertTo-SqlName { param([string] $Name) '[' + $Name.Replace(']', ']]') + ']' }
+
+function Set-InstallSetting {
+    <# Given now, else what is there, else the default. Returns the value in force. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string] $Name, $Given, [Parameter(Mandatory)][string] $Default)
+    $current = Invoke-InstallSql -Scalar -Sql 'SELECT Value FROM audit.PipelineSetting WHERE Name = @n' -Parameters @{ '@n' = $Name }
+    $has = $null -ne $current -and $current -isnot [DBNull]
+    if ($null -ne $Given -and "$Given" -ne '') { $value = [string] $Given }
+    elseif ($has) { return [string] $current }
+    else { $value = $Default }
+    if ($PSCmdlet.ShouldProcess("$Database audit.PipelineSetting", "Set $Name = $value")) {
+        Invoke-InstallSql -Sql @'
+MERGE audit.PipelineSetting WITH (HOLDLOCK) AS t
+USING (SELECT @n AS Name, @v AS Value) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = s.Value, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
+'@ -Parameters @{ '@n' = $Name; '@v' = $value }
+    }
+    return $value
+}
+
+function Grant-DatabaseAccess {
+    <# A login for the account when it has none, a user for it in the database (found by SID, not by name), and the role. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string] $Account, [Parameter(Mandatory)][string] $Role)
+    $login = ConvertTo-SqlName $Account
+    if (-not $SkipLogins) {
+        $exists = Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.server_principals WHERE name = @a' -Parameters @{ '@a' = $Account }
+        if ([int] $exists -eq 0 -and $PSCmdlet.ShouldProcess($SqlServer, "Create login $Account")) {
+            Invoke-InstallSql -Catalog 'master' -Sql "CREATE LOGIN $login FROM WINDOWS;"
+            Write-Step "Login created: $Account."
+        }
+    }
+    # The account may own the database or be in it under another name: look it up by the login's SID.
+    $user = Invoke-InstallSql -Scalar -Sql 'SELECT name FROM sys.database_principals WHERE sid = SUSER_SID(@a)' -Parameters @{ '@a' = $Account }
+    if ($null -eq $user -or $user -is [DBNull]) {
+        if ($null -eq (Invoke-InstallSql -Scalar -Sql 'SELECT SUSER_SID(@a)' -Parameters @{ '@a' = $Account }) -or
+            (Invoke-InstallSql -Scalar -Sql 'SELECT SUSER_SID(@a)' -Parameters @{ '@a' = $Account }) -is [DBNull]) {
+            throw "SQL Server does not know the account $Account. Check the name (DOMAIN\name; a gMSA ends in `$), or have a DBA create its login and run this again."
+        }
+        if ($PSCmdlet.ShouldProcess($Database, "Create user $Account")) { Invoke-InstallSql -Sql "CREATE USER $login FOR LOGIN $login;" }
+        $user = $Account
+    }
+    if ([string] $user -eq 'dbo') { Write-Step "$Account owns $Database already: no role needed."; return }
+    if ($PSCmdlet.ShouldProcess($Database, "Add $user to $Role")) {
+        Invoke-InstallSql -Sql "ALTER ROLE $(ConvertTo-SqlName $Role) ADD MEMBER $(ConvertTo-SqlName ([string] $user));"
+    }
+    Write-Step "$Account is in $Role."
+}
+
+function Invoke-Main {
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    $version = [int] (Invoke-InstallSql -Catalog 'master' -Scalar -Sql "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT)")
+    if ($version -lt 14) { throw "SQL Server 2017 or later is needed; $SqlServer is version $version." }
+
+    $exists = [int] (Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.databases WHERE name = @d' -Parameters @{ '@d' = $Database })
+    if ($exists -eq 0) {
+        if ($PSCmdlet.ShouldProcess($SqlServer, "Create database $Database")) {
+            $db = ConvertTo-SqlName $Database
+            Invoke-InstallSql -Catalog 'master' -Sql "CREATE DATABASE $db; ALTER DATABASE $db SET RECOVERY SIMPLE;"
+            Write-Step "Database $Database created (SIMPLE recovery)."
+        }
+        else { return }
+    }
+    else { Write-Step "Database $Database exists: upgrading in place." }
+
+    $level = [int] (Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT compatibility_level FROM sys.databases WHERE name = @d' -Parameters @{ '@d' = $Database })
+    if ($level -lt 130) { throw "$Database is at compatibility level $level; 130 or higher is needed. ALTER DATABASE $(ConvertTo-SqlName $Database) SET COMPATIBILITY_LEVEL = 140;" }
+
+    $lock = [System.Data.SqlClient.SqlConnection]::new((New-InstallConnectionString -Catalog $Database -Unpooled))
+    try {
+        $lock.Open()
+        $cmd = $lock.CreateCommand()
+        $cmd.CommandText = "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = N'AuditSearch.Run', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @r;"
+        if ([int] $cmd.ExecuteScalar() -lt 0) {
+            throw "A load or the pipeline is using $Database now. Nothing was changed. Run this again when it has finished. $(Get-RunLockHolder $lock.ConnectionString)"
+        }
+
+        foreach ($name in $script:SqlScripts) {
+            $path = Join-Path $PSScriptRoot 'sql' $name
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing script: $path. Copy the whole release folder." }
+            if ($PSCmdlet.ShouldProcess($Database, "Run $name")) { Write-Step "Running $name"; Invoke-SqlFile -Path $path }
+        }
+
+        if ($ReportingTimeZone) {
+            $ok = Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.time_zone_info WHERE name = @z' -Parameters @{ '@z' = $ReportingTimeZone }
+            if ([int] $ok -eq 0) { throw "'$ReportingTimeZone' is not a time zone SQL Server knows. Use a Windows zone name, as in: SELECT name FROM sys.time_zone_info." }
+        }
+        $days = Set-InstallSetting -Name 'RetentionDays' -Given $(if ($PSBoundParameters.ContainsKey('RetentionDays')) { $RetentionDays }) -Default '180'
+        $zone = Set-InstallSetting -Name 'ReportingTimeZone' -Given $ReportingTimeZone -Default 'UTC'
+        Write-Step "Records are kept $days day(s). Times are shown in $zone."
+
+        # The scheduled load runs the schema scripts at every start and bulk loads: it owns the build.
+        if ($ServiceAccount) { Grant-DatabaseAccess -Account $ServiceAccount -Role 'db_owner' }
+        if ($WebAppAccount)  { Grant-DatabaseAccess -Account $WebAppAccount -Role 'AuditSearchWebApp' }
+    }
+    finally { $lock.Dispose() }
+
+    Write-Step 'Done. Next: tools\Install-AuditSearchJobServer.ps1 on the job server, then web\Install-AuditSearchSite.ps1 on the web server.'
+}
+
+if ($MyInvocation.InvocationName -ne '.') { Invoke-Main }

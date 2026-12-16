@@ -1,0 +1,37 @@
+@{
+    var viewer = ViewData["Viewer"] as Viewer;
+    var path = Context.Request.Path.Value ?? "/";
+    string On(string prefix, bool exact = false) => (exact ? path == prefix || path == "/Index" : path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) ? "on" : "";
+}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@ViewData["Title"] - Purview Audit Search</title>
+    <link rel="stylesheet" href="~/site.css" asp-append-version="true" />
+</head>
+<body>
+    <header class="top">
+        <a class="brand" asp-page="/Index">Purview Audit Search</a>
+        <nav aria-label="Main">
+            @if (viewer?.CanSearch == true)
+            {
+                <a class="@On("/", true)" asp-page="/Index">Search</a>
+            }
+            @if (viewer?.IsAdmin == true)
+            {
+                <a class="@On("/Admin/Health")" asp-page="/Admin/Health">Health</a>
+                <a class="@On("/Admin/Sources")" asp-page="/Admin/Sources">Sources and retention</a>
+                <a class="@On("/Admin/Access")" asp-page="/Admin/Access">Access</a>
+                <a class="@On("/Admin/Log")" asp-page="/Admin/Log">Access log</a>
+            }
+        </nav>
+        <span class="who">@viewer?.Name</span>
+    </header>
+    <main>
+        @RenderBody()
+    </main>
+    <footer>SharePoint and Power Platform audit records from Microsoft Purview. Every search, record opened and export is logged.</footer>
+</body>
+</html>

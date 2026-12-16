@@ -1,0 +1,421 @@
+/*
+    Purview Audit Search - schema
+    ------------------------------------------------------------------------
+    Idempotent: creates what is missing, adds what a newer version needs, never
+    drops data. Install-AuditSearch.ps1 runs it on every install and upgrade,
+    and Invoke-AuditSearchLoad.ps1 runs it at every start.
+
+    What it holds:
+
+      audit.Source           what is collected: one row per source, each one audit search filter
+      audit.ExclusionRule    what is left out of a source as not relevant (system accounts)
+      audit.Load             one row per load of one source: its range, and what the merge did
+      audit.LoadWindow       the engine's state for the load in progress (resume reads this)
+      audit.LoadStage        the landing heap for the load in progress
+      audit.LoadExclusion    what each merge left out, by reason
+      audit.SearchSubmission the audit searches submitted, kept two days: the 24-hour budget
+      audit.AuditRecord      the records: one row per RecordId, raw JSON gzip-compressed
+      audit.PipelineSetting  settings, one row each; audit.SettingInt / audit.ReportingTimeZone read them
+      audit.PipelineRun      one row per pipeline run, audit.PipelineRunStep one per step
+      audit.PurgeRun         one row per retention purge
+
+    Design decisions:
+
+      * A record is its RecordId. audit.AuditRecord has a unique index on it, so
+        no path can store a record twice: the merge skips what is there, and the
+        index refuses what a defect would add.
+      * Rowstore, clustered on (CreatedUtc, RecordId). Searches seek a date range
+        and the purge deletes from the old end of the same key. A columnstore
+        (as copilot-audit-backfill uses) does neither.
+      * Retention is by the record's own time (CreatedUtc), in UTC. One function,
+        audit.RetentionCutoffUtc(), gives the boundary to the merge, the purge
+        and the search, so a record past it is never loaded, kept or shown.
+      * Raw JSON is stored as gzip of UTF-16LE, which is what COMPRESS() makes:
+        CAST(DECOMPRESS(AuditDataGz) AS NVARCHAR(MAX)) reads it back unchanged.
+
+    Requires SQL Server 2017 or later, compatibility level 130 or higher.
+*/
+SET NOCOUNT ON;
+
+IF SCHEMA_ID(N'audit') IS NULL
+    EXEC (N'CREATE SCHEMA audit AUTHORIZATION dbo;');
+GO
+
+/* ---- Settings ----------------------------------------------------------- */
+
+IF OBJECT_ID(N'audit.PipelineSetting', N'U') IS NULL
+    CREATE TABLE audit.PipelineSetting
+    (
+        Name       SYSNAME         NOT NULL CONSTRAINT PK_PipelineSetting PRIMARY KEY,
+        Value      NVARCHAR(400)   NULL,
+        UpdatedUtc DATETIME2(0)    NOT NULL CONSTRAINT DF_PipelineSetting_Updated DEFAULT (SYSUTCDATETIME()),
+        UpdatedBy  NVARCHAR(256)   NOT NULL CONSTRAINT DF_PipelineSetting_By DEFAULT (SUSER_SNAME())
+    );
+GO
+
+/* A whole-number setting, or the default when it is missing or not a number. */
+CREATE OR ALTER FUNCTION audit.SettingInt (@Name SYSNAME, @Default INT)
+RETURNS INT
+AS
+BEGIN
+    RETURN COALESCE((SELECT TRY_CONVERT(INT, Value) FROM audit.PipelineSetting WHERE Name = @Name), @Default);
+END;
+GO
+
+/* The zone the site shows times in. Storage, ordering and retention are UTC. */
+CREATE OR ALTER FUNCTION audit.ReportingTimeZone ()
+RETURNS SYSNAME
+AS
+BEGIN
+    RETURN COALESCE((SELECT Value FROM audit.PipelineSetting WHERE Name = N'ReportingTimeZone'), N'UTC');
+END;
+GO
+
+/*  The retention boundary: a record created before it is not loaded, not kept
+    and not shown. RetentionDays is 180 unless set, which is as long as Purview
+    itself keeps these records; a value outside 1 to 180 is read as 180
+    (nothing older can be loaded anyway, and 0 would empty the table). */
+CREATE OR ALTER FUNCTION audit.RetentionCutoffUtc ()
+RETURNS DATETIME2(0)
+AS
+BEGIN
+    DECLARE @days INT = audit.SettingInt(N'RetentionDays', 180);
+    IF @days < 1 OR @days > 180 SET @days = 180;
+    RETURN DATEADD(DAY, -@days, SYSUTCDATETIME());
+END;
+GO
+
+/* ---- Sources and relevance ---------------------------------------------- */
+
+/*  One row per source. A source is one audit search filter: services (the
+    record's Workload), record types, operations, comma-separated, any of them
+    empty but not all. RequiredService is checked exactly at the merge, because
+    a service filter is not an equality test: the SharePoint source keeps only
+    records whose service is SharePoint, which is what keeps OneDrive out (both
+    share the record type SharePointFileOperation). */
+IF OBJECT_ID(N'audit.Source', N'U') IS NULL
+    CREATE TABLE audit.Source
+    (
+        SourceKey       VARCHAR(32)     NOT NULL CONSTRAINT PK_Source PRIMARY KEY,
+        DisplayName     NVARCHAR(100)   NOT NULL,
+        Services        NVARCHAR(400)   NULL,
+        RecordTypes     NVARCHAR(2000)  NULL,
+        Operations      NVARCHAR(2000)  NULL,
+        RequiredService VARCHAR(128)    NULL,
+        Enabled         BIT             NOT NULL CONSTRAINT DF_Source_Enabled DEFAULT (1),
+        SortOrder       INT             NOT NULL CONSTRAINT DF_Source_Sort DEFAULT (100),
+        Note            NVARCHAR(400)   NULL,
+        UpdatedUtc      DATETIME2(0)    NOT NULL CONSTRAINT DF_Source_Updated DEFAULT (SYSUTCDATETIME()),
+        UpdatedBy       NVARCHAR(256)   NOT NULL CONSTRAINT DF_Source_By DEFAULT (SUSER_SNAME()),
+        CONSTRAINT CK_Source_Filter CHECK (Services IS NOT NULL OR RecordTypes IS NOT NULL OR Operations IS NOT NULL)
+    );
+GO
+
+/*  The sources as shipped. A row is added only when its key is missing: a
+    source someone changed or switched off stays as they left it. */
+INSERT INTO audit.Source (SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, SortOrder, Note)
+SELECT v.SourceKey, v.DisplayName, v.Services, v.RecordTypes, v.Operations, v.RequiredService, v.SortOrder, v.Note
+FROM (VALUES
+    ('SharePoint', N'SharePoint', N'SharePoint', NULL, NULL, 'SharePoint', 10,
+        N'Every record whose service is SharePoint: files, sharing, lists, sites, permissions, pages. OneDrive is a different service and is left out.'),
+    ('PowerBI', N'Power BI', NULL, N'PowerBIAudit,PowerBIDlp', NULL, NULL, 20,
+        N'Power BI activity: reports viewed, exports, shares, dataset and workspace changes.'),
+    ('PowerPlatform', N'Power Apps, Power Automate, Power Pages and admin', NULL,
+        N'PowerAppsApp,PowerAppsPlan,PowerAppsResource,MicrosoftFlow,PowerPagesSite,PowerPlatformAdminDlp,PowerPlatformAdminEnvironment,PowerPlatformAdministratorActivity', NULL, NULL, 30,
+        N'App and flow activity, Power Pages sites, and Power Platform admin actions (environments, DLP policies).'),
+    ('Dataverse', N'Dataverse', NULL, N'CRM', NULL, NULL, 40,
+        N'Dataverse and Dynamics 365 record activity. High volume where table auditing is on.'),
+    ('CopilotStudio', N'Copilot Studio', NULL, NULL,
+        N'BotCreate,BotDelete,BotDeleteCleanup,BotUpdateOperation-BotPublish,BotUpdateOperation-BotShare,BotUpdateOperation-BotNameUpdate,BotUpdateOperation-BotAuthUpdate,BotUpdateOperation-BotIconUpdate,BotAppInsightsUpdate,BotComponentCreate,BotComponentUpdate,BotComponentDelete,BotComponentCollectionCreate,BotComponentCollectionDelete',
+        NULL, 50, N'Copilot Studio authoring: agents created, published, shared, changed and deleted.')
+) AS v (SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, SortOrder, Note)
+WHERE NOT EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey);
+GO
+
+/*  What is left out as not relevant. A rule names a field and one value,
+    matched exactly (case as the database collates). SourceKey NULL applies it
+    to every source. The merge counts what each rule left out
+    (audit.LoadExclusion). A rule changes what is loaded from then on: records
+    already stored stay until they age out. */
+IF OBJECT_ID(N'audit.ExclusionRule', N'U') IS NULL
+    CREATE TABLE audit.ExclusionRule
+    (
+        RuleId      INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ExclusionRule PRIMARY KEY,
+        SourceKey   VARCHAR(32)     NULL,
+        Field       VARCHAR(16)     NOT NULL CONSTRAINT CK_ExclusionRule_Field CHECK (Field IN ('UserId', 'Operation', 'UserType', 'RecordType')),
+        MatchValue  NVARCHAR(512)   NOT NULL,
+        Enabled     BIT             NOT NULL CONSTRAINT DF_ExclusionRule_Enabled DEFAULT (1),
+        Note        NVARCHAR(400)   NULL,
+        UpdatedUtc  DATETIME2(0)    NOT NULL CONSTRAINT DF_ExclusionRule_Updated DEFAULT (SYSUTCDATETIME()),
+        UpdatedBy   NVARCHAR(256)   NOT NULL CONSTRAINT DF_ExclusionRule_By DEFAULT (SUSER_SNAME())
+    );
+GO
+
+/* The rules as shipped, added once: a mark records it, so a rule an administrator deleted is not put back. */
+IF NOT EXISTS (SELECT 1 FROM audit.PipelineSetting WHERE Name = N'ExclusionRulesSeededUtc')
+BEGIN
+    INSERT INTO audit.ExclusionRule (SourceKey, Field, MatchValue, Note)
+    VALUES ('SharePoint', 'UserId', N'app@sharepoint', N'SharePoint''s own app-only account: background jobs, not a person.'),
+           ('SharePoint', 'UserId', N'SHAREPOINT\system', N'SharePoint''s system account: timer jobs and maintenance.');
+    INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'ExclusionRulesSeededUtc', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126));
+END;
+GO
+
+/* ---- Loads -------------------------------------------------------------- */
+
+/*  One row per load of one source. Loads run one at a time: the window and
+    stage tables below belong to the single load that is not merged yet. */
+IF OBJECT_ID(N'audit.Load', N'U') IS NULL
+    CREATE TABLE audit.Load
+    (
+        LoadId              INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Load PRIMARY KEY,
+        SourceKey           VARCHAR(32)     NOT NULL,
+        RangeStartUtc       DATETIME2(0)    NOT NULL,
+        RangeEndUtc         DATETIME2(0)    NOT NULL,
+        Filter              NVARCHAR(4000)  NOT NULL,   -- the source's filter as this load asked it
+        StartedUtc          DATETIME2(0)    NOT NULL CONSTRAINT DF_Load_Started DEFAULT (SYSUTCDATETIME()),
+        DownloadedUtc       DATETIME2(0)    NULL,       -- every window Loaded; ready to merge
+        MergedUtc           DATETIME2(0)    NULL,
+        RowsStaged          BIGINT          NULL,       -- final-attempt rows, one per RecordId
+        RowsAdded           BIGINT          NULL,       -- new to audit.AuditRecord
+        RowsAlreadyLoaded   BIGINT          NULL,       -- in the lookback, already there
+        RowsExcluded        BIGINT          NULL,       -- left out: another service, or an exclusion rule
+        RowsExpired         BIGINT          NULL,       -- older than the retention boundary at the merge
+        Searches            INT             NULL,
+        SearchesResubmitted INT             NULL,
+        CONSTRAINT CK_Load_Range CHECK (RangeEndUtc > RangeStartUtc)
+    );
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.Load') AND name = N'IX_Load_Source')
+    CREATE INDEX IX_Load_Source ON audit.Load (SourceKey, RangeEndUtc) INCLUDE (MergedUtc);
+GO
+
+/* The engine's durable state: one row per time window of the load in progress. */
+IF OBJECT_ID(N'audit.LoadWindow', N'U') IS NULL
+    CREATE TABLE audit.LoadWindow
+    (
+        WindowId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_LoadWindow PRIMARY KEY CLUSTERED,
+        ParentWindowId  BIGINT          NULL,       -- set when a window was split
+        StartUtc        DATETIME2(0)    NOT NULL,
+        EndUtc          DATETIME2(0)    NOT NULL,
+        Status          VARCHAR(16)     NOT NULL,   -- Pending|Submitted|Ready|Downloading|Loaded|Split|Failed
+        QueryId         VARCHAR(64)     NULL,       -- Graph auditLogQuery id
+        Attempts        INT             NOT NULL CONSTRAINT DF_LoadWindow_Attempts    DEFAULT (0),
+        Submissions     INT             NOT NULL CONSTRAINT DF_LoadWindow_Submissions DEFAULT (0),
+        ApproxRecords   BIGINT          NULL,
+        RowsLoaded      BIGINT          NULL,
+        SubmittedUtc    DATETIME2(0)    NULL,
+        CompletedUtc    DATETIME2(0)    NULL,
+        LastError       NVARCHAR(2000)  NULL,
+        CreatedUtc      DATETIME2(0)    NOT NULL CONSTRAINT DF_LoadWindow_Created DEFAULT (SYSUTCDATETIME()),
+        UpdatedUtc      DATETIME2(0)    NOT NULL CONSTRAINT DF_LoadWindow_Updated DEFAULT (SYSUTCDATETIME()),
+        CONSTRAINT CK_LoadWindow_Range CHECK (EndUtc > StartUtc)
+    );
+GO
+
+/*  Landing table. A HEAP on purpose: SqlBulkCopy with TABLOCK takes
+    bulk-update (BU) locks on a heap, so several writers load it concurrently
+    with minimal logging. Every row carries (WindowId, Attempt); the merge keeps
+    only each Loaded window's final attempt, so a download that was interrupted
+    and done again never double-counts.
+
+    Column lengths must match RowSchema.MaxLength in AuditSearchEngine.cs. */
+IF OBJECT_ID(N'audit.LoadStage', N'U') IS NULL
+    CREATE TABLE audit.LoadStage
+    (
+        WindowId            BIGINT          NOT NULL,
+        Attempt             INT             NOT NULL,
+        RecordId            VARCHAR(64)     NOT NULL,
+        CreatedDateTime     DATETIME2(7)    NOT NULL,
+        RecordType          VARCHAR(128)    NULL,
+        Operation           VARCHAR(128)    NULL,
+        OrganizationId      VARCHAR(64)     NULL,
+        UserType            VARCHAR(64)     NULL,
+        UserId              NVARCHAR(512)   NULL,
+        UserPrincipalName   NVARCHAR(512)   NULL,
+        Service             VARCHAR(128)    NULL,
+        ObjectId            NVARCHAR(4000)  NULL,
+        ClientIp            VARCHAR(128)    NULL,
+        AdministrativeUnits NVARCHAR(4000)  NULL,
+        AuditDataGz         VARBINARY(MAX)  NULL,
+        LoadedUtc           DATETIME2(0)    NOT NULL CONSTRAINT DF_LoadStage_Loaded DEFAULT (SYSUTCDATETIME())
+    );
+GO
+
+IF OBJECT_ID(N'audit.LoadExclusion', N'U') IS NULL
+    CREATE TABLE audit.LoadExclusion
+    (
+        LoadId   INT             NOT NULL,
+        Reason   NVARCHAR(200)   NOT NULL,   -- 'Service: OneDrive' | 'Rule 3: UserId = app@sharepoint'
+        Records  BIGINT          NOT NULL,
+        CONSTRAINT PK_LoadExclusion PRIMARY KEY (LoadId, Reason)
+    );
+GO
+
+/*  The searches each merged load submitted. A merge empties the load's
+    windows, and the engine counts its 24-hour budget from them: these rows
+    carry the count from one source's load to the next. Kept two days. */
+IF OBJECT_ID(N'audit.SearchSubmission', N'U') IS NULL
+    CREATE TABLE audit.SearchSubmission
+    (
+        SubmissionId BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_SearchSubmission PRIMARY KEY,
+        SubmittedUtc DATETIME2(0)    NOT NULL,
+        LoadId       INT             NOT NULL,
+        SourceKey    VARCHAR(32)     NOT NULL
+    );
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.SearchSubmission') AND name = N'IX_SearchSubmission_When')
+    CREATE INDEX IX_SearchSubmission_When ON audit.SearchSubmission (SubmittedUtc);
+GO
+
+/* ---- The records -------------------------------------------------------- */
+
+/*  One row per audit record. The first block is what Microsoft Graph returns
+    beside the record; ItemName, Location and ResultStatus are read out of the
+    record's JSON by audit.fnShredAuditRecord so they can be searched; and
+    AuditDataGz is the record itself, whole. */
+IF OBJECT_ID(N'audit.AuditRecord', N'U') IS NULL
+    CREATE TABLE audit.AuditRecord
+    (
+        CreatedUtc          DATETIME2(7)    NOT NULL,
+        RecordId            VARCHAR(64)     NOT NULL,
+        SourceKey           VARCHAR(32)     NOT NULL,
+        RecordType          VARCHAR(128)    NULL,
+        Operation           VARCHAR(128)    NULL,
+        Service             VARCHAR(128)    NULL,
+        OrganizationId      VARCHAR(64)     NULL,
+        UserType            VARCHAR(64)     NULL,
+        UserId              NVARCHAR(512)   NULL,
+        UserPrincipalName   NVARCHAR(512)   NULL,
+        ObjectId            NVARCHAR(4000)  NULL,
+        ClientIp            VARCHAR(128)    NULL,
+        AdministrativeUnits NVARCHAR(4000)  NULL,
+        ItemName            NVARCHAR(400)   NULL,   -- the file, report, dataset, app or flow named in the record
+        Location            NVARCHAR(1000)  NULL,   -- the site, workspace or environment it is in
+        ResultStatus        NVARCHAR(64)    NULL,
+        AuditDataGz         VARBINARY(MAX)  NULL,   -- CAST(DECOMPRESS(AuditDataGz) AS NVARCHAR(MAX))
+        LoadId              INT             NOT NULL,
+        LoadedUtc           DATETIME2(0)    NOT NULL CONSTRAINT DF_AuditRecord_Loaded DEFAULT (SYSUTCDATETIME()),
+        CONSTRAINT PK_AuditRecord PRIMARY KEY CLUSTERED (CreatedUtc, RecordId) WITH (DATA_COMPRESSION = PAGE)
+    );
+GO
+
+/* No record twice, whatever loads it. */
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'UX_AuditRecord_RecordId')
+    CREATE UNIQUE INDEX UX_AuditRecord_RecordId ON audit.AuditRecord (RecordId) WITH (DATA_COMPRESSION = PAGE);
+GO
+/* What people search by. Each ends in CreatedUtc, so a filter and a date range are one seek. */
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_User')
+    CREATE INDEX IX_AuditRecord_User ON audit.AuditRecord (UserId, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Operation')
+    CREATE INDEX IX_AuditRecord_Operation ON audit.AuditRecord (Operation, CreatedUtc) INCLUDE (SourceKey) WITH (DATA_COMPRESSION = PAGE);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Source')
+    CREATE INDEX IX_AuditRecord_Source ON audit.AuditRecord (SourceKey, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Item')
+    CREATE INDEX IX_AuditRecord_Item ON audit.AuditRecord (ItemName, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_ClientIp')
+    CREATE INDEX IX_AuditRecord_ClientIp ON audit.AuditRecord (ClientIp, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
+GO
+
+/*  audit.fnShredAuditRecord - the searchable fields of one record's JSON.
+    One rule, used by the merge only, so a record reads the same whenever it
+    was loaded. The document is parsed once (OPENJSON ... WITH), not once a
+    field. Json* columns are the record's own copies of fields Graph also
+    returns beside it, for rows that arrived without them.
+
+    The Power Platform field names are taken from Microsoft's published record
+    samples and have not been checked against a live tenant: a name that is
+    wrong leaves ItemName or Location empty, and the record is still stored
+    whole and found by its other fields. */
+CREATE OR ALTER FUNCTION audit.fnShredAuditRecord (@AuditDataGz VARBINARY(MAX))
+RETURNS TABLE
+AS
+RETURN
+SELECT
+    LEFT(j.Workload, 128)   AS JsonService,
+    LEFT(j.UserId, 512)     AS JsonUserId,
+    LEFT(j.ClientIP, 128)   AS JsonClientIp,
+    LEFT(j.ObjectId, 4000)  AS JsonObjectId,
+    LEFT(COALESCE(NULLIF(j.SourceFileName, N''), NULLIF(j.ItemName, N''), NULLIF(j.ReportName, N''), NULLIF(j.DatasetName, N''),
+                  NULLIF(j.DashboardName, N''), NULLIF(j.AppName, N''), NULLIF(j.FlowDisplayName, N''), NULLIF(j.BotSchemaName, N''),
+                  NULLIF(j.ListTitle, N''), NULLIF(j.EntityName, N'')), 400)                         AS ItemName,
+    LEFT(COALESCE(NULLIF(j.SiteUrl, N''), NULLIF(j.WorkSpaceName, N''), NULLIF(j.EnvironmentName, N''),
+                  NULLIF(j.CrmOrganizationUniqueName, N''), NULLIF(j.InstanceUrl, N'')), 1000)       AS Location,
+    LEFT(j.ResultStatus, 64) AS ResultStatus
+FROM (SELECT CAST(DECOMPRESS(@AuditDataGz) AS NVARCHAR(MAX)) AS Raw) AS r
+CROSS APPLY (SELECT CASE WHEN ISJSON(r.Raw) = 1 THEN r.Raw END AS Doc) AS d
+OUTER APPLY OPENJSON(d.Doc) WITH
+(
+    Workload        NVARCHAR(200)   '$.Workload',
+    UserId          NVARCHAR(600)   '$.UserId',
+    ClientIP        NVARCHAR(200)   '$.ClientIP',
+    ObjectId        NVARCHAR(MAX)   '$.ObjectId',
+    ResultStatus    NVARCHAR(200)   '$.ResultStatus',
+    SiteUrl         NVARCHAR(2000)  '$.SiteUrl',
+    SourceFileName  NVARCHAR(1000)  '$.SourceFileName',
+    ListTitle       NVARCHAR(1000)  '$.ListTitle',
+    ItemName        NVARCHAR(1000)  '$.ItemName',
+    ReportName      NVARCHAR(1000)  '$.ReportName',
+    DatasetName     NVARCHAR(1000)  '$.DatasetName',
+    DashboardName   NVARCHAR(1000)  '$.DashboardName',
+    WorkSpaceName   NVARCHAR(1000)  '$.WorkSpaceName',
+    AppName         NVARCHAR(1000)  '$.AppName',
+    FlowDisplayName NVARCHAR(1000)  '$.FlowDisplayName',
+    EnvironmentName NVARCHAR(1000)  '$.EnvironmentName',
+    BotSchemaName   NVARCHAR(1000)  '$.BotSchemaName',
+    EntityName      NVARCHAR(1000)  '$.EntityName',
+    CrmOrganizationUniqueName NVARCHAR(1000) '$.CrmOrganizationUniqueName',
+    InstanceUrl     NVARCHAR(2000)  '$.InstanceUrl'
+) AS j;
+GO
+
+/* ---- Runs --------------------------------------------------------------- */
+
+/*  One row per run of Invoke-AuditSearchPipeline.ps1 and one per step. A row
+    left Running means the run died without saying so (a reboot). */
+IF OBJECT_ID(N'audit.PipelineRun', N'U') IS NULL
+    CREATE TABLE audit.PipelineRun
+    (
+        RunId      INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_PipelineRun PRIMARY KEY,
+        StartedUtc DATETIME2(0)    NOT NULL CONSTRAINT DF_PipelineRun_Started DEFAULT (SYSUTCDATETIME()),
+        EndedUtc   DATETIME2(0)    NULL,
+        Status     VARCHAR(16)     NOT NULL CONSTRAINT DF_PipelineRun_Status DEFAULT ('Running'),   -- Running | Succeeded | Failed
+        FailedStep NVARCHAR(200)   NULL,
+        Detail     NVARCHAR(4000)  NULL,
+        Host       NVARCHAR(128)   NULL,
+        RunAs      NVARCHAR(256)   NULL,
+        CertificateThumbprint VARCHAR(64) NULL,
+        CertificateExpiresUtc DATETIME2(0) NULL
+    );
+GO
+IF OBJECT_ID(N'audit.PipelineRunStep', N'U') IS NULL
+    CREATE TABLE audit.PipelineRunStep
+    (
+        RunId      INT             NOT NULL,
+        StepNo     TINYINT         NOT NULL,
+        Name       NVARCHAR(200)   NOT NULL,
+        StartedUtc DATETIME2(0)    NOT NULL CONSTRAINT DF_PipelineRunStep_Started DEFAULT (SYSUTCDATETIME()),
+        EndedUtc   DATETIME2(0)    NULL,
+        ExitCode   INT             NULL,
+        Detail     NVARCHAR(4000)  NULL,
+        CONSTRAINT PK_PipelineRunStep PRIMARY KEY (RunId, StepNo)
+    );
+GO
+
+IF OBJECT_ID(N'audit.PurgeRun', N'U') IS NULL
+    CREATE TABLE audit.PurgeRun
+    (
+        PurgeId        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_PurgeRun PRIMARY KEY,
+        StartedUtc     DATETIME2(0)    NOT NULL CONSTRAINT DF_PurgeRun_Started DEFAULT (SYSUTCDATETIME()),
+        EndedUtc       DATETIME2(0)    NULL,
+        CutoffUtc      DATETIME2(0)    NOT NULL,
+        RetentionDays  INT             NOT NULL,
+        WhatIf         BIT             NOT NULL,
+        RecordsDeleted BIGINT          NULL,       -- with WhatIf, the records that would be
+        RunBy          NVARCHAR(256)   NOT NULL CONSTRAINT DF_PurgeRun_By DEFAULT (SUSER_SNAME())
+    );
+GO

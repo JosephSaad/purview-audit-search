@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Site builds with no warnings, and its tests pass
+        run: dotnet test web/AuditSearch.Tests/AuditSearch.Tests.csproj --nologo
+      - name: Engine against the mock audit API
+        shell: pwsh
+        run: ./tests/Test-Engine.ps1
+      - name: Site installer decisions
+        shell: pwsh
+        run: ./tests/Test-SiteInstaller.ps1
+      - name: SQL scripts parse, and the installer runs them all
+        shell: pwsh
+        run: ./tests/Test-SqlSyntax.ps1
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $found = Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+          $found | Format-Table -AutoSize
+          if ($found) { exit 1 }

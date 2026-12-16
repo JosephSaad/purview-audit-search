@@ -1,0 +1,71 @@
+@page
+@model AuditSearch.Pages.Admin.AccessModel
+@{
+    ViewData["Title"] = "Access";
+}
+<h1>Access</h1>
+<partial name="_Messages" />
+<p class="lede">Who may use this site. A grant is to a Windows account or group and is stored against its SID, so a renamed account keeps it. Changes work at the person's next click.</p>
+
+<dl class="fields">
+    @foreach (var r in Roles.All)
+    {
+        <dt>@r</dt><dd>@Roles.Describe[r]</dd>
+    }
+</dl>
+
+<h2>Grants</h2>
+@if (Model.Grants.Count == 0)
+{
+    <p class="empty">No grant yet. Only the administrators named in the site's configuration file can sign in.</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Account</th><th scope="col">Kind</th><th scope="col">Role</th><th scope="col">SID</th><th scope="col">Granted</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
+        <tbody>
+        @foreach (var g in Model.Grants)
+        {
+            <tr>
+                <td>@g.PrincipalName</td><td>@(g.PrincipalType == "Group" ? "Group" : "Person")</td><td>@g.Role</td><td class="mono">@g.PrincipalSid</td>
+                <td class="nowrap">@Model.Zone.Show(g.GrantedUtc) by @g.GrantedBy</td>
+                <td>
+                    <form method="post" asp-page-handler="Revoke">
+                        <input type="hidden" name="id" value="@g.GrantId" />
+                        <button type="submit" class="quiet danger">Remove</button>
+                    </form>
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+}
+
+<h2>Add a grant</h2>
+<form method="post" asp-page-handler="Grant" class="filters">
+    <div class="row">
+        <label>Account <input name="account" placeholder="CONTOSO\ann or CONTOSO\Audit Reviewers" maxlength="256" required /></label>
+        <label>Kind
+            <select name="type"><option value="User">Person</option><option value="Group">Group</option></select>
+        </label>
+        <label>Role
+            <select name="role">
+                @foreach (var r in Roles.All) { <option>@r</option> }
+            </select>
+        </label>
+        <span class="actions"><button type="submit">Grant</button></span>
+    </div>
+</form>
+
+<h2>Administrators in the configuration file</h2>
+@if (Model.Bootstrap.Length == 0)
+{
+    <p class="error">None is named. If every Admin grant is removed, nobody can administer the site until one is added to BootstrapAdmins in appsettings.Production.json.</p>
+}
+else
+{
+    <p>@string.Join(", ", Model.Bootstrap)</p>
+    <p class="hint">These hold Admin whatever is granted above: the way back in. They are changed in appsettings.Production.json on the web server, or by running web\Install-AuditSearchSite.ps1 with -BootstrapAdmins.</p>
+}

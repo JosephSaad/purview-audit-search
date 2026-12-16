@@ -1,0 +1,21 @@
+namespace AuditSearch.Infrastructure;
+
+/// <summary>The site's configuration file (appsettings.json, section AuditSearch). Everything else is a row in the database.</summary>
+public sealed class AppOptions
+{
+    public const string Section = "AuditSearch";
+
+    public string ConnectionString { get; set; } = "";
+
+    /// <summary>
+    /// The first administrators, as DOMAIN\name: the way in before any grant exists, and the way back in when grants
+    /// go wrong. They hold Admin whatever the database says.
+    /// </summary>
+    public string[] BootstrapAdmins { get; set; } = [];
+
+    /// <summary>How long one search may run before the page says to narrow it.</summary>
+    public int SearchTimeoutSeconds { get; set; } = 60;
+
+    /// <summary>The most rows one CSV export holds. The export says so when it stops there.</summary>
+    public int MaxExportRows { get; set; } = 50000;
+}

@@ -1,0 +1,172 @@
+# Deployment
+
+Three installs, in this order: the database, the scheduled load, the site. Each command is safe to run again and
+keeps every setting it is not given. When a step fails, fix what it names and run the same command again.
+
+## Before you start
+
+| You need | Why |
+|---|---|
+| SQL Server 2017 or later | `COMPRESS`, `STRING_AGG`, `CREATE OR ALTER` |
+| A job server: Windows, PowerShell 7.2 or later, the `Microsoft.Graph.Authentication` module | Runs the scheduled load |
+| A web server: Windows Server 2019 or later | Runs the site on IIS |
+| Two service accounts, gMSAs for preference: one for the load (`CONTOSO\svc-auditsearch$`), one for the site (`CONTOSO\svc-auditweb$`) | No passwords to store. The load's account owns the data; the site's can only run the search procedures. |
+| An Entra app registration (below) | The load signs in as it |
+| Audit logging on in Microsoft Purview | Nothing is recorded otherwise |
+| A TLS certificate for the site's host name, in Local Computer > Personal on the web server | Audit records should not cross the network in clear |
+
+## Sizing for hundreds of millions of records
+
+None of this has been measured on a real tenant. These are planning figures: check them against the first days
+of the load (Admin > Health shows the records held by each source) before you fix the disk.
+
+| | 100 million records | 300 million | 500 million |
+|---|---|---|---|
+| A day, over 180 days | 0.6 million | 1.7 million | 2.8 million |
+| Data file, at about 1 KB a record with its six indexes | 100 GB | 300 GB | 500 GB |
+| Audit searches for the first load, at about 600,000 records each | 170 | 500 | 850 |
+| First load at 100 searches a day (the default) | 2 days | 5 days | 9 days |
+| First load at 180 searches a day | 1 day | 3 days | 5 days |
+
+- **Disk.** Create the data file at its full size on fast storage, and give the log 20 GB: each load is one
+  transaction of about 5 million records. `tempdb` needs about the same.
+- **Memory.** A search by user, item, operation, IP or record id reads an index and stays fast at any size. A
+  search for text anywhere in the object reads every record in its time range: keep those to a day or two.
+- **The first load's time is set by Microsoft's allowance, not by your hardware.** One audit search returns at
+  most about 1 million records, and the tenant may submit about 200 searches in any 24 hours, shared with the
+  Purview portal and copilot-audit-backfill. To finish sooner, raise this load's share for the first load and
+  put it back afterwards:
+
+  ```powershell
+  ./tools/Install-AuditSearchJobServer.ps1 -SqlServer sql01 -MaxSubmissionsPer24h 180
+  ```
+
+  At 180 the Copilot app's own nightly load and anyone searching in the portal are left about 20 a day. If the
+  Copilot app is mid-backfill, do not run both first loads in the same week.
+- **Nothing is lost while the first load runs.** It loads the oldest days first, so records about to pass
+  Purview's own 180 days are taken before they go. The newest days arrive last: expect today's records to be
+  searchable only when the first load has caught up.
+
+## 1. The app registration
+
+Create it by hand, once, in the Entra admin center. Use a registration of its own, not the Copilot app's: it
+needs one permission.
+
+1. **App registrations > New registration.** Name it `Purview Audit Search`. Single tenant. No redirect URI.
+2. **API permissions > Add a permission > Microsoft Graph > Application permissions >**
+   `AuditLogsQuery.Read.All`. Remove the default `User.Read`. **Grant admin consent.**
+3. On the job server, create a certificate whose private key cannot be exported:
+
+   ```powershell
+   New-SelfSignedCertificate -Subject 'CN=Purview Audit Search' -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable -KeySpec Signature -NotAfter (Get-Date).AddYears(2)
+   ```
+
+   Export its public key (`.cer`) and upload it under **Certificates & secrets > Certificates**. Do not create a
+   client secret.
+4. Note the tenant, the application (client) ID and the certificate's thumbprint.
+
+## 2. The database
+
+From any machine with PowerShell 7 that reaches SQL Server, as an account that can create the database and
+logins:
+
+```powershell
+./Install-AuditSearch.ps1 -SqlServer sql01 -ServiceAccount 'CONTOSO\svc-auditsearch$' -WebAppAccount 'CONTOSO\svc-auditweb$'
+```
+
+It creates `PurviewAuditSearch` (SIMPLE recovery), runs the four scripts in `sql\`, stores `RetentionDays` (180)
+and `ReportingTimeZone` (UTC), makes the load's account owner of the data and adds the site's account to
+`AuditSearchWebApp`.
+
+- Another retention or time zone: add `-RetentionDays 90 -ReportingTimeZone 'Eastern Standard Time'`. The zone is
+  a Windows time zone name. Both can be changed later in Admin > Sources.
+- A DBA creates the logins: add `-SkipLogins`.
+- SQL Server uses its own self-signed certificate: add `-TrustServerCertificate` here and in the next two steps.
+
+## 3. The scheduled load
+
+On the job server, in an elevated PowerShell 7, from the folder holding these files:
+
+```powershell
+./tools/Install-AuditSearchJobServer.ps1 -SqlServer sql01 -TenantId contoso.onmicrosoft.com -ClientId <application id> -CertificateThumbprint <thumbprint> -ServiceAccount 'CONTOSO\svc-auditsearch$'
+```
+
+It stores the sign-in settings in the database, lets the account read the certificate's private key, and
+registers the task **Purview Audit Search load**, every 6 hours. A gMSA needs no password; for any other account,
+set its password on the task in Task Scheduler.
+
+Then run the first load yourself, so you see it:
+
+```powershell
+./Invoke-AuditSearchPipeline.ps1 -SqlServer sql01 -Database PurviewAuditSearch
+```
+
+The first load of each source starts 180 days back and takes days on a large tenant (the table above). You do
+not need to watch it:
+
+- It is cut into loads of about 5 million records, oldest first, one a source in turn. Each load is merged and
+  searchable as it finishes, and Admin > Health shows how far each source has reached.
+- When the day's allowance of audit searches is used, the load waits, logging "Submission budget reached" and
+  the time of the next search, and carries on by itself.
+- A scheduled run stops starting new loads after 5 hours (`MaxRunHours`), runs the purge, and ends. The next run,
+  an hour later at most, carries on from where each source ended.
+- You can stop it at any time with Ctrl+C. Run it again, or leave it to the task: it resumes.
+
+### Check the first load (do not skip)
+
+This version has not run against a live tenant. Four things about Microsoft's data were assumed
+([DECISIONS.md](DECISIONS.md), "Hypotheses"). After the first load, in the site:
+
+1. **Admin > Health.** Every source shows a finished load and a row count. A source whose load failed with
+   "invalid filter" names a record type the audit search does not accept: correct the source's row in
+   `audit.Source` and run again.
+2. **Admin > Health, "Left out".** The SharePoint source shows a count of records left out because their service
+   was not SharePoint. That count is OneDrive. If it is zero on a tenant that uses OneDrive, search for a file you
+   know is in someone's OneDrive: it must not be found.
+3. **Search each source** for the last day and open one record. Check that Item and Location are filled. Where
+   they are empty, the raw JSON on the record page shows the field name to add to `audit.fnShredAuditRecord`.
+4. **Compare one hour** of one source with the same search in the Purview portal. The counts should match, less
+   what the exclusion rules left out.
+
+## 4. The site
+
+On the web server, in an elevated PowerShell, from the `web` folder. The first run needs the .NET 10 SDK to
+publish from source, or a published folder or zip as `-PackagePath`.
+
+```powershell
+./Install-AuditSearchSite.ps1 -SqlServer sql01 -BootstrapAdmins 'CONTOSO\avery.admin' -AppPoolIdentity 'CONTOSO\svc-auditweb$' -HostName auditsearch.contoso.com -CertificateThumbprint <thumbprint>
+```
+
+It installs the IIS role services, checks for the ASP.NET Core 10 Hosting Bundle (give `-HostingBundlePath` to
+install it), copies the site, writes `appsettings.Production.json`, creates the app pool and the site, and turns
+Windows authentication on and anonymous off. `-WhatIf` checks the inputs and changes nothing.
+
+`-BootstrapAdmins` are accounts as `DOMAIN\name`, not groups. They hold Admin whatever the database says. Name one
+or two, sign in, and grant everyone else, people or AD groups, in **Admin > Access**.
+
+For single sign-on without a prompt, register the host name on the site's account once, as a domain
+administrator. The installer prints the command:
+
+```powershell
+setspn -S HTTP/auditsearch.contoso.com CONTOSO\svc-auditweb$
+```
+
+## Updating
+
+Copy the new files over the old on each server, then run the same three installers with no settings:
+
+```powershell
+./Install-AuditSearch.ps1 -SqlServer sql01
+```
+
+```powershell
+./web/Install-AuditSearchSite.ps1
+```
+
+The database installer stops at once if a load is running; run it again when the load has finished. The job
+server needs no re-install unless a setting changes.
+
+## Removing
+
+Delete the scheduled task, the IIS site and its app pool, the database, and the app registration. Nothing else is
+installed.

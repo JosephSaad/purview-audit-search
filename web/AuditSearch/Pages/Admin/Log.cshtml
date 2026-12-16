@@ -1,0 +1,49 @@
+@page
+@model AuditSearch.Pages.Admin.LogModel
+@{
+    ViewData["Title"] = "Access log";
+    Dictionary<string, string> Route(int p)
+    {
+        var d = new Dictionary<string, string> { ["P"] = p.ToString() };
+        if (Model.Account is not null) d["User"] = Model.Account;
+        if (Model.Action is not null) d["Action"] = Model.Action;
+        return d;
+    }
+}
+<h1>Access log</h1>
+<p class="lede">Every search, record opened, export, refusal and admin change, newest first. Times are @Model.Zone.Name. Rows are added and never changed.</p>
+<form method="get" class="filters">
+    <div class="row">
+        <label>Account starts with <input name="User" value="@Model.Account" placeholder="CONTOSO\ann" maxlength="256" /></label>
+        <label>Action
+            <select name="Action">
+                <option value="">All</option>
+                @foreach (var a in AuditSearch.Pages.Admin.LogModel.Actions) { <option selected="@(a == Model.Action)">@a</option> }
+            </select>
+        </label>
+        <span class="actions"><button type="submit">Show</button> <a asp-page="/Admin/Log">Clear</a></span>
+    </div>
+</form>
+@if (Model.Rows.Count == 0)
+{
+    <p class="empty">Nothing logged matches.</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Time (@Model.Zone.Name)</th><th scope="col">Account</th><th scope="col">Action</th><th scope="col">Page</th><th scope="col">Detail</th><th scope="col" class="num">Records</th><th scope="col">From</th></tr></thead>
+        <tbody>
+        @foreach (var r in Model.Rows)
+        {
+            <tr><td class="nowrap">@Model.Zone.Show(r.AtUtc)</td><td>@r.UserName</td><td class="@(r.Action == "Denied" ? "bad" : "")">@r.Action</td><td>@r.Path</td><td class="wrap mono">@r.Detail</td><td class="num">@r.Records</td><td>@r.ClientIp</td></tr>
+        }
+        </tbody>
+    </table>
+    </div>
+    <nav class="pager" aria-label="Pages">
+        @if (Model.P > 1) { <a asp-page="/Admin/Log" asp-all-route-data="Route(Model.P - 1)">Newer</a> }
+        <span>Page @Model.P</span>
+        @if (Model.Rows.Count == AuditSearch.Pages.Admin.LogModel.Size) { <a asp-page="/Admin/Log" asp-all-route-data="Route(Model.P + 1)">Older</a> }
+    </nav>
+}
