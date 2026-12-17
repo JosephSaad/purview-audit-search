@@ -90,7 +90,10 @@ try {
     Check ($r.StatusCode -eq 200 -and $r.Content -match 'Everything the record says') 'a record opens with its values in words'
 
     $r = Get-Page '/?handler=Export&run=1&Range=7d'
-    Check ($r.StatusCode -eq 200 -and [string] $r.Headers['Content-Type'] -match 'text/csv' -and ([System.Text.Encoding]::UTF8.GetString($r.Content) -match 'What happened')) 'the CSV export downloads with its plain-language columns'
+    $type = ($r.Headers['Content-Type'] | Select-Object -First 1)
+    $body = if ($r.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($r.Content) } else { [string] $r.Content }
+    Check ($r.StatusCode -eq 200 -and $type -match 'text/csv' -and $body -match 'What happened') "the CSV export downloads with its plain-language columns ($($r.StatusCode), $type)"
+    if ($body -notmatch 'What happened') { Write-Host ($body.Substring(0, [Math]::Min(600, $body.Length))) }
 
     foreach ($page in 'Health', 'Sources', 'Interactions', 'Fields', 'Access', 'Log') {
         $r = Get-Page "/Admin/$page"
@@ -103,6 +106,11 @@ try {
     $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $bySid = [int] (Invoke-Scalar 'SELECT COUNT(*) FROM app.AccessLog WHERE UserSid = @sid' @{ '@sid' = $sid })
     Check ($bySid -ge 1) 'and records the account by its SID'
+}
+catch {
+    Write-Host "FAIL  the smoke test stopped: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.ScriptStackTrace
+    $failed++
 }
 finally {
     if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
