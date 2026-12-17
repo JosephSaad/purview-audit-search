@@ -241,6 +241,37 @@ public static partial class Plain
         return uri.Host;
     }
 
+    static readonly Dictionary<string, string> LogLabels = new()
+    {
+        ["fromUtc"] = "From", ["toUtc"] = "To", ["source"] = "Service", ["category"] = "Kind", ["operation"] = "Purview operation",
+        ["user"] = "Person", ["item"] = "Item", ["location"] = "Place", ["objectContains"] = "Address contains", ["clientIp"] = "IP address",
+        ["recordId"] = "Record", ["operations"] = "Activities", ["filters"] = "Refined by",
+    };
+
+    /// <summary>
+    /// An access-log detail as label and value pairs: a search's JSON (what SearchCriteria.Describe stores) reads as
+    /// "From 2026-12-10 04:27 · Service SharePoint · Place finance". Any other detail is one pair with no label.
+    /// </summary>
+    public static List<(string? Label, string Value)> LogDetail(string? detail)
+    {
+        if (string.IsNullOrWhiteSpace(detail)) return [];
+        if (!detail.TrimStart().StartsWith('{')) return [(null, detail)];
+        try
+        {
+            using var doc = JsonDocument.Parse(detail);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return [(null, detail)];
+            return doc.RootElement.EnumerateObject().Select(p =>
+            {
+                var value = p.Value.ValueKind == JsonValueKind.Array
+                    ? string.Join("; ", p.Value.EnumerateArray().Select(v => v.ToString()))
+                    : p.Value.ToString();
+                if (p.Name == "location") value = Place(value.TrimEnd('*')) + (value.EndsWith('*') ? " and below" : "");
+                return ((string?)LogLabels.GetValueOrDefault(p.Name, p.Name), value);
+            }).ToList();
+        }
+        catch (JsonException) { return [(null, detail)]; }
+    }
+
     /// <summary>The last part of a URL or path, which is usually the item's name.</summary>
     public static string? ShortObject(string? objectId)
     {

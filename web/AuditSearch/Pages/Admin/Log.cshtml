@@ -36,7 +36,7 @@ else
         <tbody>
         @foreach (var r in Model.Rows)
         {
-            <tr><td class="nowrap">@Model.Zone.Show(r.AtUtc)</td><td>@r.UserName</td><td class="@(r.Action == "Denied" ? "bad" : "")">@r.Action</td><td>@r.Path</td><td class="wrap mono">@r.Detail</td><td class="num">@r.Records</td><td>@r.ClientIp</td></tr>
+            <tr><td class="nowrap">@Model.Zone.Show(r.AtUtc)</td><td>@r.UserName</td><td class="@(r.Action == "Denied" ? "bad" : "")">@r.Action</td><td>@r.Path</td><td class="wrap" title="@r.Detail">@foreach (var (label, value) in Plain.LogDetail(r.Detail)) {<span class="logpair">@if (label is not null) {<b>@label</b> }@value</span>}</td><td class="num">@r.Records</td><td>@r.ClientIp</td></tr>
         }
         </tbody>
     </table>

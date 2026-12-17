@@ -20,6 +20,15 @@ public class PlainTests
     [InlineData("PropertyCollection[Name=powerplatform.analytics.resource.power_app.display_name].Value", "Power app display name")]
     public void A_path_reads_as_words(string path, string words) => Assert.Equal(words, Plain.Element(path));
 
+    [Fact]
+    public void A_logged_search_reads_as_labelled_values()
+    {
+        var pairs = Plain.LogDetail("""{"fromUtc":"2026-12-10 04:27","source":"SharePoint","location":"https://contoso.sharepoint.com/sites/finance*","operations":["FileAccessed","FileDownloaded"]}""");
+        Assert.Equal([("From", "2026-12-10 04:27"), ("Service", "SharePoint"), ("Place", "finance and below"), ("Activities", "FileAccessed; FileDownloaded")], pairs);
+        Assert.Equal([(null, "viewed")], Plain.LogDetail("viewed"));
+        Assert.Equal([(null, "{not json")], Plain.LogDetail("{not json"));
+    }
+
     [Theory]
     [InlineData("https://contoso.sharepoint.com/sites/finance", "finance")]
     [InlineData("https://contoso.sharepoint.com/teams/Sales%20EMEA/Shared Documents", "Sales EMEA")]

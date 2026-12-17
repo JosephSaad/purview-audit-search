@@ -195,11 +195,62 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
 {
     static Task<List<T>> L<T>(System.Collections.IEnumerable items) => Task.FromResult(items.Cast<T>().ToList());
 
+    /// <summary>What the site wrote to the access log while the preview ran, newest last.</summary>
+    readonly List<LogRow> _log = [];
+    static readonly DateTime Started = DateTime.UtcNow;
+    static readonly DateTime Today = Started.Date;
+
     public override Task<List<T>> QueryAsync<T>(string sql, object? args = null, int timeout = 60)
     {
-        if (sql.Contains("FROM app.RoleGrant")) return L<T>(new[] { (PreviewAuth.Sid, "Admin") });
+        var now = DateTime.UtcNow;
+        /* The role check reads (SID, role) pairs; the Access page reads whole grants. */
+        if (sql.StartsWith("SELECT PrincipalSid, Role FROM app.RoleGrant")) return L<T>(new[] { (PreviewAuth.Sid, "Admin") });
+        if (sql.Contains("FROM app.RoleGrant"))
+            return L<T>(new[]
+            {
+                new GrantRow(1, PreviewAuth.Sid, PreviewAuth.Name, "User", "Admin", "Install-AuditSearch.ps1", Today.AddDays(-20)),
+                new GrantRow(2, "S-1-5-21-1-2-3-2101", @"CONTOSO\Compliance Investigators", "Group", "Searcher", PreviewAuth.Name, Today.AddDays(-19)),
+                new GrantRow(3, "S-1-5-21-1-2-3-1002", @"CONTOSO\blake", "User", "Searcher", PreviewAuth.Name, Today.AddDays(-3)),
+            });
+        if (sql.Contains("FROM audit.Source AS s"))
+            return L<T>(PreviewData.Sources.Select((src, i) =>
+            {
+                var held = data.Records.Where(r => r.SourceKey == src.Key).ToList();
+                var on = held.Count > 0;
+                return new SourceRow
+                {
+                    SourceKey = src.Key, DisplayName = src.Name, Enabled = on, Note = on ? null : "Switched off in the preview: no sample records.",
+                    Services = src.Key, DataEndsUtc = on ? Today.AddHours(now.Hour) : null, LastMergedUtc = on ? Today.AddHours(now.Hour).AddMinutes(12) : null,
+                    LastAdded = on ? held.Count / 7 : null, LastAlreadyLoaded = on ? 3 : null, LastExcluded = src.Key == "SharePoint" ? 41 : on ? 0 : null,
+                    LastExpired = on ? 0 : null, LastSearches = on ? 1 : null,
+                };
+            }));
+        if (sql.Contains("usp_RecordCounts"))
+            return L<T>(data.Records.GroupBy(r => r.SourceKey).Select(g => (g.Key, (long)g.Count(), (DateTime?)g.Min(r => r.CreatedUtc), (DateTime?)g.Max(r => r.CreatedUtc))));
         if (sql.Contains("FROM audit.Source ORDER BY")) return L<T>(PreviewData.Sources.Select(s => (s.Key, s.Name)));
+        if (sql.Contains("FROM audit.ShredField AS f")) return L<T>(ShredFields());
+        if (sql.Contains("FROM audit.ShredTable")) return Task.FromResult(new List<T>());
         if (sql.Contains("FROM audit.ShredField WHERE Status = 'Column'")) return L<T>(data.Fields());
+        if (sql.Contains("FROM audit.ExclusionRule"))
+            return L<T>(new[]
+            {
+                new RuleRow(1, "SharePoint", "UserId", "app@sharepoint", true, "SharePoint's own app-only account: background jobs, not a person.", Today.AddDays(-20), "Install-AuditSearch.ps1"),
+                new RuleRow(2, "SharePoint", "UserId", @"SHAREPOINT\system", true, "SharePoint's system account: timer jobs and maintenance.", Today.AddDays(-20), "Install-AuditSearch.ps1"),
+            });
+        if (sql.Contains("FROM audit.PipelineRun"))
+            return L<T>(Enumerable.Range(0, 7).Select(d => new RunRow(100 - d, Today.AddDays(-d).AddHours(2), Today.AddDays(-d).AddHours(2).AddMinutes(14 + d),
+                d == 4 ? "Failed" : "Succeeded", d == 4 ? "Download" : null, d == 4 ? "Graph returned 503 for 2 of 5 searches; the next run fetched them." : null, "JOBS01", Today.AddDays(200))));
+        if (sql.Contains("FROM audit.PurgeRun"))
+            return L<T>(Enumerable.Range(0, 3).Select(d => new PurgeRow(30 - d, Today.AddDays(-d).AddHours(3), Today.AddDays(-d).AddHours(3).AddMinutes(1), Today.AddDays(-d - 180), 180, false, 0)));
+        if (sql.Contains("FROM audit.LoadExclusion"))
+            return L<T>(new[] { new ExclusionRow("SharePoint", 512, "Exclusion rule: UserId is app@sharepoint", 38), new ExclusionRow("SharePoint", 512, "OneDrive (not collected)", 3) });
+        if (sql.Contains("FROM app.AccessLog"))
+        {
+            var a = Args(args);
+            return L<T>(_log.AsEnumerable().Reverse()
+                .Where(l => a.GetValueOrDefault("user") is not string u || l.UserName.StartsWith(u, StringComparison.OrdinalIgnoreCase))
+                .Where(l => a.GetValueOrDefault("action") is not string act || l.Action == act).Take(100));
+        }
         if (sql.Contains("FROM app.InteractionFilter WHERE Hidden")) return L<T>(data.Filters);
         if (sql.Contains("FROM app.InteractionFilter")) return L<T>(data.Filters.Select(f => new FilterAdminRow(f.FilterId, f.SourceKey, f.Category, f.Label, f.Element, f.Match, f.SortOrder, f.Confirmed, f.Edited, false)));
         if (sql.Contains("FROM app.Interaction")) return L<T>(data.Interactions);
@@ -213,14 +264,43 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
         return Task.FromResult(new List<T>());
     }
 
+    static Dictionary<string, string?> Args(object? args) => args is null ? [] :
+        JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(JsonSerializer.Serialize(args))!
+            .ToDictionary(kv => kv.Key, kv => kv.Value.ValueKind == JsonValueKind.Null ? null : kv.Value.ToString());
+
+    /// <summary>The shred registry as the load would leave it: one column per value of the sample records, lists in tables of their own.</summary>
+    List<ShredFieldRow> ShredFields()
+    {
+        static string Name(string path) => new(path.Replace("[]", "").Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
+        var rows = new List<ShredFieldRow>();
+        foreach (var g in data.Records.GroupBy(r => r.SourceKey))
+        {
+            var seen = g.SelectMany(r => Plain.Flatten(r.AuditData).Select(v => v.Path).Distinct()).GroupBy(p => p).ToDictionary(x => x.Key, x => (long)x.Count());
+            foreach (var (path, times) in seen.OrderBy(x => x.Key))
+            {
+                var cut = path.IndexOf("[]", StringComparison.Ordinal);
+                var list = cut < 0 ? "" : path[..(cut + 2)];
+                var table = cut < 0 ? g.Key : $"{g.Key}__{Name(list)}";
+                rows.Add(new ShredFieldRow(g.Key, table, list, path, Name(cut < 0 ? path : path[(cut + 2)..].TrimStart('.')), "Column", null, Today.AddDays(-7), Today, times));
+            }
+        }
+        return rows;
+    }
+
     public override Task<T?> ScalarAsync<T>(string sql, object? args = null, int timeout = 60) where T : default
     {
-        object? v = sql.Contains("RetentionCutoffUtc") ? 180 : sql.Contains("ReportingTimeZone") ? "UTC" : null;
+        object? v = sql.Contains("RetentionCutoffUtc") ? 180 : sql.Contains("ReportingTimeZone") ? "UTC" : sql.Contains("SearchSubmission") ? 5 : null;
         return Task.FromResult(v is T t ? t : default);
     }
 
     public override Task<int> ExecuteAsync(string sql, object? args = null, int timeout = 60)
     {
+        if (sql.Contains("INSERT INTO app.AccessLog"))
+        {
+            var a = Args(args);
+            _log.Add(new LogRow(_log.Count + 1, DateTime.UtcNow, a.GetValueOrDefault("name") ?? "", a.GetValueOrDefault("action") ?? "", a.GetValueOrDefault("path") ?? "",
+                a.GetValueOrDefault("detail"), int.TryParse(a.GetValueOrDefault("records"), out var n) ? n : null, a.GetValueOrDefault("ip")));
+        }
         if (sql.Contains("MERGE app.SavedSearch") && args is not null)
         {
             var a = JsonSerializer.Deserialize<Dictionary<string, string>>(JsonSerializer.Serialize(args))!;

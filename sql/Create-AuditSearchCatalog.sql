@@ -178,7 +178,7 @@ INSERT INTO @interaction (SourceKey, Operation, Category, Name, Sentence, Confir
 ('SharePoint', 'PageViewedExtended', N'Pages and search', N'Kept viewing a page', N'{User} kept viewing the page {Item}', 1),
 ('SharePoint', 'PagePrefetched', N'Pages and search', N'Page loaded ahead by the app', N'{User}''s app pre-loaded the page {Item}', 1),
 ('SharePoint', 'ClientViewSignaled', N'Pages and search', N'View reported by the app', N'{User}''s app reported a view of {Item}', 1),
-('SharePoint', 'SearchQueryPerformed', N'Pages and search', N'Searched', N'{User} searched in {Location}', 1),
+('SharePoint', 'SearchQueryPerformed', N'Pages and search', N'Searched', N'{User} searched {Location} for {field:SearchQueryText}', 1),
 ('SharePoint', 'SiteCollectionCreated', N'Sites and permissions', N'Created a site', N'{User} created the site {Location}', 1),
 ('SharePoint', 'SiteDeleted', N'Sites and permissions', N'Deleted a site', N'{User} deleted the site {Location}', 1),
 ('SharePoint', 'SitePermanentlyDeleted', N'Sites and permissions', N'Permanently deleted a site', N'{User} permanently deleted the site {Location}', 1),

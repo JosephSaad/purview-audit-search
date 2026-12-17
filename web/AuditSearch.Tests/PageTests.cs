@@ -64,6 +64,15 @@ public class PageTests : IClassFixture<PreviewFactory>
     }
 
     [Fact]
+    public async Task A_place_reads_as_its_site_name_in_the_summary_and_chips()
+    {
+        var html = await Get("/?run=1&Range=7d&Source=SharePoint&Location=https%3A%2F%2Fcontoso.sharepoint.com%2Fsites%2Ffinance");
+        Assert.Contains("Everything in SharePoint, last 7 days, in finance.", html);
+        Assert.Contains("Place: finance", html);
+        Assert.Matches(@"searched finance for (salaries|budget|layoffs plan)", html);
+    }
+
+    [Fact]
     public async Task A_refine_row_without_a_service_says_what_to_do()
     {
         var html = await Get("/?run=1&Range=7d&F%5B0%5D.Field=SiteUrl&F%5B0%5D.Op=is&F%5B0%5D.Value=x");
@@ -83,6 +92,13 @@ public class PageTests : IClassFixture<PreviewFactory>
         Assert.Contains("FileVersionsAllDeleted", admin);
         Assert.Contains("File versions all deleted", admin);
         await Get("/Admin/Interactions");
-        await Get("/Admin/Fields");
+        var fields = await Get("/Admin/Fields");
+        Assert.Contains("PropertyCollection[]", fields);
+        Assert.Contains("Connectors used", fields);
+        Assert.DoesNotContain("shred.shred.", fields);
+        Assert.Contains(@"CONTOSO\Compliance Investigators", await Get("/Admin/Access"));
+        Assert.Contains("app@sharepoint", await Get("/Admin/Sources"));
+        await Get("/Admin/Health");
+        Assert.Contains("Search", await Get("/Admin/Log"));
     }
 }

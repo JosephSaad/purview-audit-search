@@ -106,7 +106,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         parts.Add(head);
         if (Q.User is not null) parts.Add($"by {Q.User}");
         if (Q.Item is not null) parts.Add($"on {Q.Item}");
-        if (Q.Location is not null) parts.Add($"in {Q.Location}");
+        if (Q.Location is not null) parts.Add($"in {PlaceSaid(Q.Location)}");
         if (Q.ClientIp is not null) parts.Add($"from {Q.ClientIp}");
         if (Q.ObjectContains is not null) parts.Add($"with “{Q.ObjectContains}” in its address");
         if (Q.RecordId is not null) parts.Add($"record {Q.RecordId}");
@@ -141,7 +141,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (Q.Operation is not null) Add($"Operation {Q.Operation}", c => c.Operation = null);
         if (Q.User is not null) Add($"Person: {Q.User}", c => c.User = null);
         if (Q.Item is not null) Add($"Item: {Q.Item}", c => c.Item = null);
-        if (Q.Location is not null) Add($"Place: {Q.Location}", c => c.Location = null);
+        if (Q.Location is not null) Add($"Place: {PlaceSaid(Q.Location)}", c => c.Location = null);
         if (Q.ClientIp is not null) Add($"IP: {Q.ClientIp}", c => c.ClientIp = null);
         if (Q.ObjectContains is not null) Add($"Address contains {Q.ObjectContains}", c => c.ObjectContains = null);
         if (Q.RecordId is not null) Add($"Record {Q.RecordId}", c => c.RecordId = null);
@@ -320,4 +320,8 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         }
         return null;
     }
+
+    /// <summary>A place filter as people say it: "finance", or "finance and below" for a value ending in *.</summary>
+    static string PlaceSaid(string location) =>
+        location.EndsWith('*') ? $"{Plain.Place(location.TrimEnd('*'))} and below" : Plain.Place(location) ?? location;
 }

@@ -9,8 +9,11 @@ The site now runs on a developer's computer with sample data, and CI renders its
 - **Sentences keep a person's address as written.** "Drew@contoso.com shared…" is now "drew@contoso.com shared…". A sentence still starts with a capital when it starts with a word.
 - **Places read as names.** A SharePoint site appears as "finance", not its full address, in sentences and in "Narrow to". The full address is on the link's tooltip and on the record page.
 - Smaller wording: two activities both named "Approved an access request" are now told apart; account type 0 reads "Regular user"; error messages say "service" and "activity" like the rest of the page; empty rows are left off the record page; the admin activity editor shows whole names and sentences.
+- **The admin pages read like the search page.** Admin > Fields shows each value's plain label ("IP address", "Connectors used") beside Purview's path, with the column name under the path only when it differs. The access log shows each search as labelled values ("Service SharePoint · Place finance · Activities FileDownloaded") instead of its JSON; the JSON is on the cell's tooltip and unchanged in the table.
+- **The summary and chips name a place as people do:** "in finance", and "finance and below" for a value ending in `*`.
+- **"Searched" says what was searched for:** "frankie@contoso.com searched finance for salaries".
 - **Preview host** (`web/AuditSearch.Preview`): the real site with 300 sample records and the shipped catalog, signed in as a sample Admin. Run `dotnet run --project web/AuditSearch.Preview` and open http://localhost:5199/. Its README says what it does not show.
-- **Page tests:** 6 tests render the search page, every common question, a refine row on a paired value, an error, a record and the admin pages. 64 tests in all.
+- **Page tests:** 7 tests render the search page, every common question, a refine row on a paired value, a place filter, an error, a record and all six admin pages. 66 tests in all.
 
 ### Known limits
 

@@ -25,13 +25,13 @@ else
             <h3>shred.@table.Key.TableName <small>@(table.Key.ListElement == "" ? "one row per record" : $"one row per item of {table.Key.ListElement}") · @table.Count(f => f.Status == "Column") columns</small></h3>
             <div class="tablewrap">
             <table>
-                <thead><tr><th scope="col">Field (what a search names)</th><th scope="col">Column</th><th scope="col">State</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col" class="num">Times met</th></tr></thead>
+                <thead><tr><th scope="col">Shown as</th><th scope="col">Purview's path, and its column</th><th scope="col">State</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col" class="num">Times met</th></tr></thead>
                 <tbody>
                 @foreach (var f in table)
                 {
                     <tr>
-                        <td>@f.Element</td>
-                        <td>@f.ColumnName</td>
+                        <td>@Model.Cat.LabelOf(f.SourceKey, f.Element)</td>
+                        <td class="wrap"><code>@f.Element</code>@if (f.ColumnName is not null && f.ColumnName != f.Element) {<br /><small>column @f.ColumnName</small>}</td>
                         <td>@(f.Status switch { "Column" => "Column", "OverLimit" => "Over the limit", _ => "Skipped" })@if (f.Reason is not null) {<br /><small>@f.Reason</small>}</td>
                         <td class="nowrap">@T(f.FirstSeenUtc)</td>
                         <td class="nowrap">@T(f.LastSeenUtc)</td>

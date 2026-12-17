@@ -197,8 +197,11 @@ public sealed class LogModel(AdminData admin) : AdminPage
 }
 
 /// <summary>Every element of the records' JSON, by source, and the column each has in the source's shredded table.</summary>
-public sealed class FieldsModel(AdminData admin) : AdminPage
+public sealed class FieldsModel(AdminData admin, CatalogService catalogs) : AdminPage
 {
+    /// <summary>The labels the search page shows, so each field reads here as it does there.</summary>
+    public Catalog Cat { get; private set; } = Catalog.Empty;
+
     public List<ShredFieldRow> Fields { get; private set; } = [];
     public List<ShredTableRow> ListsWithoutTable { get; private set; } = [];
     public string MaxColumns { get; private set; } = "400";
@@ -207,6 +210,7 @@ public sealed class FieldsModel(AdminData admin) : AdminPage
     public async Task OnGetAsync()
     {
         Fields = await admin.ShredFieldsAsync();
+        Cat = await catalogs.GetAsync();
         ListsWithoutTable = await admin.ShredTablesWithoutTableAsync();
         /* The limits as the shredder applies them (audit.ShredLimits), not the raw settings. */
         var (cols, tables) = await admin.ShredLimitsAsync();
