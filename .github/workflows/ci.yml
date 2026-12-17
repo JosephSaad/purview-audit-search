@@ -42,6 +42,16 @@ jobs:
       - name: The site for real (Kestrel, Windows sign-in, the records above)
         shell: pwsh
         run: ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate
+      - name: The site on IIS (both installers, app-pool identity, Windows sign-in)
+        shell: pwsh
+        run: |
+          choco install dotnet-10.0-windowshosting -y --no-progress
+          if ($LASTEXITCODE) { throw 'The ASP.NET Core 10 Hosting Bundle did not install.' }
+          $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          ./web/Install-AuditSearchSite.ps1 -PackagePath web/AuditSearch -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate -BootstrapAdmins $me -Port 8080 -Confirm:$false
+          # The database side, run again on the loaded database: it adds the app pool's account to the web role.
+          ./Install-AuditSearch.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate -WebAppAccount 'IIS APPPOOL\AuditSearch'
+          ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate -BaseUrl 'http://localhost:8080'
       - name: PSScriptAnalyzer
         shell: pwsh
         run: |

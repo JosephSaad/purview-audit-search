@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-    Runs the real site against a real database with Windows sign-in, and opens every page.
+    Runs the real site against a real database with Windows sign-in, and opens every page. With -BaseUrl it tests a
+    site already running, such as the one Install-AuditSearchSite.ps1 put on IIS.
 
 .DESCRIPTION
     Builds the site, starts it on Kestrel (not IIS) with the given database, and requests each page as the account
@@ -18,7 +19,9 @@ param(
     [Parameter(Mandatory)] [string] $SqlServer,
     [Parameter(Mandatory)] [string] $Database,
     [switch] $TrustServerCertificate,
-    [int] $Port = 5280
+    [int] $Port = 5280,
+    # A site already running (under IIS, as Install-AuditSearchSite.ps1 left it): test it instead of starting one.
+    [string] $BaseUrl
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -44,18 +47,22 @@ function Invoke-Scalar([string] $Sql, [hashtable] $Parameters = @{}) {
 }
 
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$base = "http://localhost:$Port"
-
-Write-Host 'Building the site'
-dotnet build $site -c Release --nologo -v q
-if ($LASTEXITCODE) { throw 'The site did not build.' }
-
-$env:ASPNETCORE_URLS = $base
-$env:ASPNETCORE_ENVIRONMENT = 'Production'
-$env:AuditSearch__ConnectionString = $connection
-$env:AuditSearch__BootstrapAdmins__0 = $me
+$base = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "http://localhost:$Port" }
 $log = Join-Path ([System.IO.Path]::GetTempPath()) "auditsearch-smoke-$Port.log"
-$proc = Start-Process dotnet -ArgumentList 'bin/Release/net10.0/AuditSearch.dll' -WorkingDirectory $site -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+$proc = $null
+
+if (-not $BaseUrl) {
+    Write-Host 'Building the site'
+    dotnet build $site -c Release --nologo -v q
+    if ($LASTEXITCODE) { throw 'The site did not build.' }
+
+    $env:ASPNETCORE_URLS = $base
+    $env:ASPNETCORE_ENVIRONMENT = 'Production'
+    $env:AuditSearch__ConnectionString = $connection
+    $env:AuditSearch__BootstrapAdmins__0 = $me
+    $proc = Start-Process dotnet -ArgumentList 'bin/Release/net10.0/AuditSearch.dll' -WorkingDirectory $site -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+}
+else { Write-Host "Testing the site at $base" }
 
 function Get-Page([string] $Path, [switch] $Anonymous) {
     $req = @{ Uri = "$base$Path"; SkipHttpErrorCheck = $true; MaximumRedirection = 0; TimeoutSec = 60 }
@@ -69,7 +76,7 @@ try {
     foreach ($i in 1..60) {
         try { $null = Get-Page '/' -Anonymous; $up = $true; break } catch { Start-Sleep -Seconds 1 }
     }
-    if (-not $up) { throw "The site did not start. Its output:`n$(Get-Content $log -Raw)`n$(Get-Content "$log.err" -Raw)" }
+    if (-not $up) { throw "The site did not answer at $base.$(if ($proc) { " Its output:`n$(Get-Content $log -Raw)`n$(Get-Content "$log.err" -Raw)" })" }
 
     Write-Host "Signed in as $me"
     Check ((Get-Page '/' -Anonymous).StatusCode -eq 401) 'a request with no Windows sign-in is refused'
@@ -113,7 +120,7 @@ catch {
     $failed++
 }
 finally {
-    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+    if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
     Remove-Item Env:ASPNETCORE_URLS, Env:AuditSearch__ConnectionString, Env:AuditSearch__BootstrapAdmins__0 -ErrorAction SilentlyContinue
 }
 
