@@ -100,7 +100,16 @@ public sealed class SearchCriteria
         : JsonSerializer.Serialize(F.Select(f => new Dictionary<string, string?> { ["field"] = f.Field, ["op"] = f.Op, ["value"] = f.Value }));
 
     /// <summary>The filters as one line of JSON, for the access log: what was searched for, not what was found.</summary>
-    public string Describe(DateTime fromUtc, DateTime toUtc)
+    public string Describe(DateTime fromUtc, DateTime toUtc) => Describe(fromUtc, toUtc, found: null, page: null);
+
+    /// <summary>
+    /// The same, with what the search found and which page of it was shown. The log's Records column holds the rows
+    /// shown, at most a page; without these a search of thousands read as 50, and each page as the same search again.
+    /// </summary>
+    public string Describe(SearchResult shown, int page) =>
+        Describe(shown.FromUtc, shown.ToUtc, shown.CountCapped ? $"more than {shown.CountCap}" : shown.Matches.ToString(CultureInfo.InvariantCulture), page);
+
+    string Describe(DateTime fromUtc, DateTime toUtc, string? found, int? page)
     {
         var d = new Dictionary<string, object> { ["fromUtc"] = fromUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), ["toUtc"] = toUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) };
         void Add(string k, string? v) { if (v is not null) d[k] = v; }
@@ -108,6 +117,8 @@ public sealed class SearchCriteria
         Add("objectContains", ObjectContains); Add("clientIp", ClientIp); Add("recordId", RecordId);
         if (Ops.Count > 0) d["operations"] = Ops;
         if (F.Count > 0) d["filters"] = F.Select(f => $"{f.Field} {f.Op} {f.Value}".TrimEnd()).ToList();
+        Add("found", found);
+        if (page is { } p) d["page"] = p;
         return JsonSerializer.Serialize(d);
     }
 

@@ -25,6 +25,9 @@ public class PlainTests
     {
         var pairs = Plain.LogDetail("""{"fromUtc":"2026-12-10 04:27","source":"SharePoint","location":"https://contoso.sharepoint.com/sites/finance*","operations":["FileAccessed","FileDownloaded"]}""");
         Assert.Equal([("From", "2026-12-10 04:27"), ("Service", "SharePoint"), ("Place", "finance and below"), ("Activities", "FileAccessed; FileDownloaded")], pairs);
+        Assert.Equal([("Found", "8,052 records"), ("Page", "2")], Plain.LogDetail("""{"found":"8052","page":2}"""));
+        Assert.Equal([("Found", "1 record")], Plain.LogDetail("""{"found":"1"}"""));
+        Assert.Equal([("Found", "more than 10,000 records")], Plain.LogDetail("""{"found":"more than 10000"}"""));
         Assert.Equal([(null, "viewed")], Plain.LogDetail("viewed"));
         Assert.Equal([(null, "{not json")], Plain.LogDetail("{not json"));
     }

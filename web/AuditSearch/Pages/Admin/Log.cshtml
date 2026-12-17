@@ -11,7 +11,8 @@
     }
 }
 <h1>Access log</h1>
-<p class="lede">Every search, record opened, export, refusal and admin change, newest first. Times are @Model.Zone.Name. Rows are added and never changed.</p>
+<p class="lede">Every search, record opened, export, refusal and admin change, newest first. Times are @Model.Zone.Name. Rows are added and never changed.
+    "Records shown" is what the person saw: the rows on the page of results (each page is a row of its own), the rows exported, or the one record opened. A search's detail says how many it found and which page was shown.</p>
 <form method="get" class="filters">
     <div class="row">
         <label>Account starts with <input name="User" value="@Model.Account" placeholder="CONTOSO\ann" maxlength="256" /></label>
@@ -32,7 +33,7 @@ else
 {
     <div class="tablewrap">
     <table>
-        <thead><tr><th scope="col">Time (@Model.Zone.Name)</th><th scope="col">Account</th><th scope="col">Action</th><th scope="col">Page</th><th scope="col">Detail</th><th scope="col" class="num">Records</th><th scope="col">From</th></tr></thead>
+        <thead><tr><th scope="col">Time (@Model.Zone.Name)</th><th scope="col">Account</th><th scope="col">Action</th><th scope="col">Page</th><th scope="col">Detail</th><th scope="col" class="num" title="Rows shown on the page of results, rows exported, or the one record opened. How many a search found is in its detail.">Records shown</th><th scope="col">From</th></tr></thead>
         <tbody>
         @foreach (var r in Model.Rows)
         {

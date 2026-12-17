@@ -55,6 +55,16 @@ public class PageTests : IClassFixture<PreviewFactory>
     }
 
     [Fact]
+    public async Task A_logged_search_says_how_many_it_found_and_which_page_was_shown()
+    {
+        // 300 sample records, 50 a page: the log's count is the 50 shown, and the detail holds the 300 and the page.
+        await Get("/?run=1&Range=7d&P=2");
+        var log = await Get("/Admin/Log?Action=Search");
+        Assert.Contains("Records shown", log);
+        Assert.Matches(@"<b>Found</b> 300 records</span><span class=""logpair""><b>Page</b> 2</span></td><td class=""num"">50</td>", log);
+    }
+
+    [Fact]
     public async Task A_refine_row_on_a_paired_value_is_said_in_words()
     {
         var html = await Get("/?run=1&Range=7d&Kind=PowerPlatform%7CApps&F%5B0%5D.Field=PropertyCollection%5BName%3Dpowerplatform.analytics.resource.power_app.display_name%5D.Value&F%5B0%5D.Op=starts&F%5B0%5D.Value=Exp");
