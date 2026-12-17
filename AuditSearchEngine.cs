@@ -707,6 +707,7 @@ namespace AuditSearch
         // token
         volatile string _token;
         long _tokenVersion;
+        long _rejectedSinceTicks;   // when Graph began rejecting every token; 0 once a request gets through
         int _tokenRefreshRequested;
         long _tokenExpiresTicks;
 
@@ -1404,6 +1405,7 @@ namespace AuditSearch
                         using (var resp = await _http.SendAsync(req, ct).ConfigureAwait(false))
                         {
                             int code = (int)resp.StatusCode;
+                            if (code != 401) Interlocked.Exchange(ref _rejectedSinceTicks, 0);
                             if (code == 401)
                             {
                                 await WaitForFreshTokenAsync(tv, ct).ConfigureAwait(false);
@@ -1547,6 +1549,10 @@ namespace AuditSearch
 
                     url = root.TryGetProperty("@odata.nextLink", out var next) && next.ValueKind == JsonValueKind.String
                         ? next.GetString() : null;
+                    // The access token goes with the next page's request: only to the host the first page came from.
+                    if (url != null && !SameAuthority(url, baseUrl))
+                        throw new FatalGraphException(new InvalidOperationException(
+                            "Graph's next page link named another host; the access token was not sent there. Run again to resume."));
                 }
             }
 
@@ -1611,6 +1617,7 @@ namespace AuditSearch
                     }
 
                     int code = (int)resp.StatusCode;
+                    if (code != 401) Interlocked.Exchange(ref _rejectedSinceTicks, 0);
                     if (resp.IsSuccessStatusCode)
                     {
                         using (var stream = await resp.Content.ReadAsStreamAsync(page.Token).ConfigureAwait(false))
@@ -1829,9 +1836,14 @@ namespace AuditSearch
         {
             if (Interlocked.Exchange(ref _tokenRefreshRequested, 1) == 0)
                 Log("WARN", "Graph returned 401 - waiting for a fresh access token.");
-            var deadline = DateTime.UtcNow.AddMinutes(_o.TokenWaitMinutes);
-            while (Interlocked.Read(ref _tokenVersion) == seenVersion)
+            // Counted from the first 401 with nothing let through since, not from this one: a token handed back
+            // that Graph rejects again (revoked, or for another tenant) restarted the wait every time, and the run
+            // retried forever holding its lock.
+            Interlocked.CompareExchange(ref _rejectedSinceTicks, DateTime.UtcNow.Ticks, 0);
+            var deadline = new DateTime(Interlocked.Read(ref _rejectedSinceTicks), DateTimeKind.Utc).AddMinutes(_o.TokenWaitMinutes);
+            while (true)
             {
+                bool fresh = Interlocked.Read(ref _tokenVersion) != seenVersion;
                 if (DateTime.UtcNow > deadline)
                 {
                     // Nobody completed the sign-in. Stop the whole pipeline rather than
@@ -1840,9 +1852,15 @@ namespace AuditSearch
                         "Graph rejected the access token and no new sign-in completed within {0:N0} minutes. " +
                         "Progress is saved - run the same command again to resume.", _o.TokenWaitMinutes)));
                 }
+                if (fresh) return;
                 await Task.Delay(250, ct).ConfigureAwait(false);
             }
         }
+
+        internal static bool SameAuthority(string url, string expected) =>
+            Uri.TryCreate(url, UriKind.Absolute, out var a) && Uri.TryCreate(expected, UriKind.Absolute, out var b)
+            && string.Equals(a.Scheme, b.Scheme, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(a.Authority, b.Authority, StringComparison.OrdinalIgnoreCase);
 
         static TimeSpan Backoff(int attempt) =>
             TimeSpan.FromSeconds(Math.Min(120, Math.Pow(2, attempt)) + Random.Shared.NextDouble() * 2);

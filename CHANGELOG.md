@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.1.2 - 2026-12-17
+
+Bigger CSV exports, and the fixes from an adversarial review of the whole code: the site, the SQL, the load engine and the installers, each read end to end by a separate reviewer.
+
+**Install over 1.1.1:** run `Install-AuditSearch.ps1` again (it widens the access log's Detail column and updates the search procedure), then build the site and run `web/Install-AuditSearchSite.ps1` again in an elevated Windows PowerShell 5.1. To allow exports past 50,000 rows, add `"MaxExportRows": 1000000` (or less) to the site's `appsettings.Production.json` and recycle the app pool.
+
+### Changed
+
+- **A CSV export can hold up to 1,000,000 rows.** `MaxExportRows` (default 50,000) can now be raised to 1,000,000; it was held at 50,000. The rows are read from SQL Server as they come and written to a temporary file, then the export is logged and the file sent and deleted, so a large export uses disk in the app pool's temp folder, not memory. An export with raw JSON stays at 10,000 rows. An export may run five times `SearchTimeoutSeconds`.
+
+### Fixed
+
+- **An export cut at its limit now says so.** The note "Stopped at N rows: more records match" never appeared: the count behind it stopped at 10,000, so it could never exceed the 50,000-row limit. The export now counts to one past its own limit.
+- **The access log keeps every search whole.** Its Detail column was 4,000 characters: a hand-made link with many made-up activities pushed the real refine rows, and what the search found, past the cut, so a searcher could keep their targeting out of the log. The column is now `NVARCHAR(MAX)` and the site keeps up to 64,000 characters, well above the longest search it accepts.
+- **Another site can no longer run searches in a reviewer's name.** Windows sign-in is sent with any request, so another page's `<img src=".../?handler=Export...">` made the reviewer's browser run an export, logged as theirs. Requests the browser marks as coming from another site are refused (403) and logged as Denied, except a person following a link to a search or record; any export from another site is refused.
+- **"Last hour" and the other quick ranges are right in the hour the clocks go back.** They were worked out in local time and turned back into UTC, which picks the first of the two repeated hours, so "Last hour" searched the hour before. They are now worked out in UTC, and "Last 24 hours" is always 24 real hours.
+- **A crafted address no longer crashes the search page.** A date in year 1 or 9999 gave a 500; dates outside 2000-2100 are now refused with a reason. Activities with a comma, or more than 4,000 characters of them, are refused instead of being split or silently cut by SQL Server. A saved search with a line break or other unprintable character is refused instead of saved and then failing with a 500. A 1,000-character place prefix no longer overflows the search procedure's escaped value.
+- **The load stops when Graph keeps rejecting its token.** Each new copy of the same rejected token restarted the 15-minute wait, so a revoked sign-in retried forever, holding the run lock. The wait now counts from the first 401 with nothing accepted since.
+- **The access token only goes to Graph's own host.** A next-page link naming another host stops the load instead of being followed with the token.
+- **The job server installer checks the certificate before saving anything.** A thumbprint pasted from the certificate dialog carries an invisible mark; it was saved over the working one before the lookup failed, and the next load failed. It is now cleaned like the site installer's, and checked first.
+- **Site installer:**
+  - an ordinary account given as `-AppPoolIdentity` without `-AppPoolCredential` is refused; it left the pool with an empty password and a 503;
+  - a rerun or a certificate renewal no longer fails half way on a binding that has a certificate already;
+  - a new host name or port for an HTTPS site, without its certificate, no longer adds an HTTP binding beside it; an HTTP binding left next to HTTPS is warned about;
+  - Kerberos with the pool's account (`useAppPoolCredentials`) is only turned on with a host name, whose SPN belongs to that account; without one, domain users got 401s.
+- **Tests:** 80 page tests (13 new) cover a full export, the stop note, the temporary file deleted, the million-row ceiling, cross-site requests, and the crafted addresses. The SQL integration test pages a million-row export and an overflowing page number.
+
+### Known limits
+
+- **The review's other findings are not fixed in this release:**
+  - **Searches wait while a load merges.** The merge inserts and shreds in one transaction, so searches and record pages wait for it, and a record page can time out during a large merge. Turning on read-committed snapshot fixes this: `ALTER DATABASE PurviewAuditSearch SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE` (it briefly disconnects other sessions).
+  - **The site's database role can change pipeline settings and role grants** directly, as the admin pages do: the database does not tell a Searcher from an Admin; the site does.
+  - **Raw record reads are logged by the site, not by the database.**
+  - **Load engine:** a search Microsoft marks failed is loaded with the records it returned, and the note saying so does not outlive the merge; a load already running is not stopped by `MaxRunHours`; a window that always fails is retried and split up to the daily search budget; a resumed run counts each unfinished window's searches once; one failed beta status call turns off the over-limit check for the rest of the run; a submission retried after a timeout may have been created already.
+  - **Installers:** the job server installer's scheduled task is registered again on every run and drops a password set on it by hand (use a gMSA); its 20-hour task limit can stop `-MaxRunHours 0`; a key in a provider other than the two usual folders gets no read right and no warning; `Set-AuditSearchSource.ps1 -Services` keeps the old `RequiredService`; the site installer's connection probe reports only certificate errors; `Install-AuditSearch.ps1` checks `-ReportingTimeZone` after running the SQL scripts.
+  - **Saved searches with custom dates** keep wall-clock times, so they move when the reporting time zone changes; records in the stage table of a refused merge outlive retention until the next good load.
+- **A million-row export was not run here.** The streaming was tested with the 300 sample records and on this computer's 18,785 records; a million rows needs a few hundred MB free in the app pool's temp folder and may need a longer `SearchTimeoutSeconds`.
+- **The cross-site refusal relies on the browser's `Sec-Fetch-Site` header** (Edge, Chrome, Firefox and Safari send it). A browser that sends none is let through as before.
+- 1.1.1's limits still apply: one machine, Entra-only computers need `sa` as owner, Windows 11 needs `-SkipFeatureInstall`.
+
 ## 1.1.1 - 2026-12-17
 
 The first tagged release: 1.1.0 and one fix to the access log, found by running the site against a real tenant. It ships with a source bundle: every file needed to build and install it, in one text file that `Split-ChangeBundle.ps1` writes back into its folders.

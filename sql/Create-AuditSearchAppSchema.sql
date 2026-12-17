@@ -50,10 +50,15 @@ IF OBJECT_ID(N'app.AccessLog', N'U') IS NULL
         UserName  NVARCHAR(256)   NOT NULL,
         Action    VARCHAR(16)     NOT NULL,   -- Search | View | Export | Denied | Admin
         Path      NVARCHAR(400)   NOT NULL,
-        Detail    NVARCHAR(4000)  NULL,       -- the search's filters, the record id, or the change made
+        Detail    NVARCHAR(MAX)   NULL,       -- the search's filters, the record id, or the change made
         Records   INT             NULL,       -- rows returned or exported
         ClientIp  VARCHAR(64)     NULL
     );
+GO
+/* Widened from NVARCHAR(4000): a search with many activities ticked could push its refine rows, and what it found,
+   past the cut, so the log kept less than what was searched for. */
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'app.AccessLog') AND name = N'Detail' AND max_length <> -1)
+    ALTER TABLE app.AccessLog ALTER COLUMN Detail NVARCHAR(MAX) NULL;
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'app.AccessLog') AND name = N'IX_AccessLog_At')
     CREATE INDEX IX_AccessLog_At ON app.AccessLog (AtUtc) INCLUDE (UserName, Action);
@@ -133,15 +138,16 @@ BEGIN
     IF @FromUtc IS NULL OR @FromUtc < @cutoff SET @FromUtc = @cutoff;   -- nothing past retention is shown, purged yet or not
     IF @ToUtc IS NULL SET @ToUtc = SYSUTCDATETIME();
     IF @PageSize IS NULL OR @PageSize < 1 SET @PageSize = 50;
-    IF @PageSize > 50000 SET @PageSize = 50000;
+    IF @PageSize > 1000000 SET @PageSize = 1000000;                     -- the CSV export's ceiling; a page of results is 50
     IF @Page IS NULL OR @Page < 1 SET @Page = 1;
-    IF @Page > 100000 SET @Page = 100000;                               -- (page - 1) * size stays inside an INT
+    IF @Page > 2147483647 / @PageSize SET @Page = 2147483647 / @PageSize;  -- (page - 1) * size stays inside an INT
     IF @CountCap IS NULL OR @CountCap < 1 SET @CountCap = 10000;
+    IF @CountCap > 1000000 SET @CountCap = 1000000;                     -- the export counts to its own limit, no further
     IF @FacetCap IS NULL OR @FacetCap < 100 OR @FacetCap > 200000 SET @FacetCap = 20000;
 
     /* A value ending in * is a prefix; anything else is exact. LIKE's own wildcards in the value are escaped. */
     DECLARE @where NVARCHAR(MAX) = N'a.CreatedUtc >= @FromUtc AND a.CreatedUtc < @ToUtc';
-    DECLARE @esc TABLE (Name SYSNAME PRIMARY KEY, Value NVARCHAR(1100) NULL, IsPrefix BIT NOT NULL);
+    DECLARE @esc TABLE (Name SYSNAME PRIMARY KEY, Value NVARCHAR(2100) NULL, IsPrefix BIT NOT NULL);   -- a 1,000-character Location, every character escaped
     INSERT INTO @esc (Name, Value, IsPrefix)
     SELECT v.Name,
            CASE WHEN RIGHT(v.Value, 1) = N'*'
@@ -154,7 +160,7 @@ BEGIN
     WHERE v.Value IS NOT NULL;
 
     /* VARCHAR for the VARCHAR columns, so the comparison can seek their index under any collation. */
-    DECLARE @pOperation VARCHAR(300), @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp VARCHAR(300);
+    DECLARE @pOperation VARCHAR(300), @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(2100), @pClientIp VARCHAR(300);
     SELECT @pOperation = MAX(CASE WHEN Name = N'Operation' THEN Value END), @pUserId   = MAX(CASE WHEN Name = N'UserId' THEN Value END),
            @pItemName  = MAX(CASE WHEN Name = N'ItemName'  THEN Value END), @pLocation = MAX(CASE WHEN Name = N'Location' THEN Value END),
            @pClientIp  = MAX(CASE WHEN Name = N'ClientIp'  THEN Value END)
@@ -304,7 +310,7 @@ ORDER BY Dimension, Records DESC;' ELSE N'' END;
 
     EXEC sys.sp_executesql @sql,
         N'@FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32), @RecordId VARCHAR(64), @pOperation VARCHAR(300),
-          @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp VARCHAR(300), @pObject NVARCHAR(900),
+          @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(2100), @pClientIp VARCHAR(300), @pObject NVARCHAR(900),
           @pCategory NVARCHAR(100), @pOperations NVARCHAR(4000), @v1 NVARCHAR(900), @v2 NVARCHAR(900), @v3 NVARCHAR(900),
           @v4 NVARCHAR(900), @v5 NVARCHAR(900), @v6 NVARCHAR(900), @v7 NVARCHAR(900), @v8 NVARCHAR(900), @v9 NVARCHAR(900),
           @v10 NVARCHAR(900), @k1 NVARCHAR(900), @k2 NVARCHAR(900), @k3 NVARCHAR(900), @k4 NVARCHAR(900), @k5 NVARCHAR(900),

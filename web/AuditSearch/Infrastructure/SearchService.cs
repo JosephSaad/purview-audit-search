@@ -212,6 +212,9 @@ public sealed record SearchResult(List<AuditRow> Rows, int Matches, int CountCap
     public bool CountCapped => Matches > CountCap;
 }
 
+/// <summary>What an export wrote: the rows in the file, and the matches counted up to one past its limit.</summary>
+public sealed record ExportResult(int Written, int Matches, DateTime FromUtc, DateTime ToUtc);
+
 /// <summary>The procedure refused the filters as malformed (50140): the page shows why.</summary>
 public sealed class SearchRefusedException(string message) : Exception(message);
 
@@ -233,9 +236,70 @@ public class SearchService(Db db, IOptions<AppOptions> options)
     /// <param name="criteria">Normalized criteria (SearchCriteria.Normalized).</param>
     public virtual async Task<SearchResult> SearchAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
     {
-        var c = criteria;
+        var timeout = Timeout(pageSize);
+        var args = Args(criteria, fromUtc, toUtc, page, pageSize, includeRaw, withFacets);
+        try
+        {
+            await using var conn = db.Connection();
+            await using var grid = await conn.QueryMultipleAsync(new CommandDefinition("app.usp_SearchAuditRecords", args, commandType: CommandType.StoredProcedure, commandTimeout: timeout));
+            var rows = (await grid.ReadAsync<AuditRow>()).AsList();
+            var (matches, cap, f, t) = await grid.ReadSingleAsync<(int, int, DateTime, DateTime)>();
+            var facets = withFacets ? (await grid.ReadAsync<FacetRow>()).AsList() : [];
+            return new SearchResult(rows, matches, cap, f, t, facets);
+        }
+        catch (SqlException ex) when (ex.Number == -2)
+        {
+            throw new SearchTimeoutException(timeout);
+        }
+        catch (SqlException ex) when (ex.Number == 50140)
+        {
+            throw new SearchRefusedException(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The CSV export: the same search as the results page, its first <paramref name="maxRows"/> rows handed to
+    /// <paramref name="write"/> one at a time as SQL Server sends them, so a file of a million rows is never held in
+    /// memory. The count is taken up to <paramref name="maxRows"/>: Matches above it means more records match than
+    /// the file holds.
+    /// </summary>
+    public virtual async Task<ExportResult> ExportAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write)
+    {
+        var timeout = Timeout(maxRows);
+        var args = Args(criteria, fromUtc, toUtc, 1, maxRows, includeRaw, withFacets: false);
+        args.Add("CountCap", maxRows);
+        try
+        {
+            await using var conn = db.Connection();
+            await using var grid = await conn.QueryMultipleAsync(new CommandDefinition("app.usp_SearchAuditRecords", args, commandType: CommandType.StoredProcedure, commandTimeout: timeout));
+            var written = 0;
+            await foreach (var row in grid.ReadUnbufferedAsync<AuditRow>())
+            {
+                await write(row);
+                written++;
+            }
+            var (matches, _, f, t) = await grid.ReadSingleAsync<(int, int, DateTime, DateTime)>();
+            return new ExportResult(written, matches, f, t);
+        }
+        catch (SqlException ex) when (ex.Number == -2)
+        {
+            throw new SearchTimeoutException(timeout);
+        }
+        catch (SqlException ex) when (ex.Number == 50140)
+        {
+            throw new SearchRefusedException(ex.Message);
+        }
+    }
+
+    /// <summary>A page gets SearchTimeoutSeconds; anything bigger than a page (an export) five times that.</summary>
+    int Timeout(int rows)
+    {
         var timeout = Math.Clamp(options.Value.SearchTimeoutSeconds, 5, 600);
-        if (pageSize > PageSize) timeout *= 5;   // an export reads far more than a page
+        return rows > PageSize ? timeout * 5 : timeout;
+    }
+
+    static DynamicParameters Args(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets)
+    {
         var args = new DynamicParameters();
         args.Add("FromUtc", fromUtc, DbType.DateTime2);
         args.Add("ToUtc", toUtc, DbType.DateTime2);
@@ -254,23 +318,7 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         args.Add("Page", Math.Clamp(page, 1, 100000));
         args.Add("PageSize", pageSize);
         args.Add("IncludeRaw", includeRaw);
-        try
-        {
-            await using var conn = db.Connection();
-            await using var grid = await conn.QueryMultipleAsync(new CommandDefinition("app.usp_SearchAuditRecords", args, commandType: CommandType.StoredProcedure, commandTimeout: timeout));
-            var rows = (await grid.ReadAsync<AuditRow>()).AsList();
-            var (matches, cap, f, t) = await grid.ReadSingleAsync<(int, int, DateTime, DateTime)>();
-            var facets = withFacets ? (await grid.ReadAsync<FacetRow>()).AsList() : [];
-            return new SearchResult(rows, matches, cap, f, t, facets);
-        }
-        catch (SqlException ex) when (ex.Number == -2)
-        {
-            throw new SearchTimeoutException(timeout);
-        }
-        catch (SqlException ex) when (ex.Number == 50140)
-        {
-            throw new SearchRefusedException(ex.Message);
-        }
+        return args;
     }
 
     public virtual async Task<AuditRecordDetail?> GetAsync(string recordId)

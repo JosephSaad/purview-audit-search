@@ -32,7 +32,12 @@ for most services and up to 24 hours for some.
 Every search, record opened and export is logged before the result is served. The log holds what was asked for
 and how many records it found and showed, not the records themselves. When the log cannot be written the site answers 503 and shows nothing.
 
-A CSV export holds at most 50,000 rows (10,000 with the raw JSON) and says so when it stops there.
+A CSV export holds at most 50,000 rows (10,000 with the raw JSON) and says so in its last line when it stops there.
+To allow more, set `MaxExportRows` in the site's `appsettings.Production.json` (up to 1,000,000) and recycle the app
+pool; the raw JSON export stays at 10,000. The rows are written to a temporary file in the app pool's temp folder as
+they arrive, the export is logged, and the file is sent and then deleted, so a large export needs free disk space there
+(a million rows is a few hundred MB), not memory. An export may run five times `SearchTimeoutSeconds` (300 seconds by
+default); raise that for exports that time out.
 
 ## Routine tasks
 
