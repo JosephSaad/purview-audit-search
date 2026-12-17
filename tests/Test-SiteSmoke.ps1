@@ -59,7 +59,8 @@ $proc = Start-Process dotnet -ArgumentList 'bin/Release/net10.0/AuditSearch.dll'
 
 function Get-Page([string] $Path, [switch] $Anonymous) {
     $req = @{ Uri = "$base$Path"; SkipHttpErrorCheck = $true; MaximumRedirection = 0; TimeoutSec = 60 }
-    if (-not $Anonymous) { $req.UseDefaultCredentials = $true }
+    # The site listens on this machine's loopback address only, so the Windows sign-in never crosses a network.
+    if (-not $Anonymous) { $req.UseDefaultCredentials = $true; $req.AllowUnencryptedAuthentication = $true }
     Invoke-WebRequest @req
 }
 
