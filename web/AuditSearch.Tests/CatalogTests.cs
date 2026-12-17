@@ -163,3 +163,38 @@ public class CriteriaTests
         Assert.False(d.ContainsKey("From"));
     }
 }
+
+public class QuestionTests
+{
+    /// <summary>The shipped catalog's activities, read from the SQL script's seed rows: (source, operation, kind).</summary>
+    static List<(string Source, string Operation, string Kind)> Shipped()
+    {
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "sql", "Create-AuditSearchCatalog.sql"))) dir = Path.GetDirectoryName(dir);
+        Assert.NotNull(dir);
+        var sql = File.ReadAllText(Path.Combine(dir!, "sql", "Create-AuditSearchCatalog.sql"));
+        return System.Text.RegularExpressions.Regex.Matches(sql, @"^\('([A-Za-z]+)', '([^']+)', N'([^']+)', N'", System.Text.RegularExpressions.RegexOptions.Multiline)
+            .Select(m => (m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value)).ToList();
+    }
+
+    [Fact]
+    public void Every_common_question_names_shipped_activities_of_its_kind()
+    {
+        var shipped = Shipped();
+        Assert.True(shipped.Count >= 200);
+        foreach (var q in Questions.All)
+        {
+            var s = q.Search.Normalized();
+            Assert.NotNull(s.Source);
+            Assert.True(s.Ops.Count > 0 || s.Category is not null, q.Title);
+            foreach (var op in s.Ops)
+            {
+                var row = shipped.Where(x => x.Source == s.Source && x.Operation == op).ToList();
+                Assert.True(row.Count == 1, $"{q.Title}: {s.Source}/{op} is not in the catalog");
+                if (s.Category is not null) Assert.True(row[0].Kind == s.Category, $"{q.Title}: {op} is not of the kind {s.Category}");
+            }
+            if (s.Category is not null) Assert.Contains(shipped, x => x.Source == s.Source && x.Kind == s.Category);
+            Assert.Contains(s.RouteValues(), kv => kv.Key == "Range");
+        }
+    }
+}

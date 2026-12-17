@@ -44,6 +44,13 @@ The first version. It has not been installed anywhere: read "Known limits" befor
   empty, and more or less than, as a number or a date. A value in a list matches when any item has it. A value in
   a list of name and value pairs is reached by its name (`PropertyCollection[Name=…display_name].Value`, read
   "Power app display name"), matched in the same item.
+- **Ten common questions to start from.** Files shared with guests, "anyone" links created, files downloaded or
+  synced, files deleted for good, site admins and permissions changed, sensitivity labels removed, malware
+  found, Power BI data exported, Power BI reports made public, and DLP matches. Each opens as an ordinary search,
+  filled in, to change as needed. A test checks each against the shipped catalog.
+- **The search said back in one sentence**, above the results: "“Shared a file, folder or site” in SharePoint,
+  last 7 days, where Shared with (guest, member or group) is “Guest from outside”." Each filter in force is a chip
+  that removes it in one click.
 - **Counts beside the results.** The latest 20,000 matches are counted by kind, activity, person and place; each
   count is a link that narrows the search to it.
 - **Coded values in words.** `UserType` 2 reads "Admin", `ItemType` Web reads "Subsite", `TargetUserOrGroupType`
@@ -104,7 +111,7 @@ On macOS (PowerShell 7.6.5, .NET 10 SDK) and in CI on Windows Server with SQL Se
 | Check | Result |
 |---|---|
 | `tests/Test-Engine.ps1`: the engine against a mock audit API. 36,000 records by service filter and by record type, none missing or duplicated; a run stopped part-way and resumed; raw JSON round-trips through the compression; earlier searches counted against the allowance; the load's range and filter rules; a 180-day, 540-million-record first load walked as the loader cuts it, every hour covered with no gap in 109 loads (the arithmetic only, with no records) | 59 checks passed |
-| `web/AuditSearch.Tests`: 53 tests of the access rules, the CSV formula guard, the reporting time zone, the search criteria, the plain-language names, labels and sentences, paired paths, and what an activity's sentence may name | Passed |
+| `web/AuditSearch.Tests`: 54 tests of the access rules, the CSV formula guard, the reporting time zone, the search criteria, the plain-language names, labels and sentences, paired paths, what an activity's sentence may name, and the common questions against the catalog | Passed |
 | `tests/Test-SiteInstaller.ps1`: 19 checks that a re-run of the site installer keeps what it is not given | Passed |
 | `tests/Test-SourceTool.ps1`: 11 checks of the source tool's rules | Passed |
 | `tests/Test-SqlSyntax.ps1`: the six SQL scripts parse with Microsoft's T-SQL parser (SQL Server 2022 grammar); the installer runs every script in `sql\` | Passed |

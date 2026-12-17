@@ -102,3 +102,13 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); tex
 .plain { width: 100%; }
 .plain th { text-align: left; font-weight: 400; color: var(--muted); width: 32%; vertical-align: top; }
 .inline input.wide { min-width: 340px; }
+.questions { margin: 0 0 16px; }
+.questions h2, .current .summary { font-size: 14px; margin: 0 0 8px; }
+.questions ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
+.questions li { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; }
+.questions li a { font-weight: 600; }
+.current { margin: 0 0 12px; }
+.current .summary { font-weight: 400; font-size: 15px; max-width: 120ch; }
+.chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.chips a { display: inline-block; background: var(--good-bg); color: var(--accent); border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; font-size: 12.5px; text-decoration: none; }
+.chips a:hover { border-color: var(--accent); }

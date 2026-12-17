@@ -21,6 +21,35 @@
     <p class="notice" role="status">@Model.Message</p>
 }
 
+@if (!Model.Run)
+{
+    <section class="questions" aria-label="Common questions">
+        <h2>Start from a common question</h2>
+        <ul>
+            @foreach (var question in Questions.All)
+            {
+                <li><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(question.Search)">@question.Title</a><span class="hint">@question.Why</span></li>
+            }
+        </ul>
+    </section>
+}
+else
+{
+    <section class="current" aria-label="This search">
+        <p class="summary">@Model.Summary()</p>
+        @{ var chips = Model.Chips(); }
+        @if (chips.Count > 0)
+        {
+            <ul class="chips">
+                @foreach (var chip in chips)
+                {
+                    <li><a asp-page="/Index" asp-all-route-data="chip.Without" title="Remove this filter">@chip.Text <span aria-hidden="true">×</span><span class="sr"> (remove)</span></a></li>
+                }
+            </ul>
+        }
+    </section>
+}
+
 <form method="get" class="filters" role="search">
     <input type="hidden" name="run" value="1" />
 

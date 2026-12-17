@@ -88,6 +88,69 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         return rows;
     }
 
+    /// <summary>The search in one sentence: "Shared a file or Created an "anyone" link in SharePoint, last 7 days, by ann@contoso.com, where Shared with starts with ben."</summary>
+    public string Summary()
+    {
+        var parts = new List<string>();
+        string what;
+        if (Q.Ops.Count > 0) what = Join(Q.Ops.Select(o => "“" + Cat.NameOf(Q.Source, o) + "”"), "or");
+        else if (Q.Category == Catalog.OtherCategoryCode) what = "Activity not named in the catalog";
+        else if (Q.Category is not null) what = $"Any activity of the kind “{Q.Category}”";
+        else what = "Everything";
+        if (Q.Operation is not null) what += $" (Purview operation {Q.Operation})";
+        var head = what + (Q.Source is null ? " in every service" : $" in {SourceName(Q.Source)}");
+        var range = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
+        head += range.Code is not null ? $", {Plain.LowerFirst(range.Text)}" : $", {Zone.Name} {Q.From:yyyy-MM-dd HH:mm} to {Q.To:yyyy-MM-dd HH:mm}";
+        parts.Add(head);
+        if (Q.User is not null) parts.Add($"by {Q.User}");
+        if (Q.Item is not null) parts.Add($"on {Q.Item}");
+        if (Q.Location is not null) parts.Add($"in {Q.Location}");
+        if (Q.ClientIp is not null) parts.Add($"from {Q.ClientIp}");
+        if (Q.ObjectContains is not null) parts.Add($"with “{Q.ObjectContains}” in its address");
+        if (Q.RecordId is not null) parts.Add($"record {Q.RecordId}");
+        if (Q.F.Count > 0) parts.Add("where " + Join(Q.F.Select(Describe), "and"));
+        return string.Join(", ", parts) + ".";
+    }
+
+    string Describe(FilterInput f)
+    {
+        var op = Catalog.Operators.FirstOrDefault(o => o.Code == f.Op);
+        var label = FieldLabel(f.Field);
+        if (op is null) return label;
+        if (!op.NeedsValue) return $"{label} {op.Text}";
+        var value = f.Field is null || f.Value is null ? f.Value : Cat.ValueOf(Q.Source, f.Field, f.Value);
+        return $"{label} {op.Text} “{value}”";
+    }
+
+    static string Join(IEnumerable<string> items, string word)
+    {
+        var l = items.ToList();
+        return l.Count switch { 0 => "", 1 => l[0], _ => string.Join(", ", l.Take(l.Count - 1)) + $" {word} " + l[^1] };
+    }
+
+    /// <summary>Each filter in force, in words, with the link that removes it.</summary>
+    public List<(string Text, Dictionary<string, string> Without)> Chips()
+    {
+        var chips = new List<(string, Dictionary<string, string>)>();
+        void Add(string text, Action<SearchCriteria> remove) => chips.Add((text, RouteOf(Q.With(remove))));
+        if (Q.Source is not null) Add(SourceName(Q.Source), c => { c.Source = null; c.Kind = null; c.F = []; });
+        if (Q.Category is not null) Add(Q.Category == Catalog.OtherCategoryCode ? "Not named in the catalog" : Q.Category, c => { c.Kind = null; c.Ops = []; });
+        foreach (var o in Q.Ops) Add(Cat.NameOf(Q.Source, o), c => c.Ops.Remove(o));
+        if (Q.Operation is not null) Add($"Operation {Q.Operation}", c => c.Operation = null);
+        if (Q.User is not null) Add($"Person: {Q.User}", c => c.User = null);
+        if (Q.Item is not null) Add($"Item: {Q.Item}", c => c.Item = null);
+        if (Q.Location is not null) Add($"Place: {Q.Location}", c => c.Location = null);
+        if (Q.ClientIp is not null) Add($"IP: {Q.ClientIp}", c => c.ClientIp = null);
+        if (Q.ObjectContains is not null) Add($"Address contains {Q.ObjectContains}", c => c.ObjectContains = null);
+        if (Q.RecordId is not null) Add($"Record {Q.RecordId}", c => c.RecordId = null);
+        for (var i = 0; i < Q.F.Count; i++)
+        {
+            var at = i;
+            Add(Describe(Q.F[i]), c => c.F.RemoveAt(at));
+        }
+        return chips;
+    }
+
     async Task PrepareAsync()
     {
         Cat = await catalogs.GetAsync();
