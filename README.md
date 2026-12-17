@@ -17,7 +17,7 @@ Server, keeps them for **180 days** (six months, as long as Purview itself keeps
 - **Searches are logged.** Every search, record opened and export is written to an access log before the result
   is shown. When the log cannot be written, the page is not served.
 
-It is built on the framework of [copilot-audit-backfill](https://github.com/JosephSaad/copilot-audit-backfill)
+It is built on the framework of copilot-audit-backfill
 3.9.16: the same engine, window state in SQL, run lock, installers and site conventions.
 
 ## What is in it
