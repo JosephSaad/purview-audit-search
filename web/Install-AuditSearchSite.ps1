@@ -124,6 +124,9 @@ function Test-BootstrapAdmin {
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($env:OS -ne 'Windows_NT') { throw 'This installer runs on Windows Server, on the web server itself.' }
+# Under PowerShell 7 the WebAdministration module loads in a hidden Windows PowerShell session, and its IIS: drive
+# is not visible here: the install would stop halfway, after the files were copied.
+if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Run this in Windows PowerShell 5.1 (powershell.exe), not PowerShell 7: the IIS provider it uses is not available there. Nothing was changed.' }
 $me = [Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this from an elevated PowerShell (Run as administrator).' }
 

@@ -58,7 +58,7 @@ Each source is one row of `audit.Source` and one audit-search filter. Turn one o
 ./tools/Install-AuditSearchJobServer.ps1 -SqlServer sql01 -TenantId contoso.onmicrosoft.com -ClientId <app id> `
     -CertificateThumbprint <thumbprint> -ServiceAccount 'CONTOSO\svc-auditsearch$'
 
-# 3. The site (on the web server, elevated)
+# 3. The site (on the web server, elevated Windows PowerShell 5.1: powershell.exe)
 ./web/Install-AuditSearchSite.ps1 -SqlServer sql01 -BootstrapAdmins 'CONTOSO\avery.admin' `
     -AppPoolIdentity 'CONTOSO\svc-auditweb$' -HostName auditsearch.contoso.com -CertificateThumbprint <thumbprint>
 ```

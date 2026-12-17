@@ -151,7 +151,7 @@ the access log. Drop the scratch database afterwards.
 
 ## 4. The site
 
-On the web server, in an elevated PowerShell, from the `web` folder. The first run needs the .NET 10 SDK to
+On the web server, in an elevated **Windows PowerShell 5.1** (`powershell.exe`, not PowerShell 7: the IIS module it uses works only there), from the `web` folder. The first run needs the .NET 10 SDK to
 publish from source, or a published folder or zip as `-PackagePath`.
 
 ```powershell
@@ -181,6 +181,7 @@ Copy the new files over the old on each server, then run the same three installe
 ```
 
 ```powershell
+# Windows PowerShell 5.1 (powershell.exe), elevated
 ./web/Install-AuditSearchSite.ps1
 ```
 
