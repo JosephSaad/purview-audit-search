@@ -223,6 +223,8 @@ try {
     Start-Sleep -Seconds 2
     & robocopy $staging $PhysicalPath /MIR /XF appsettings.Production.json app_offline.htm /XD logs /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying the site files failed (robocopy $LASTEXITCODE)." }
+    # Robocopy's 1 to 7 mean files were copied: success. Left set, a caller reads the whole install as failed.
+    $global:LASTEXITCODE = 0
 
     # ---- 4. appsettings.Production.json -------------------------------------------------------
     Write-Step 'Settings'
@@ -325,7 +327,7 @@ if ((Get-Website -Name $SiteName).State -ne 'Started') { Start-Website -Name $Si
 
 $address = "${proto}://$(if ($HostName) { $HostName } else { $env:COMPUTERNAME })$(if ($Port -notin 80, 443) { ":$Port" })/"
 Write-Step "Done. Open $address"
-Write-Host "    The site signs in to SQL Server as $(if ($AppPoolIdentity) { $AppPoolIdentity } else { "$env:USERDOMAIN\$env:COMPUTERNAME`$ (the machine account)" })."
+Write-Host "    The site signs in to SQL Server as $(if ($AppPoolIdentity) { $AppPoolIdentity } else { "$env:USERDOMAIN\$env:COMPUTERNAME`$ (the machine account; IIS APPPOOL\$poolName when SQL Server is on this server)" })."
 Write-Host "    If it is not yet in the database role AuditSearchWebApp, run on the database side:"
 Write-Host "        ./Install-AuditSearch.ps1 -SqlServer $SqlServer -Database $Database -WebAppAccount '$(if ($AppPoolIdentity) { $AppPoolIdentity } else { "$env:USERDOMAIN\$env:COMPUTERNAME`$" })'"
 if ($HostName -and $AppPoolIdentity) {
