@@ -59,6 +59,18 @@ jobs:
           # The database side, run again on the loaded database: it adds the app pool's account to the web role.
           ./Install-AuditSearch.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate -WebAppAccount 'IIS APPPOOL\AuditSearch'
           ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate -BaseUrl 'http://localhost:8080'
+      # Run again over the installed site with a certificate: a re-run keeps what it is not given, and adds HTTPS.
+      - name: The site installer again, adding HTTPS (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $cert = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\LocalMachine\My
+          # Trusted on this runner only, so the test's requests accept it.
+          $root = New-Object System.Security.Cryptography.X509Certificates.X509Store 'Root', 'LocalMachine'
+          $root.Open('ReadWrite'); $root.Add($cert); $root.Close()
+          ./web/Install-AuditSearchSite.ps1 -PackagePath web/AuditSearch -CertificateThumbprint $cert.Thumbprint -Port 8443 -Confirm:$false
+      - name: The site on IIS over HTTPS
+        shell: pwsh
+        run: ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate -BaseUrl 'https://localhost:8443'
       - name: PSScriptAnalyzer
         shell: pwsh
         run: |
