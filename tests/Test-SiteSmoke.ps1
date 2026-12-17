@@ -1,0 +1,116 @@
+<#
+.SYNOPSIS
+    Runs the real site against a real database with Windows sign-in, and opens every page.
+
+.DESCRIPTION
+    Builds the site, starts it on Kestrel (not IIS) with the given database, and requests each page as the account
+    running this script, signed in by Windows (Negotiate). It checks what a person would see: the search page, a
+    search that finds the database's records, a record, the CSV export, the six admin pages, that a request with no
+    sign-in is refused, and that the access log holds a row for each search and record opened.
+
+    CI runs it after Test-SqlIntegration.ps1 -Keep, against the records that test loaded. It needs Windows: Negotiate
+    on Kestrel signs in only there.
+
+.EXAMPLE
+    ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate
+#>
+param(
+    [Parameter(Mandatory)] [string] $SqlServer,
+    [Parameter(Mandatory)] [string] $Database,
+    [switch] $TrustServerCertificate,
+    [int] $Port = 5280
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$site = Join-Path $root 'web/AuditSearch'
+$failed = 0
+function Check([bool] $Ok, [string] $Text) { if ($Ok) { Write-Host "PASS  $Text" } else { Write-Host "FAIL  $Text" -ForegroundColor Red; $script:failed++ } }
+
+$b = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+$b['Data Source'] = $SqlServer; $b['Initial Catalog'] = $Database; $b['Integrated Security'] = $true
+$b['Encrypt'] = $true; $b['TrustServerCertificate'] = [bool] $TrustServerCertificate
+$connection = $b.ConnectionString
+
+function Invoke-Scalar([string] $Sql, [hashtable] $Parameters = @{}) {
+    $c = [System.Data.SqlClient.SqlConnection]::new($connection)
+    try {
+        $c.Open()
+        $cmd = $c.CreateCommand(); $cmd.CommandText = $Sql
+        foreach ($k in $Parameters.Keys) { [void] $cmd.Parameters.AddWithValue($k, $Parameters[$k]) }
+        $cmd.ExecuteScalar()
+    }
+    finally { $c.Dispose() }
+}
+
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$base = "http://localhost:$Port"
+
+Write-Host 'Building the site'
+dotnet build $site -c Release --nologo -v q
+if ($LASTEXITCODE) { throw 'The site did not build.' }
+
+$env:ASPNETCORE_URLS = $base
+$env:ASPNETCORE_ENVIRONMENT = 'Production'
+$env:AuditSearch__ConnectionString = $connection
+$env:AuditSearch__BootstrapAdmins__0 = $me
+$log = Join-Path ([System.IO.Path]::GetTempPath()) "auditsearch-smoke-$Port.log"
+$proc = Start-Process dotnet -ArgumentList 'bin/Release/net10.0/AuditSearch.dll' -WorkingDirectory $site -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+
+function Get-Page([string] $Path, [switch] $Anonymous) {
+    $req = @{ Uri = "$base$Path"; SkipHttpErrorCheck = $true; MaximumRedirection = 0; TimeoutSec = 60 }
+    if (-not $Anonymous) { $req.UseDefaultCredentials = $true }
+    Invoke-WebRequest @req
+}
+
+try {
+    $up = $false
+    foreach ($i in 1..60) {
+        try { $null = Get-Page '/' -Anonymous; $up = $true; break } catch { Start-Sleep -Seconds 1 }
+    }
+    if (-not $up) { throw "The site did not start. Its output:`n$(Get-Content $log -Raw)`n$(Get-Content "$log.err" -Raw)" }
+
+    Write-Host "Signed in as $me"
+    Check ((Get-Page '/' -Anonymous).StatusCode -eq 401) 'a request with no Windows sign-in is refused'
+
+    $r = Get-Page '/'
+    Check ($r.StatusCode -eq 200 -and $r.Content -match 'Start from a common question') 'the search page opens on the common questions, signed in by Windows'
+
+    $held = [int] (Invoke-Scalar 'SELECT COUNT(*) FROM audit.AuditRecord WHERE CreatedUtc >= DATEADD(DAY, -7, SYSUTCDATETIME())')
+    $r = Get-Page '/?run=1&Range=7d'
+    Check ($r.StatusCode -eq 200 -and $r.Content -notmatch 'class="error"' -and $r.Content -match "\b$held records?\b") "a search over 7 days finds the $held records the database holds"
+    Check ($r.Content -match 'Narrow to') 'and offers to narrow them'
+
+    $r = Get-Page '/?run=1&Range=7d&Source=SharePoint&F%5B0%5D.Field=UserId&F%5B0%5D.Op=starts&F%5B0%5D.Value=drew'
+    Check ($r.StatusCode -eq 200 -and $r.Content -notmatch 'class="error"' -and $r.Content -match 'drew@contoso\.com') 'a refine row runs against the shredded columns'
+
+    $id = [string] (Invoke-Scalar 'SELECT TOP (1) RecordId FROM audit.AuditRecord ORDER BY CreatedUtc DESC')
+    $r = Get-Page "/Record?id=$([uri]::EscapeDataString($id))"
+    Check ($r.StatusCode -eq 200 -and $r.Content -match 'Everything the record says') 'a record opens with its values in words'
+
+    $r = Get-Page '/?handler=Export&run=1&Range=7d'
+    Check ($r.StatusCode -eq 200 -and [string] $r.Headers['Content-Type'] -match 'text/csv' -and ([System.Text.Encoding]::UTF8.GetString($r.Content) -match 'What happened')) 'the CSV export downloads with its plain-language columns'
+
+    foreach ($page in 'Health', 'Sources', 'Interactions', 'Fields', 'Access', 'Log') {
+        $r = Get-Page "/Admin/$page"
+        Check ($r.StatusCode -eq 200 -and $r.Content -notmatch 'An error occurred') "Admin > $page opens for a configured administrator"
+    }
+
+    $logged = [int] (Invoke-Scalar "SELECT COUNT(*) FROM app.AccessLog WHERE UserName = @me AND Action IN (N'Search', N'View', N'Export')" @{ '@me' = $me })
+    Check ($logged -ge 4) "the access log holds each search, record and export, by the signed-in account ($logged rows)"
+
+    $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $bySid = [int] (Invoke-Scalar 'SELECT COUNT(*) FROM app.AccessLog WHERE UserSid = @sid' @{ '@sid' = $sid })
+    Check ($bySid -ge 1) 'and records the account by its SID'
+}
+finally {
+    if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+    Remove-Item Env:ASPNETCORE_URLS, Env:AuditSearch__ConnectionString, Env:AuditSearch__BootstrapAdmins__0 -ErrorAction SilentlyContinue
+}
+
+if ($failed) {
+    Write-Host "$failed check(s) failed. The site's output:" -ForegroundColor Red
+    Get-Content $log, "$log.err" -ErrorAction SilentlyContinue | Select-Object -Last 60
+    exit 1
+}
+Write-Host 'ALL PASSED'

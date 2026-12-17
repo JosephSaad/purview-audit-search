@@ -38,7 +38,10 @@ jobs:
         run: choco install sql-server-express -y --no-progress
       - name: The database for real (install, merge, shred, search, purge)
         shell: pwsh
-        run: ./tests/Test-SqlIntegration.ps1 -SqlServer 'localhost\SQLEXPRESS' -TrustServerCertificate
+        run: ./tests/Test-SqlIntegration.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -Keep -TrustServerCertificate
+      - name: The site for real (Kestrel, Windows sign-in, the records above)
+        shell: pwsh
+        run: ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate
       - name: PSScriptAnalyzer
         shell: pwsh
         run: |
