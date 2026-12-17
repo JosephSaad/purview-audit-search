@@ -13,11 +13,13 @@ The site now runs on a developer's computer with sample data, and CI renders its
 - **The summary and chips name a place as people do:** "in finance", and "finance and below" for a value ending in `*`.
 - **"Searched" says what was searched for:** "frankie@contoso.com searched finance for salaries".
 - **Preview host** (`web/AuditSearch.Preview`): the real site with 300 sample records and the shipped catalog, signed in as a sample Admin. Run `dotnet run --project web/AuditSearch.Preview` and open http://localhost:5199/. Its README says what it does not show.
+- **The real site against a real database, signed in by Windows.** `tests/Test-SiteSmoke.ps1` runs in CI after the database test, against the records that test loaded into SQL Server Express. It starts the site on Kestrel, signs in by Windows (Negotiate) as the runner's account, and checks 15 things: a request with no sign-in gets 401; the search page, a 7-day search (it finds the 3 records held), a refine row on a shredded column, a record, the CSV export and all six admin pages open; and the access log holds each search, record and export against the account's SID.
 - **Page tests:** 7 tests render the search page, every common question, a refine row on a paired value, a place filter, an error, a record and all six admin pages. 66 tests in all.
 
 ### Known limits
 
-- The pages were checked in a browser against sample data only. They have not run on IIS, with Windows sign-in, or against a real SQL Server database with real records.
+- The pages were looked at in a browser against sample data only. In CI they also run against a real SQL Server database with Windows sign-in, but on Kestrel rather than IIS, with a handful of test records rather than real Purview records, and as a local account rather than a domain account.
+- No page has run on IIS. The first install is the first run there: the IIS installer's choices are tested (`Test-SiteInstaller.ps1`), IIS itself is not.
 - The preview's search repeats the procedure's rules in C#. A difference between the two shows only in `tests/Test-SqlIntegration.ps1`, not in the preview.
 
 ## 1.0.0 - 2026-12-16

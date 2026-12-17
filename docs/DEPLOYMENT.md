@@ -140,6 +140,15 @@ server's version and collation before the real install:
 ./tests/Test-SqlIntegration.ps1 -SqlServer sql01
 ```
 
+To see the site run against that database with your own Windows sign-in before IIS is involved, keep the database
+and run the site test against it. It starts the site on Kestrel on this machine, opens every page as you, and checks
+the access log. Drop the scratch database afterwards.
+
+```powershell
+./tests/Test-SqlIntegration.ps1 -SqlServer sql01 -Database AuditSearchTry -Keep
+./tests/Test-SiteSmoke.ps1 -SqlServer sql01 -Database AuditSearchTry
+```
+
 ## 4. The site
 
 On the web server, in an elevated PowerShell, from the `web` folder. The first run needs the .NET 10 SDK to
