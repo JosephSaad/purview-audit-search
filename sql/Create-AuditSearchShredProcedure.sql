@@ -70,15 +70,19 @@ GO
    end of this script (audit.usp_RebuildShred). Decided from the table's shape, not from "this run". */
 IF OBJECT_ID(N'audit.ShredField', N'U') IS NOT NULL AND COL_LENGTH(N'audit.ShredField', N'TableId') IS NULL
 BEGIN
+    /* One transaction, the mark first: a run stopped part-way leaves either the old shape or the new one marked. */
+    SET XACT_ABORT ON;
+    BEGIN TRANSACTION;
+    MERGE audit.PipelineSetting AS t
+    USING (SELECT N'ShredRebuildPending' AS Name) AS s ON t.Name = s.Name
+    WHEN MATCHED THEN UPDATE SET Value = N'1', UpdatedUtc = SYSUTCDATETIME()
+    WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'ShredRebuildPending', N'1');
     DECLARE @drop NVARCHAR(MAX);
     SELECT @drop = STRING_AGG(CAST(N'DROP TABLE shred.' + QUOTENAME(name) + N';' AS NVARCHAR(MAX)), N' ')
     FROM sys.tables WHERE schema_id = SCHEMA_ID(N'shred');
     IF @drop IS NOT NULL EXEC sys.sp_executesql @drop;
     DROP TABLE audit.ShredField;
-    MERGE audit.PipelineSetting AS t
-    USING (SELECT N'ShredRebuildPending' AS Name) AS s ON t.Name = s.Name
-    WHEN MATCHED THEN UPDATE SET Value = N'1', UpdatedUtc = SYSUTCDATETIME()
-    WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'ShredRebuildPending', N'1');
+    COMMIT TRANSACTION;
     RAISERROR('Shredding now follows objects and lists. The shredded tables were dropped; they are rebuilt from the raw records at the end of this script.', 0, 1) WITH NOWAIT;
 END;
 GO
@@ -150,10 +154,23 @@ BEGIN
 END;
 GO
 
+/* The limits as applied: a setting out of range reads as the default. Admin > Fields shows these, not the raw settings. */
+CREATE OR ALTER FUNCTION audit.ShredLimits ()
+RETURNS TABLE
+AS
+RETURN
+    SELECT CASE WHEN c.V BETWEEN 1 AND 1000 THEN c.V ELSE 400 END AS MaxColumns,
+           CASE WHEN t.V BETWEEN 1 AND 500 THEN t.V ELSE 50 END AS MaxTables,
+           16 AS MaxDepth
+    FROM (SELECT audit.SettingInt(N'MaxShredColumns', 400) AS V) AS c
+    CROSS JOIN (SELECT audit.SettingInt(N'MaxShredTables', 50) AS V) AS t;
+GO
+
 CREATE OR ALTER PROCEDURE audit.usp_DiscoverShredField
     @SourceKey VARCHAR(32),
     @LoadId    INT = NULL,
-    @FromCand  BIT = 0          -- 1: the records in #cand (audit.usp_RebuildShred); 0: the load waiting in audit.LoadStage
+    @FromCand  BIT = 0,         -- 1: the records in #cand (audit.usp_RebuildShred); 0: the load waiting in audit.LoadStage
+    @CountSeen BIT = 1          -- 0: a rebuild, which reads records already counted
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -167,21 +184,21 @@ BEGIN
         THROW 50133, @badKey, 1;
     END;
 
-    DECLARE @maxDepth INT = 16, @now DATETIME2(0) = SYSUTCDATETIME(),
+    DECLARE @maxDepth INT = (SELECT MaxDepth FROM audit.ShredLimits()), @now DATETIME2(0) = SYSUTCDATETIME(),
             @ctrl NVARCHAR(10) = N'%[' + NCHAR(1) + N'-' + NCHAR(31) + N']%';
 
     /* ---- Walk every record, one level at a time ----------------------------- */
     /* #cur holds the objects and lists of one level, with their JSON; plain values are counted and not kept. */
 
     DROP TABLE IF EXISTS #seen, #cur, #nxt;
-    CREATE TABLE #seen (TList NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL, TEl NVARCHAR(1000) NOT NULL,
-                        Path NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL, El NVARCHAR(1000) NOT NULL,
+    CREATE TABLE #seen (TList NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL, TEl NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
+                        Path NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL, El NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
                         Kind CHAR(1) NOT NULL, Times BIGINT NOT NULL);
-    CREATE TABLE #cur  (TList NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL, TEl NVARCHAR(1000) NOT NULL,
-                        Path NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL, El NVARCHAR(1000) NOT NULL,
+    CREATE TABLE #cur  (TList NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL, TEl NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
+                        Path NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL, El NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
                         Depth INT NOT NULL, Value NVARCHAR(MAX) NULL, Type TINYINT NOT NULL);
-    CREATE TABLE #nxt  (TList NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL, TEl NVARCHAR(1000) NOT NULL,
-                        Path NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL, El NVARCHAR(1000) NOT NULL,
+    CREATE TABLE #nxt  (TList NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL, TEl NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
+                        Path NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL, El NVARCHAR(1000) COLLATE DATABASE_DEFAULT NOT NULL,
                         Depth INT NOT NULL, Bad TINYINT NOT NULL, Value NVARCHAR(MAX) NULL, Type TINYINT NOT NULL);
 
     /* The load is walked a window at a time, so tempdb holds one window's objects, not the load's. */
@@ -227,8 +244,12 @@ BEGIN
             CROSS APPLY (SELECT
                 CASE WHEN n.Type = 4 THEN n.TList + n.Path + N'[*]' ELSE n.TList END AS TList,
                 CASE WHEN n.Type = 4 THEN LEFT(n.TEl + CASE WHEN n.TEl <> N'' AND n.El <> N'' THEN N'.' ELSE N'' END + n.El + N'[]', 1000) ELSE n.TEl END AS TEl,
-                CASE WHEN n.Type = 4 THEN CAST(N'$' AS NVARCHAR(MAX)) ELSE CAST(n.Path AS NVARCHAR(MAX)) + N'."' + c.[key] + N'"' END AS FullPath,
-                CASE WHEN n.Type = 4 THEN CAST(N'' AS NVARCHAR(MAX)) WHEN n.El = N'' THEN CAST(c.[key] AS NVARCHAR(MAX)) ELSE CAST(n.El AS NVARCHAR(MAX)) + N'.' + c.[key] END AS El
+                /* OPENJSON's key is Latin1_General_BIN2: each use says which collation it joins. */
+                CASE WHEN n.Type = 4 THEN CAST(N'$' AS NVARCHAR(MAX)) COLLATE Latin1_General_100_BIN2
+                     ELSE CAST(n.Path AS NVARCHAR(MAX)) + N'."' + c.[key] COLLATE Latin1_General_100_BIN2 + N'"' END AS FullPath,
+                CASE WHEN n.Type = 4 THEN CAST(N'' AS NVARCHAR(MAX)) COLLATE DATABASE_DEFAULT
+                     WHEN n.El = N'' THEN CAST(c.[key] AS NVARCHAR(MAX)) COLLATE DATABASE_DEFAULT
+                     ELSE CAST(n.El AS NVARCHAR(MAX)) COLLATE DATABASE_DEFAULT + N'.' + c.[key] COLLATE DATABASE_DEFAULT END AS El
             ) AS x;
 
             INSERT INTO #seen (TList, TEl, Path, El, Kind, Times)
@@ -258,22 +279,24 @@ BEGIN
     FROM #seen
     GROUP BY TList, TEl, Path, El, Kind;
 
-    /* One row a value: a path seen both as a plain value and as something too deep to follow gets its column. */
+    /* One row a path, which is what audit.ShredField is unique on. A plain value wins: a path seen both as a plain
+       value and as something too deep to follow gets its column. Two names that spell one path (a key a"."b, which
+       is skipped, beside a key b inside a) are one row too. */
     DROP TABLE IF EXISTS #fields;
-    SELECT TList, ListHash, TEl, Path, PathHash, El,
+    SELECT TList, ListHash, MIN(TEl) AS TEl, Path, PathHash,
+           COALESCE(MIN(CASE WHEN Kind = 'V' THEN El END), MIN(El)) AS El,
            CASE WHEN MAX(CASE WHEN Kind = 'V' THEN 1 ELSE 0 END) = 1 THEN 'V' ELSE MAX(Kind) END AS Kind,
            SUM(Times) AS Times
     INTO #fields
     FROM #paths
     WHERE Kind IN ('V', 'K', 'L', 'D')
-    GROUP BY TList, ListHash, TEl, Path, PathHash, El;
+    GROUP BY TList, ListHash, Path, PathHash;
 
     /* ---- List what is new, and add its tables and columns ------------------- */
     /* Short, and one at a time: a rebuild and a merge never list the same path twice. */
 
-    DECLARE @maxCols INT = audit.SettingInt(N'MaxShredColumns', 400), @maxTables INT = audit.SettingInt(N'MaxShredTables', 50);
-    IF @maxCols < 1 OR @maxCols > 1000 SET @maxCols = 400;
-    IF @maxTables < 1 OR @maxTables > 500 SET @maxTables = 50;
+    DECLARE @maxCols INT, @maxTables INT;
+    SELECT @maxCols = MaxColumns, @maxTables = MaxTables FROM audit.ShredLimits();
 
     DECLARE @lock INT, @sql NVARCHAR(MAX), @addedCols INT = 0, @addedTables INT = 0, @notAdded INT = 0, @names NVARCHAR(1000) = N'',
             @tid INT, @parentId INT, @parentStatus VARCHAR(16), @tname SYSNAME, @tbase SYSNAME, @n INT, @status VARCHAR(16),
@@ -291,13 +314,13 @@ BEGIN
         VALUES (@SourceKey, N'', NULL, NULL, N'', @SourceKey, 'Table', @now, @LoadId, @now);
 
     UPDATE t
-    SET LastSeenUtc = @now, TimesSeen = t.TimesSeen + p.Times
+    SET LastSeenUtc = CASE WHEN @CountSeen = 1 THEN @now ELSE t.LastSeenUtc END, TimesSeen = t.TimesSeen + CASE WHEN @CountSeen = 1 THEN p.Times ELSE 0 END
     FROM audit.ShredTable AS t
     JOIN (SELECT NewListHash, SUM(Times) AS Times FROM #paths WHERE Kind = 'A' GROUP BY NewListHash) AS p ON p.NewListHash = t.ListHash
     WHERE t.SourceKey = @SourceKey;
 
     UPDATE f
-    SET LastSeenUtc = @now, TimesSeen = f.TimesSeen + p.Times
+    SET LastSeenUtc = CASE WHEN @CountSeen = 1 THEN @now ELSE f.LastSeenUtc END, TimesSeen = f.TimesSeen + CASE WHEN @CountSeen = 1 THEN p.Times ELSE 0 END
     FROM audit.ShredField AS f
     JOIN audit.ShredTable AS t ON t.TableId = f.TableId AND t.SourceKey = @SourceKey
     JOIN #fields AS p ON p.ListHash = t.ListHash AND p.PathHash = f.PathHash;
@@ -575,7 +598,7 @@ BEGIN
 
     DECLARE @s VARCHAR(32), @tname SYSNAME, @sql NVARCHAR(MAX), @c DATETIME2(7), @r VARCHAR(64), @n BIGINT, @done BIGINT, @lock INT, @msg NVARCHAR(400);
 
-    CREATE TABLE #cand (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) NOT NULL, AuditDataGz VARBINARY(MAX) NULL,
+    CREATE TABLE #cand (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, AuditDataGz VARBINARY(MAX) NULL,
                         PRIMARY KEY (CreatedDateTime, RecordId));
 
     DECLARE sources CURSOR LOCAL FAST_FORWARD FOR
@@ -586,6 +609,15 @@ BEGIN
     BEGIN
         IF @Reset = 1
         BEGIN
+            /* Marked first, so a reset stopped part-way is finished by the installer's next run; and under the merge's
+               lock, so no merge lands between the tables of one record. */
+            BEGIN TRANSACTION;
+            EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = -1;
+            IF @lock < 0 THROW 50135, N'Rebuild refused: the merge lock on audit.AuditRecord was not granted. Run the same command again.', 1;
+            MERGE audit.PipelineSetting AS t
+            USING (SELECT N'ShredRebuildPending' AS Name) AS s ON t.Name = s.Name
+            WHEN MATCHED THEN UPDATE SET Value = N'1', UpdatedUtc = SYSUTCDATETIME()
+            WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'ShredRebuildPending', N'1');
             DECLARE wipe CURSOR LOCAL FAST_FORWARD FOR
                 SELECT TableName FROM audit.ShredTable
                 WHERE SourceKey = @s AND Status = 'Table' AND OBJECT_ID(N'shred.' + QUOTENAME(TableName), N'U') IS NOT NULL;
@@ -599,6 +631,7 @@ BEGIN
             END;
             CLOSE wipe;
             DEALLOCATE wipe;
+            COMMIT TRANSACTION;
         END;
 
         SELECT @c = '0001-01-01', @r = '', @done = 0;
@@ -614,7 +647,7 @@ BEGIN
             IF @n = 0 BREAK;
             SELECT TOP (1) @c = CreatedDateTime, @r = RecordId FROM #cand ORDER BY CreatedDateTime DESC, RecordId DESC;
 
-            EXEC audit.usp_DiscoverShredField @SourceKey = @s, @FromCand = 1;
+            EXEC audit.usp_DiscoverShredField @SourceKey = @s, @FromCand = 1, @CountSeen = 0;
 
             BEGIN TRANSACTION;
             EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = -1;
@@ -633,13 +666,14 @@ BEGIN
     END;
     CLOSE sources;
     DEALLOCATE sources;
+
+    /* Every record of every source asked for now has its shredded rows. Only a run over all sources clears a mark,
+       since only it covers whatever the mark was for. */
+    IF @SourceKey IS NULL DELETE FROM audit.PipelineSetting WHERE Name = N'ShredRebuildPending';
 END;
 GO
 
 /* The upgrade from the first shape, finished: every record shredded again. */
 IF EXISTS (SELECT 1 FROM audit.PipelineSetting WHERE Name = N'ShredRebuildPending' AND Value = N'1')
-BEGIN
-    EXEC audit.usp_RebuildShred;
-    DELETE FROM audit.PipelineSetting WHERE Name = N'ShredRebuildPending';
-END;
+    EXEC audit.usp_RebuildShred;      -- clears the mark when it finishes
 GO

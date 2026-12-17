@@ -67,14 +67,33 @@ GO
     the object id, which reads every record in the date range that the other
     filters leave, so it is slow alone over many days.
 
-    @Field and @FieldValue search one shredded value of one source
-    (audit.ShredField): @Field is its Element, the path as people read it
-    (UserAgent, AppAccessContext.ClientAppName, ExtendedProperties[].Name),
-    and needs @SourceKey. A value inside a list matches when any item of the
-    list has it. The table and column are read from audit.ShredTable and
-    audit.ShredField, never taken from the caller. A value the source does
-    not have as a column matches nothing. No shredded column is
-    indexed, so this too reads every record the other filters leave.
+    What happened:
+      @Category     a kind of interaction (app.Interaction.Category, "Sharing
+                    and access"): the records whose operation the catalog
+                    puts in it, in their own source. '~other' is every
+                    operation the catalog does not list.
+      @Operations   any number of exact operations, comma-separated.
+      @Operation    one operation, exact or a prefix (File*).
+
+    @Filters refines by any shredded value of the source, at any depth: a
+    JSON list of up to 10 {"field": Element, "op": ..., "value": ...}, all of
+    which must hold. Element is the path as people read it (UserAgent,
+    AppAccessContext.ClientAppName, ExtendedProperties[].Name); a value in a
+    list matches when any item has it. The operators:
+      is, isnot           equal, or no value equal (case as the database's
+                          collation: not case-sensitive by default)
+      starts, contains    the start, or any part
+      has, empty          has a value, or has none
+      gt, ge, lt, le      greater or less than, as a number when the value
+                          is one, else as a date and time (ISO 8601)
+    Filters need @SourceKey: the same Element in two sources is two columns.
+    The table and column are read from audit.ShredTable and audit.ShredField,
+    never taken from the caller; a field the source does not have matches
+    nothing. A malformed @Filters is refused (50140). No shredded column is
+    indexed, so a filter reads every record the other filters leave.
+
+    @WithFacets adds counts of the latest @FacetCap matches by interaction,
+    person and location: what the results hold, at a bounded cost.
 
     Returns one page of rows, newest first, and one row of counts. The count
     stops at @CountCap + 1: counting forty million matches to show "page 1"
@@ -96,8 +115,11 @@ CREATE OR ALTER PROCEDURE app.usp_SearchAuditRecords
     @ObjectContains NVARCHAR(400)   = NULL,
     @ClientIp       NVARCHAR(128)   = NULL,
     @RecordId       VARCHAR(64)     = NULL,
-    @Field          NVARCHAR(1200)  = NULL,
-    @FieldValue     NVARCHAR(400)   = NULL,
+    @Category       NVARCHAR(100)   = NULL,
+    @Operations     NVARCHAR(4000)  = NULL,
+    @Filters        NVARCHAR(MAX)   = NULL,
+    @WithFacets     BIT             = 0,
+    @FacetCap       INT             = 20000,
     @Page           INT             = 1,
     @PageSize       INT             = 50,
     @CountCap       INT             = 10000,
@@ -115,6 +137,7 @@ BEGIN
     IF @Page IS NULL OR @Page < 1 SET @Page = 1;
     IF @Page > 100000 SET @Page = 100000;                               -- (page - 1) * size stays inside an INT
     IF @CountCap IS NULL OR @CountCap < 1 SET @CountCap = 10000;
+    IF @FacetCap IS NULL OR @FacetCap < 100 OR @FacetCap > 200000 SET @FacetCap = 20000;
 
     /* A value ending in * is a prefix; anything else is exact. LIKE's own wildcards in the value are escaped. */
     DECLARE @where NVARCHAR(MAX) = N'a.CreatedUtc >= @FromUtc AND a.CreatedUtc < @ToUtc';
@@ -130,7 +153,8 @@ BEGIN
                  (N'ClientIp', NULLIF(LTRIM(RTRIM(@ClientIp)), N''))) AS v (Name, Value)
     WHERE v.Value IS NOT NULL;
 
-    DECLARE @pOperation NVARCHAR(300), @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp NVARCHAR(300);
+    /* VARCHAR for the VARCHAR columns, so the comparison can seek their index under any collation. */
+    DECLARE @pOperation VARCHAR(300), @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp VARCHAR(300);
     SELECT @pOperation = MAX(CASE WHEN Name = N'Operation' THEN Value END), @pUserId   = MAX(CASE WHEN Name = N'UserId' THEN Value END),
            @pItemName  = MAX(CASE WHEN Name = N'ItemName'  THEN Value END), @pLocation = MAX(CASE WHEN Name = N'Location' THEN Value END),
            @pClientIp  = MAX(CASE WHEN Name = N'ClientIp'  THEN Value END)
@@ -150,32 +174,96 @@ BEGIN
         SET @where += N' AND a.ObjectId LIKE @pObject ESCAPE N''\''';
     END;
 
-    DECLARE @pField NVARCHAR(900) = NULL;
-    IF NULLIF(LTRIM(RTRIM(@Field)), N'') IS NOT NULL AND NULLIF(LTRIM(RTRIM(@FieldValue)), N'') IS NOT NULL
-    BEGIN
-        /* A value inside a list is in the list's table, one row an item: the record matches when any item does. */
-        DECLARE @shredColumn SYSNAME = NULL, @shredTable SYSNAME = NULL, @fv NVARCHAR(400) = LTRIM(RTRIM(@FieldValue));
-        SELECT @shredColumn = f.ColumnName, @shredTable = t.TableName
-        FROM audit.ShredField AS f
-        JOIN audit.ShredTable AS t ON t.TableId = f.TableId AND t.Status = 'Table'
-        WHERE f.SourceKey = @SourceKey AND f.Element = LTRIM(RTRIM(@Field)) AND f.Status = 'Column'
-          AND EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = OBJECT_ID(N'shred.' + QUOTENAME(t.TableName)) AND c.name = f.ColumnName);
+    /* ---- What happened ----------------------------------------------------- */
+    DECLARE @pCategory NVARCHAR(100) = NULLIF(LTRIM(RTRIM(@Category)), N''), @pOperations NVARCHAR(4000) = NULLIF(LTRIM(RTRIM(@Operations)), N'');
+    IF @pCategory = N'~other'
+        SET @where += N' AND NOT EXISTS (SELECT 1 FROM app.Interaction AS i WHERE i.SourceKey = a.SourceKey AND i.Operation = a.Operation)';
+    ELSE IF @pCategory IS NOT NULL
+        SET @where += N' AND EXISTS (SELECT 1 FROM app.Interaction AS i WHERE i.SourceKey = a.SourceKey AND i.Operation = a.Operation AND i.Category = @pCategory)';
+    IF @pOperations IS NOT NULL
+        SET @where += N' AND a.Operation IN (SELECT CAST(LTRIM(RTRIM(o.value)) AS VARCHAR(128)) FROM STRING_SPLIT(@pOperations, N'','') AS o)';
 
-        IF @shredColumn IS NULL
-            SET @where += N' AND 1 = 0';     -- no such element in that source: nothing matches
-        ELSE IF RIGHT(@fv, 1) = N'*'
-        BEGIN
-            SET @pField = REPLACE(REPLACE(REPLACE(REPLACE(LEFT(@fv, LEN(@fv) - 1), N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%';
-            SET @where += N' AND EXISTS (SELECT 1 FROM shred.' + QUOTENAME(@shredTable) + N' AS x WHERE x.CreatedUtc = a.CreatedUtc AND x.RecordId = a.RecordId AND x.'
-                        + QUOTENAME(@shredColumn) + N' LIKE @pField ESCAPE N''\'')';
-        END
+    /* ---- Refine by any value ------------------------------------------------ */
+    /* A paired field, List[Key=k].Field, is the Field of the list's item whose Key is k: PropertyCollection holds
+       pairs (Name, Value), and "the app's name" is the Value of the item named ...power_app.display_name. */
+    DECLARE @flt TABLE (N INT PRIMARY KEY, Field NVARCHAR(1200) NULL, Op VARCHAR(16) NULL, Value NVARCHAR(400) NULL,
+                        ValueElement NVARCHAR(1200) NULL, KeyElement NVARCHAR(1200) NULL, KeyValue NVARCHAR(900) NULL,
+                        TableName SYSNAME NULL, ColumnName SYSNAME NULL, KeyColumn SYSNAME NULL, Kind CHAR(1) NULL, Param NVARCHAR(900) NULL);
+    IF NULLIF(LTRIM(RTRIM(@Filters)), N'') IS NOT NULL
+    BEGIN
+        IF ISJSON(@Filters) = 0 OR LEFT(LTRIM(@Filters), 1) <> N'['
+            THROW 50140, N'Search refused: @Filters must be a JSON list of {"field", "op", "value"}.', 1;
+        INSERT INTO @flt (N, Field, Op, Value)
+        SELECT TOP (11) CAST(j.[key] AS INT) + 1, LTRIM(RTRIM(f.field)), LOWER(LTRIM(RTRIM(f.op))), LTRIM(RTRIM(f.value))
+        FROM OPENJSON(@Filters) AS j
+        CROSS APPLY OPENJSON(CASE WHEN j.[type] = 5 THEN j.[value] END)
+             WITH (field NVARCHAR(1200) '$.field', op VARCHAR(16) '$.op', value NVARCHAR(400) '$.value') AS f
+        ORDER BY CAST(j.[key] AS INT);
+        IF (SELECT COUNT(*) FROM @flt) > 10
+            THROW 50140, N'Search refused: at most 10 filters.', 1;
+        IF EXISTS (SELECT 1 FROM @flt WHERE Field IS NULL OR Field = N'' OR Op IS NULL
+                   OR Op NOT IN ('is', 'isnot', 'starts', 'contains', 'has', 'empty', 'gt', 'ge', 'lt', 'le')
+                   OR (Op NOT IN ('has', 'empty') AND (Value IS NULL OR Value = N'')))
+            THROW 50140, N'Search refused: each filter needs a field, an operator (is, isnot, starts, contains, has, empty, gt, ge, lt, le) and, except for has and empty, a value.', 1;
+
+        UPDATE x
+        SET ValueElement = CASE WHEN p.Paired = 1 THEN LEFT(x.Field, p.B - 1) + N'[].' + SUBSTRING(x.Field, p.E + 2, 1200) ELSE x.Field END,
+            KeyElement   = CASE WHEN p.Paired = 1 THEN LEFT(x.Field, p.B - 1) + N'[].' + SUBSTRING(x.Field, p.B + 1, p.Q - p.B - 1) END,
+            KeyValue     = CASE WHEN p.Paired = 1 THEN SUBSTRING(x.Field, p.Q + 1, p.E - p.Q - 1) END
+        FROM @flt AS x
+        CROSS APPLY (SELECT CHARINDEX(N'[', x.Field) AS B) AS b
+        CROSS APPLY (SELECT b.B, CHARINDEX(N'=', x.Field, b.B + 1) AS Q, CHARINDEX(N'].', x.Field, b.B + 1) AS E) AS q
+        CROSS APPLY (SELECT q.B, q.Q, q.E, CASE WHEN q.B > 1 AND q.Q > q.B + 1 AND q.E > q.Q THEN 1 ELSE 0 END AS Paired) AS p;
+
+        UPDATE x
+        SET TableName = r.TableName, ColumnName = r.ColumnName,
+            KeyColumn = CASE WHEN x.KeyElement IS NULL THEN NULL ELSE k.ColumnName END,
+            Kind = CASE WHEN x.Op IN ('gt', 'ge', 'lt', 'le') THEN
+                            CASE WHEN TRY_CAST(x.Value AS DECIMAL(38, 10)) IS NOT NULL THEN 'N'
+                                 WHEN TRY_CAST(x.Value AS DATETIMEOFFSET) IS NOT NULL THEN 'D' END
+                        ELSE 'T' END,
+            Param = CASE x.Op
+                        WHEN 'starts'   THEN REPLACE(REPLACE(REPLACE(REPLACE(x.Value, N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%'
+                        WHEN 'contains' THEN N'%' + REPLACE(REPLACE(REPLACE(REPLACE(x.Value, N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%'
+                        ELSE x.Value END
+        FROM @flt AS x
+        OUTER APPLY (SELECT TOP (1) t.TableName, f.ColumnName
+                     FROM audit.ShredField AS f
+                     JOIN audit.ShredTable AS t ON t.TableId = f.TableId AND t.Status = 'Table'
+                     WHERE f.SourceKey = @SourceKey AND f.Element = x.ValueElement COLLATE Latin1_General_100_BIN2 AND f.Status = 'Column'
+                       AND EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = OBJECT_ID(N'shred.' + QUOTENAME(t.TableName)) AND c.name = f.ColumnName)) AS r
+        OUTER APPLY (SELECT TOP (1) f.ColumnName
+                     FROM audit.ShredField AS f
+                     JOIN audit.ShredTable AS t ON t.TableId = f.TableId AND t.TableName = r.TableName
+                     WHERE f.SourceKey = @SourceKey AND f.Element = x.KeyElement COLLATE Latin1_General_100_BIN2 AND f.Status = 'Column') AS k;
+
+        /* A field the source does not have, or a comparison with a value that is neither a number nor a date, matches nothing. */
+        IF EXISTS (SELECT 1 FROM @flt WHERE TableName IS NULL OR Kind IS NULL OR (KeyElement IS NOT NULL AND KeyColumn IS NULL))
+            SET @where += N' AND 1 = 0';
         ELSE
-        BEGIN
-            SET @pField = @fv;
-            SET @where += N' AND EXISTS (SELECT 1 FROM shred.' + QUOTENAME(@shredTable) + N' AS x WHERE x.CreatedUtc = a.CreatedUtc AND x.RecordId = a.RecordId AND x.'
-                        + QUOTENAME(@shredColumn) + N' = @pField)';
-        END;
+            SELECT @where += ISNULL(STRING_AGG(CAST(
+                CONCAT(N' AND ', CASE WHEN Op IN ('isnot', 'empty') THEN N'NOT ' ELSE N'' END,
+                       N'EXISTS (SELECT 1 FROM shred.', QUOTENAME(TableName), N' AS x WHERE x.CreatedUtc = a.CreatedUtc AND x.RecordId = a.RecordId AND ',
+                       CASE WHEN KeyColumn IS NOT NULL THEN CONCAT(N'x.', QUOTENAME(KeyColumn), N' = @k', N, N' AND ') ELSE N'' END,
+                       CASE WHEN Op IN ('is', 'isnot')        THEN CONCAT(N'x.', QUOTENAME(ColumnName), N' = @v', N)
+                            WHEN Op IN ('starts', 'contains') THEN CONCAT(N'x.', QUOTENAME(ColumnName), N' LIKE @v', N, N' ESCAPE N''\''')
+                            WHEN Op IN ('has', 'empty')       THEN CONCAT(N'x.', QUOTENAME(ColumnName), N' <> N''''')
+                            ELSE CONCAT(N'TRY_CAST(x.', QUOTENAME(ColumnName), CASE Kind WHEN 'N' THEN N' AS DECIMAL(38, 10))' ELSE N' AS DATETIMEOFFSET)' END,
+                                        CASE Op WHEN 'gt' THEN N' > ' WHEN 'ge' THEN N' >= ' WHEN 'lt' THEN N' < ' ELSE N' <= ' END,
+                                        N'TRY_CAST(@v', N, CASE Kind WHEN 'N' THEN N' AS DECIMAL(38, 10))' ELSE N' AS DATETIMEOFFSET)' END) END,
+                       N')') AS NVARCHAR(MAX)), N'') WITHIN GROUP (ORDER BY N), N'')
+            FROM @flt;
     END;
+    DECLARE @v1 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 1), @v2 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 2),
+            @v3 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 3), @v4 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 4),
+            @v5 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 5), @v6 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 6),
+            @v7 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 7), @v8 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 8),
+            @v9 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 9), @v10 NVARCHAR(900) = (SELECT Param FROM @flt WHERE N = 10);
+    DECLARE @k1 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 1), @k2 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 2),
+            @k3 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 3), @k4 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 4),
+            @k5 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 5), @k6 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 6),
+            @k7 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 7), @k8 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 8),
+            @k9 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 9), @k10 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 10);
 
     DECLARE @sql NVARCHAR(MAX) = N'
 SELECT a.CreatedUtc, a.RecordId, a.SourceKey, a.RecordType, a.Operation, a.Service, a.UserId, a.UserType, a.ItemName, a.Location,
@@ -189,14 +277,41 @@ OPTION (RECOMPILE);
 
 SELECT COUNT(*) AS Matches, @CountCap AS CountCap, @FromUtc AS FromUtc, @ToUtc AS ToUtc
 FROM (SELECT TOP (@CountCap + 1) 1 AS One FROM audit.AuditRecord AS a WHERE ' + @where + N') AS c
-OPTION (RECOMPILE);';
+OPTION (RECOMPILE);'
+     + CASE WHEN @WithFacets = 1 THEN N'
+
+SELECT TOP (@FacetCap) a.SourceKey, a.Operation, a.UserId, a.Location
+INTO #facet
+FROM audit.AuditRecord AS a
+WHERE ' + @where + N'
+ORDER BY a.CreatedUtc DESC
+OPTION (RECOMPILE);
+DECLARE @sampled INT = (SELECT COUNT(*) FROM #facet);
+SELECT Dimension, SourceKey, Value, Records, @sampled AS Sampled, @FacetCap AS FacetCap
+FROM (
+    SELECT ''Interaction'' AS Dimension, SourceKey, CAST(Operation AS NVARCHAR(1000)) AS Value, COUNT(*) AS Records,
+           ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC) AS R
+    FROM #facet WHERE Operation IS NOT NULL GROUP BY SourceKey, Operation
+    UNION ALL
+    SELECT ''Person'', NULL, CAST(UserId AS NVARCHAR(1000)), COUNT(*), ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC)
+    FROM #facet WHERE UserId IS NOT NULL GROUP BY UserId
+    UNION ALL
+    SELECT ''Location'', NULL, Location, COUNT(*), ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC)
+    FROM #facet WHERE Location IS NOT NULL GROUP BY Location
+) AS f
+WHERE (Dimension = ''Interaction'' AND R <= 50) OR R <= 10
+ORDER BY Dimension, Records DESC;' ELSE N'' END;
 
     EXEC sys.sp_executesql @sql,
-        N'@FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32), @RecordId VARCHAR(64), @pOperation NVARCHAR(300),
-          @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp NVARCHAR(300), @pObject NVARCHAR(900),
-          @pField NVARCHAR(900), @Page INT, @PageSize INT, @CountCap INT',
+        N'@FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32), @RecordId VARCHAR(64), @pOperation VARCHAR(300),
+          @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(1100), @pClientIp VARCHAR(300), @pObject NVARCHAR(900),
+          @pCategory NVARCHAR(100), @pOperations NVARCHAR(4000), @v1 NVARCHAR(900), @v2 NVARCHAR(900), @v3 NVARCHAR(900),
+          @v4 NVARCHAR(900), @v5 NVARCHAR(900), @v6 NVARCHAR(900), @v7 NVARCHAR(900), @v8 NVARCHAR(900), @v9 NVARCHAR(900),
+          @v10 NVARCHAR(900), @k1 NVARCHAR(900), @k2 NVARCHAR(900), @k3 NVARCHAR(900), @k4 NVARCHAR(900), @k5 NVARCHAR(900),
+          @k6 NVARCHAR(900), @k7 NVARCHAR(900), @k8 NVARCHAR(900), @k9 NVARCHAR(900), @k10 NVARCHAR(900),
+          @Page INT, @PageSize INT, @CountCap INT, @FacetCap INT',
         @FromUtc, @ToUtc, @SourceKey, @RecordId, @pOperation, @pUserId, @pItemName, @pLocation, @pClientIp, @pObject,
-        @pField, @Page, @PageSize, @CountCap;
+        @pCategory, @pOperations, @v1, @v2, @v3, @v4, @v5, @v6, @v7, @v8, @v9, @v10, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9, @k10, @Page, @PageSize, @CountCap, @FacetCap;
 END;
 GO
 
@@ -223,11 +338,12 @@ WITH EXECUTE AS OWNER
 AS
 BEGIN
     SET NOCOUNT ON;
-    SELECT a.SourceKey, a.Operation, COUNT_BIG(*) AS Records
-    FROM audit.AuditRecord AS a
-    WHERE a.Operation IS NOT NULL
-    GROUP BY a.SourceKey, a.Operation
-    ORDER BY a.SourceKey, a.Operation;
+    /* From the daily counts the merge keeps, not the record table: inside retention, whole days. */
+    SELECT d.SourceKey, d.Operation, SUM(d.Records) AS Records, MIN(d.Day) AS FirstDay, MAX(d.Day) AS LastDay
+    FROM audit.OperationDaily AS d
+    WHERE d.Operation <> '' AND d.Day >= CAST(audit.RetentionCutoffUtc() AS DATE)
+    GROUP BY d.SourceKey, d.Operation
+    ORDER BY d.SourceKey, d.Operation;
 END;
 GO
 
@@ -267,6 +383,7 @@ GRANT EXECUTE ON app.usp_RecordCounts       TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.SettingInt           TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.ReportingTimeZone    TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.RetentionCutoffUtc   TO AuditSearchWebApp;
+GRANT SELECT  ON audit.ShredLimits          TO AuditSearchWebApp;
 
 GRANT SELECT, INSERT, DELETE ON app.RoleGrant TO AuditSearchWebApp;
 GRANT SELECT, INSERT ON app.AccessLog TO AuditSearchWebApp;          -- the log is added to and read, never changed
@@ -281,6 +398,11 @@ GRANT SELECT ON audit.PipelineRun TO AuditSearchWebApp;
 GRANT SELECT ON audit.PipelineRunStep TO AuditSearchWebApp;
 GRANT SELECT ON audit.PurgeRun TO AuditSearchWebApp;
 GRANT SELECT ON audit.SearchSubmission TO AuditSearchWebApp;
+GRANT SELECT, UPDATE ON app.Interaction TO AuditSearchWebApp;            -- Admin > Interactions renames; the catalog script adds
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.InteractionFilter TO AuditSearchWebApp;
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.FieldLabel TO AuditSearchWebApp;
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.ValueLabel TO AuditSearchWebApp;
+GRANT SELECT, INSERT, DELETE ON app.SavedSearch TO AuditSearchWebApp;     -- the site shows and deletes only the viewer's own
 GRANT SELECT ON audit.ShredTable TO AuditSearchWebApp;           -- the list of shredded tables
 GRANT SELECT ON audit.ShredField TO AuditSearchWebApp;           -- the list of elements; the shredded tables themselves are not granted
 GO

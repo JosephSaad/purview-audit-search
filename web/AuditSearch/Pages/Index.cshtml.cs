@@ -7,79 +7,180 @@ using Microsoft.Extensions.Options;
 
 namespace AuditSearch.Pages;
 
-/// <summary>The search form, its results, and the CSV export of the same search.</summary>
-public sealed class IndexModel(SearchService search, AdminData admin, IOptions<AppOptions> options) : AppPage
+/// <summary>The search form, its results as sentences, the counts that narrow it, saved searches, and the CSV export of the same search.</summary>
+public sealed class IndexModel(SearchService search, AdminData admin, CatalogService catalogs, IOptions<AppOptions> options) : AppPage
 {
-    /// <summary>The filters, from the query string (From, To, Source, ...), so a search is a link that can be kept.</summary>
+    /// <summary>The filters, from the query string, so a search is a link that can be kept.</summary>
     [BindProperty(SupportsGet = true, Name = "")] public SearchCriteria Q { get; set; } = new();
     [BindProperty(SupportsGet = true)] public int P { get; set; } = 1;
     [BindProperty(SupportsGet = true, Name = "run")] public bool Run { get; set; }
     [BindProperty(SupportsGet = true, Name = "raw")] public bool Raw { get; set; }
 
+    public Catalog Cat { get; private set; } = Catalog.Empty;
     public List<(string SourceKey, string DisplayName)> Sources { get; private set; } = [];
     public SearchResult? Result { get; private set; }
-    /// <summary>The JSON values that have a column, by source: what the field filter can name.</summary>
+    /// <summary>The values with a column, by source: what a refine row can name.</summary>
     public List<(string SourceKey, string Element)> Fields { get; private set; } = [];
+    public List<SavedSearchRow> Saved { get; private set; } = [];
     public string? Error { get; private set; }
+    [TempData] public string? Message { get; set; }
     public int RetentionDays { get; private set; } = 180;
     public int MaxExport => Math.Clamp(options.Value.MaxExportRows, 1, 50000);
     /// <summary>With the raw JSON a row is several kilobytes: fewer rows in one file.</summary>
     public int MaxExportRaw => Math.Min(MaxExport, 10000);
 
-    public Dictionary<string, string> Route(int? page = null, bool raw = false)
+    /// <summary>The source's display name.</summary>
+    public string SourceName(string? key) => Sources.FirstOrDefault(s => s.SourceKey == key).DisplayName ?? key ?? "";
+
+    public Dictionary<string, string> Route(int? page = null, bool raw = false) => RouteOf(Q, page, raw);
+
+    public static Dictionary<string, string> RouteOf(SearchCriteria q, int? page = null, bool raw = false)
     {
-        var d = Q.RouteValues();
+        var d = q.RouteValues();
         if (page is { } p && p > 1) d["P"] = p.ToString(CultureInfo.InvariantCulture);
         if (raw) d["raw"] = "true";
         return d;
     }
 
+    /// <summary>The query string of a search, as a saved search keeps it.</summary>
+    public static string QueryOf(SearchCriteria q) =>
+        "?" + string.Join("&", q.RouteValues().Select(kv => Uri.EscapeDataString(kv.Key) + "=" + Uri.EscapeDataString(kv.Value)));
+
+    /// <summary>
+    /// What a refine row can name for the chosen source and kind: the kind's own filters first, under their labels,
+    /// then every other value the source's records have, named in words. Each is (Element, Label, group).
+    /// </summary>
+    public List<(string Element, string Label, string Group)> FieldChoices()
+    {
+        var list = new List<(string, string, string)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var source = Q.Source;
+        foreach (var f in Cat.FiltersFor(source, Q.Category))
+        {
+            if (!seen.Add(f.Element)) continue;
+            list.Add((f.Element, source is null ? $"{f.Label} ({SourceName(f.SourceKey)})" : f.Label, Q.Category is null ? "Suggested" : $"Suggested for {Q.Category}"));
+        }
+        if (source is not null)
+        {
+            foreach (var e in Fields.Where(f => f.SourceKey == source).Select(f => f.Element)
+                                    .Select(e => (Element: e, Label: Cat.LabelOf(source, e)))
+                                    .OrderBy(x => x.Label, StringComparer.CurrentCultureIgnoreCase))
+            {
+                if (seen.Add(e.Element)) list.Add((e.Element, e.Label, "Everything in the record"));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>The label a refine row shows for its field.</summary>
+    public string FieldLabel(string? element)
+    {
+        if (string.IsNullOrEmpty(element)) return "";
+        return Cat.FilterFor(Q.Source, Q.Category, element)?.Label ?? Cat.LabelOf(Q.Source, element);
+    }
+
+    /// <summary>The refine rows the form shows: those given, then empty ones up to two more (no script adds rows).</summary>
+    public List<FilterInput> FormRows()
+    {
+        var rows = Q.F.ToList();
+        var blanks = Math.Min(2, SearchCriteria.MaxFilters - rows.Count);
+        for (var i = 0; i < blanks; i++) rows.Add(new FilterInput());
+        return rows;
+    }
+
     async Task PrepareAsync()
     {
+        Cat = await catalogs.GetAsync();
         Sources = await admin.SourceNamesAsync();
         Fields = await admin.SearchableFieldsAsync();
         RetentionDays = await admin.RetentionDaysAsync();
+        Saved = await admin.SavedSearchesAsync(Viewer.Sid);
         if (P < 1) P = 1;
-        /* The form opens on the last 24 hours, in the reporting zone. */
+        Q = Q.Normalized();
+        /* A kind belongs to one source: a refine row needs a source, so the kind's source is taken. */
+        if (Q.Source is null && Q.Category is not null && Q.Category != Catalog.OtherCategoryCode)
+        {
+            var owners = Cat.SourcesOf(Q.Category);
+            if (owners.Count == 1) Q.Source = owners[0];
+        }
         var now = Zone.ToLocal(DateTime.UtcNow);
         now = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0);
-        Q.To ??= now.AddMinutes(1);
-        Q.From ??= Q.To.Value.AddHours(-24);
+        var quick = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
+        if (quick.Code is not null)
+        {
+            Q.To = now.AddMinutes(1);
+            Q.From = Q.To.Value - quick.Span;
+        }
+        else if (Q.From is null && Q.To is null)
+        {
+            /* The form opens on the last 24 hours. */
+            Q.Range = "24h";
+            Q.To = now.AddMinutes(1);
+            Q.From = Q.To.Value.AddHours(-24);
+        }
+        else
+        {
+            Q.Range = "custom";
+            Q.To ??= now.AddMinutes(1);
+            Q.From ??= Q.To.Value.AddHours(-24);
+        }
     }
 
-    /// <summary>The form's dates as UTC, or the reason they cannot be searched.</summary>
-    (DateTime FromUtc, DateTime ToUtc)? Range()
+    /// <summary>The form's dates as UTC, or the reason the search cannot run, in words.</summary>
+    (DateTime FromUtc, DateTime ToUtc)? Check()
     {
-        if (Q.From >= Q.To) { Error = "From must be before To."; return null; }
+        if (Q.From >= Q.To) { Error = "The start of the time range must be before its end."; return null; }
         if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That source is not one of the sources collected."; return null; }
-        /* A field is an element of one source's records: the same name in two sources is two columns. */
-        var field = string.IsNullOrWhiteSpace(Q.Field) ? null : Q.Field.Trim();
-        var value = string.IsNullOrWhiteSpace(Q.FieldValue) ? null : Q.FieldValue.Trim();
-        if (field is null != value is null) { Error = "To search a field, give both its name and the value to match."; return null; }
-        if (field is not null)
+        if (Q.Ops.Count > SearchCriteria.MaxOperations) { Error = $"Tick at most {SearchCriteria.MaxOperations} interactions, or choose their kind instead."; return null; }
+        if (Q.F.Count > SearchCriteria.MaxFilters) { Error = $"Use at most {SearchCriteria.MaxFilters} refine rows."; return null; }
+        if (Q.F.Count > 0 && Q.Source is null)
         {
-            if (string.IsNullOrWhiteSpace(Q.Source)) { Error = "To search a field, choose the source it belongs to: fields are kept per source."; return null; }
-            if (!Fields.Any(f => f.SourceKey == Q.Source && string.Equals(f.Element, field, StringComparison.Ordinal)))
+            Error = "To refine by a value of the record, choose a source or a kind of interaction first: each source names its values its own way.";
+            return null;
+        }
+        foreach (var f in Q.F)
+        {
+            var label = FieldLabel(f.Field);
+            var op = Catalog.Operators.FirstOrDefault(o => o.Code == f.Op);
+            if (op is null) { Error = $"Choose how \"{label}\" should match."; return null; }
+            if (op.NeedsValue && string.IsNullOrEmpty(f.Value)) { Error = $"Give the value \"{label}\" {op.Text}."; return null; }
+            if (f.Op is "gt" or "ge" or "lt" or "le" && f.Value is not null
+                && !decimal.TryParse(f.Value, NumberStyles.Number, CultureInfo.InvariantCulture, out _)
+                && !DateTimeOffset.TryParse(f.Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _))
             {
-                var near = Fields.FirstOrDefault(f => f.SourceKey == Q.Source && string.Equals(f.Element, field, StringComparison.OrdinalIgnoreCase));
+                Error = $"\"{label}\" {op.Text} needs a number (12.5) or a date and time (2026-03-01 or 2026-03-01T14:00Z)."; return null;
+            }
+            if (!Searchable(f.Field!))
+            {
+                var near = Fields.FirstOrDefault(x => x.SourceKey == Q.Source && string.Equals(x.Element, Pathless(f.Field!), StringComparison.OrdinalIgnoreCase));
                 Error = near.Element is not null
-                    ? $"No record of that source has a field named \"{field}\". Field names match by case: did you mean \"{near.Element}\"?"
-                    : $"No record of that source has a field named \"{field}\". The field list offers the names that exist.";
+                    ? $"No {SourceName(Q.Source)} record has \"{f.Field}\". Names match by case: did you mean \"{near.Element}\"?"
+                    : $"No {SourceName(Q.Source)} record held so far has \"{label}\". Pick a value from the list; it offers what the records have.";
                 return null;
             }
         }
         return (Zone.ToUtc(Q.From!.Value), Zone.ToUtc(Q.To!.Value));
     }
 
+    /// <summary>A paired path (List[Key=k].Field) is searched as two values of the list's items; any other path as itself.</summary>
+    static string Pathless(string field) => Plain.Pair(field) is { } p ? $"{p.List}[].{p.Field}" : field;
+
+    bool Searchable(string field)
+    {
+        bool Has(string e) => Fields.Any(x => x.SourceKey == Q.Source && string.Equals(x.Element, e, StringComparison.Ordinal));
+        if (Plain.Pair(field) is { } p) return Has($"{p.List}[].{p.Field}") && Has($"{p.List}[].{p.KeyField}");
+        return Has(field);
+    }
+
     public async Task<IActionResult> OnGetAsync()
     {
         await PrepareAsync();
         if (!Run) return Page();
-        if (Range() is not { } range) return Page();
-        var result = await TrySearchAsync(range, P, SearchService.PageSize, false);
+        if (Check() is not { } range) return Page();
+        var result = await TrySearchAsync(range, P, SearchService.PageSize, raw: true, facets: true);
         if (result is null) return Page();
         /* Logged before it is shown: a search that cannot be logged is not answered (AccessLog). */
-        await Log.WriteAsync(Viewer, AccessLog.Search, "/", Q.Normalized().Describe(result.FromUtc, result.ToUtc) , result.Rows.Count);
+        await Log.WriteAsync(Viewer, AccessLog.Search, "/", Q.Describe(result.FromUtc, result.ToUtc), result.Rows.Count);
         Result = result;
         return Page();
     }
@@ -87,21 +188,22 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
     public async Task<IActionResult> OnGetExportAsync()
     {
         await PrepareAsync();
-        if (Range() is not { } range) return Page();
+        if (Check() is not { } range) return Page();
         var max = Raw ? MaxExportRaw : MaxExport;
-        var result = await TrySearchAsync(range, 1, max, Raw);
+        var result = await TrySearchAsync(range, 1, max, Raw, facets: false);
         if (result is null) return Page();
-        await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=Export", Q.Normalized().Describe(result.FromUtc, result.ToUtc) + (Raw ? " +raw" : ""), result.Rows.Count);
+        await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=Export", Q.Describe(result.FromUtc, result.ToUtc) + (Raw ? " +raw" : ""), result.Rows.Count);
 
         var sb = new StringBuilder();
         var time = $"Time ({Zone.Name})";
-        if (Raw) Csv.Line(sb, time, "TimeUtc", "RecordId", "Source", "RecordType", "Operation", "Service", "User", "UserType", "Item", "Location", "ObjectId", "ClientIp", "Result", "AuditData");
-        else Csv.Line(sb, time, "TimeUtc", "RecordId", "Source", "RecordType", "Operation", "Service", "User", "UserType", "Item", "Location", "ObjectId", "ClientIp", "Result");
+        string[] head = [time, "TimeUtc", "What happened", "Summary", "Kind", "RecordId", "Source", "RecordType", "Operation", "Service", "User", "UserType", "Item", "Location", "ObjectId", "ClientIp", "Result"];
+        Csv.Line(sb, Raw ? [.. head, "AuditData"] : head);
         foreach (var r in result.Rows)
         {
             var utc = r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
-            if (Raw) Csv.Line(sb, Zone.Show(r.CreatedUtc), utc, r.RecordId, r.SourceKey, r.RecordType, r.Operation, r.Service, r.UserId, r.UserType, r.ItemName, r.Location, r.ObjectId, r.ClientIp, r.ResultStatus, r.AuditData);
-            else Csv.Line(sb, Zone.Show(r.CreatedUtc), utc, r.RecordId, r.SourceKey, r.RecordType, r.Operation, r.Service, r.UserId, r.UserType, r.ItemName, r.Location, r.ObjectId, r.ClientIp, r.ResultStatus);
+            string?[] cells = [Zone.Show(r.CreatedUtc), utc, Cat.NameOf(r.SourceKey, r.Operation), Cat.Sentence(r), Cat.CategoryOf(r.SourceKey, r.Operation),
+                r.RecordId, r.SourceKey, r.RecordType, r.Operation, r.Service, r.UserId, r.UserType, r.ItemName, r.Location, r.ObjectId, r.ClientIp, r.ResultStatus];
+            Csv.Line(sb, Raw ? [.. cells, r.AuditData] : cells);
         }
         /* A file that stops at the limit says so in its last line, so nobody takes it for the whole answer. */
         if (result.Rows.Count >= max && result.Matches > max)
@@ -110,12 +212,42 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
         return File(bytes, "text/csv", $"audit-search-{DateTime.UtcNow:yyyyMMdd-HHmmss}Z.csv");
     }
 
-    async Task<SearchResult?> TrySearchAsync((DateTime FromUtc, DateTime ToUtc) range, int page, int size, bool raw)
+    /// <summary>Keeps this search under a name, for this person only.</summary>
+    public async Task<IActionResult> OnPostSaveAsync(string? name, string? query)
     {
-        try { return await search.SearchAsync(Q, range.FromUtc, range.ToUtc, page, size, raw); }
+        name = name?.Trim() ?? "";
+        query = query?.Trim() ?? "";
+        if (name.Length is 0 or > 100) { Message = "Give the search a name of up to 100 characters."; return RedirectToPage(); }
+        /* Only a query string of this page is kept: a saved search is a link to this site, never anywhere else. */
+        if (!query.StartsWith('?') || query.Length > 4000 || query.Contains("//") || query.Contains('\\'))
+        {
+            Message = "That search could not be saved: run it first, then save it.";
+            return RedirectToPage();
+        }
+        await Log.WriteAsync(Viewer, AccessLog.Search, "/?handler=Save", $"saved search \"{name}\"");
+        await admin.SaveSearchAsync(Viewer.Sid, name, query);
+        Message = $"Saved as \"{name}\". It keeps its time range as you chose it: \"Last 7 days\" moves with today.";
+        return Redirect("/" + query);
+    }
+
+    public async Task<IActionResult> OnPostDeleteSavedAsync(int id)
+    {
+        await Log.WriteAsync(Viewer, AccessLog.Search, "/?handler=DeleteSaved", $"deleted saved search {id}");
+        await admin.DeleteSavedSearchAsync(Viewer.Sid, id);
+        Message = "Saved search deleted.";
+        return RedirectToPage();
+    }
+
+    async Task<SearchResult?> TrySearchAsync((DateTime FromUtc, DateTime ToUtc) range, int page, int size, bool raw, bool facets)
+    {
+        try { return await search.SearchAsync(Q, range.FromUtc, range.ToUtc, page, size, raw, facets); }
         catch (SearchTimeoutException ex)
         {
-            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the date range, or add a filter that matches exactly or by its start (user, operation, item name, client IP). \"Object contains\" and the field filter read every record the other filters leave.";
+            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a person, an interaction, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave.";
+        }
+        catch (SearchRefusedException ex)
+        {
+            Error = $"The search was refused: {ex.Message}";
         }
         catch (SqlException)
         {

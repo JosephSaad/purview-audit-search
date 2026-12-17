@@ -17,18 +17,39 @@ What was decided, by whom, and what it changes. A decision is changed here first
 |---|---|---|
 | 5 | **Get all data for the last 6 months; there may be hundreds of millions of records.** This replaces the 30 days first asked for. | `RetentionDays` defaults to 180, which is also the longest Purview keeps these records, so the store holds everything Purview has. The first load is cut into loads of about 5 million records, oldest first, one a source in turn. Sizing and the first load's duration are in DEPLOYMENT.md. |
 
-| 6 | **Shred the JSON, and add columns by themselves when a record carries an element the shredded tables do not have.** | One shredded table a source (`shred.<SourceKey>`), one column an element, listed in `audit.ShredField`. A load's new elements become columns before it is merged. |
+| 6 | **Shred the JSON, and add columns by themselves when a record carries an element the shredded tables do not have.** | One shredded table a source (`shred.<SourceKey>`), one column a value, listed in `audit.ShredField`. A load's new values become columns before it is merged. |
+| 7 | **Shred the nested objects too, not just top-level.** | Objects are followed to their plain values, each a column named by its path. Lists are tables, one row per item, keyed by record and position; a list in a list is a table again. Listed in `audit.ShredTable`. Replaces "top-level elements only" in number 6. |
 
-Assumed in building number 6, not asked:
+| 8 | **Provide sophisticated search and filtering based on each interaction type, in human language rather than Purview's JSON terms.** | A catalog of activities (`app.Interaction`) in kinds, each with a plain name and a sentence; refine rows offered per kind under plain labels (`app.InteractionFilter`, `app.FieldLabel`), with ten operators; coded values in words (`app.ValueLabel`); counts beside the results; saved searches; Admin > Activities and labels to change any of it. |
 
-- **Top-level elements only.** An element that is an object or a list is one column holding JSON text, not a
-  column for each thing inside it. Going deeper multiplies the columns and has no natural end.
-- **One table a source**, not one wide table: SharePoint and Power BI records share few elements.
+Assumed in building number 8, not asked:
+
+- **No script in any page.** The site's content security policy allows none, as before. Choosing a kind shows
+  its activities after the next search; refine rows grow by two each search.
+- **Kinds are the catalog's**, not Microsoft's record types: "Sharing and access" holds SharePoint's sharing,
+  link and access-request operations; Power BI has its own "Sharing and access".
+- **Counts come from the latest 20,000 matches.** Exact counts over hundreds of millions of rows would cost more
+  than the page.
+- **A saved search belongs to the person who saved it**, by SID. There is no sharing of saved searches.
+- **The catalog ships with the application and an admin's change wins.** A re-run of the installer adds what is
+  missing and updates only rows nobody changed. A refine row an admin removes is hidden, not deleted, so it
+  does not come back.
+
+Assumed in building numbers 6 and 7, not asked:
+
+- **A list is a table, not numbered columns.** `ExtendedProperties_0_Name, ExtendedProperties_1_Name ...` would
+  add columns for as many items as the longest list ever met, and a search would have to name every one. A
+  table keeps one column a value, and a search matches when any item has it.
+- **An object has no column of its own**, only its values do: the raw record keeps the object whole. A path seen
+  as a plain value in some records and an object in others gets both.
+- **16 levels at most.** Deeper objects and lists stay in the raw record and are listed as skipped.
+- **One record table a source**, not one wide table: SharePoint and Power BI records share few elements.
 - **Every column is text** (`NVARCHAR(MAX)`). An element's type can differ between records, and a column's type
   cannot be changed cheaply once hundreds of millions of rows have it.
-- **400 columns a source at most** (`MaxShredColumns`, never more than 1,000, which is near SQL Server's own
-  limit). Elements past that stay in the raw record and are listed as over the limit in Admin > Fields.
-- **Columns are never dropped or renamed.**
+- **400 columns a table** (`MaxShredColumns`, never more than 1,000, which is near SQL Server's own limit) and
+  **50 tables a source** (`MaxShredTables`, never more than 500). What is past that stays in the raw record and
+  is listed as over the limit in Admin > Fields.
+- **Tables and columns are never dropped or renamed.**
 - **No shredded column is indexed.** A search by field reads every record the other filters leave.
 
 ## Assumed, not asked

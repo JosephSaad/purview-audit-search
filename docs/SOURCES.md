@@ -165,8 +165,8 @@ Admin > Sources does the same.
 - **A new source starts 180 days back**, at the next scheduled run, oldest first, taking turns with the other
   sources. It draws on the same allowance of audit searches (100 in any 24 hours by default). Add one source at
   a time and let its first load finish: Admin > Health shows "Data ends" reach the present.
-- **Its fields appear by themselves.** The source gets a table `shred.<SourceKey>`, and every element of its
-  records' JSON becomes a column as it is first met. Admin > Fields lists them; the search form's field filter
+- **Its fields appear by themselves.** The source gets a table `shred.<SourceKey>`, and every value in its
+  records' JSON, at any depth, becomes a column as it is first met; each list becomes a table of its own. Admin > Fields lists them; the search form's field filter
   searches them. Nothing has to be declared.
 - **The search form's fixed columns may be empty for it.** Item and Location are read from a fixed list of
   element names (`audit.fnShredAuditRecord`), written for SharePoint and Power Platform. A new workload's records

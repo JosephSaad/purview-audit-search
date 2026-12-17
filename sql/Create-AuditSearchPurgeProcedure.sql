@@ -78,6 +78,9 @@ BEGIN
     CLOSE shredTables;
     DEALLOCATE shredTables;
 
+    /* Whole days past retention leave the daily counts. */
+    DELETE FROM audit.OperationDaily WHERE Day < CAST(@cutoff AS DATE);
+
     DELETE x FROM audit.LoadExclusion AS x
     JOIN audit.Load AS l ON l.LoadId = x.LoadId
     WHERE l.MergedUtc < DATEADD(DAY, -90, SYSUTCDATETIME());

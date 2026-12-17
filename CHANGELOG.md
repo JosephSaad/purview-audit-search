@@ -15,15 +15,49 @@ The first version. It has not been installed anywhere: read "Known limits" befor
   created once and are yours to edit from then on. A re-install does not bring back a rule you removed.
 - **Stores the raw record.** Each record's JSON is kept whole, compressed, and shown on the record page and in
   the export.
-- **Shreds every element into a column, and adds columns by themselves.** Each source has a table in the schema
-  `shred` with one row a record and one column for every top-level element of the JSON. Before a load is merged,
-  every element name in it is read; one the source has not carried before is added to `audit.ShredField` and its
-  column to the table. The record and its shredded row are stored in one transaction. An object or list is kept
-  as JSON text in its column. Names that would collide (`Workload` and `workload`) get `_2`. A source stops at
-  400 columns; what is past that, or has a name that cannot be used, is listed in Admin > Fields and stays in
-  the raw record. The purge deletes shredded rows with their records.
-- **Search by any element.** The search form takes a field name and a value, for one source at a time. Admin >
-  Fields lists every element, its column and when it was first seen.
+- **Shreds every value into a column, at any depth, and adds columns and tables by themselves.** Each source
+  has a table in the schema `shred` with one row a record. Objects are followed down: each plain value inside
+  is a column named by its path (`AppAccessContext.Client.Name` → `AppAccessContext_Client_Name`). Each list is
+  a table of its own, one row per item keyed by record and position (`shred.SharePoint__ExtendedProperties`);
+  a list in a list is a table again. Before a load is merged its records are walked level by level; a path the
+  source has not carried before is listed in `audit.ShredField` or `audit.ShredTable` and its column or table
+  added. The record and all its shredded rows are stored in one transaction. Names that would collide get
+  `_2`. A table stops at 400 columns and a source at 50 tables; what is past that, deeper than 16 levels, or
+  named so a JSON path cannot hold it, is listed in Admin > Fields with the reason and stays in the raw record.
+  The purge deletes shredded rows with their records. `audit.usp_RebuildShred` shreds again from the raw
+  records.
+- **Search in plain words, by what people did.** The search page asks When (last hour to last 180 days, or two
+  dates), What happened (a service, then a kind of activity such as "Sharing and access", then the activities of
+  that kind to tick), Who and where (person, item, site, IP address), and up to 10 refine rows over anything in the
+  record. Results read as sentences ("ann@contoso.com shared Budget.xlsx with ben@contoso.com"), each tagged with
+  its activity's name. Purview's own terms stay one click away: on hover, under "By Purview's own terms", and in
+  the record's raw JSON.
+- **A catalog of 229 activities in 19 kinds.** `app.Interaction` names each operation of each source, puts it in a
+  kind, and gives it a sentence with placeholders: `{User} shared {Item} with {field:TargetUserOrGroupName}`. An
+  operation it does not name reads as its own term split into words ("File accessed") under "Anything not named
+  here". Built from Microsoft's operation lists; the operations Microsoft documents only by friendly name (Power
+  Apps, Power Automate) and all of Copilot Studio's are marked "to check".
+- **Refine rows per kind.** Each kind offers its most useful values first under plain labels ("File type", "Shared
+  with", "Workspace"), 107 in all (`app.InteractionFilter`), then every other value the source's records hold,
+  each named in words: from `app.FieldLabel` (91 labels) or from its path (`AppAccessContext.ClientAppName` reads
+  "App access context › Client app name"). Ten operators: is, is not, starts with, contains, has any value, is
+  empty, and more or less than, as a number or a date. A value in a list matches when any item has it. A value in
+  a list of name and value pairs is reached by its name (`PropertyCollection[Name=…display_name].Value`, read
+  "Power app display name"), matched in the same item.
+- **Counts beside the results.** The latest 20,000 matches are counted by kind, activity, person and place; each
+  count is a link that narrows the search to it.
+- **Coded values in words.** `UserType` 2 reads "Admin", `ItemType` Web reads "Subsite", `TargetUserOrGroupType`
+  Guest reads "Guest from outside" (`app.ValueLabel`).
+- **Saved searches.** Each person saves searches under a name and finds them on the search page. A quick range
+  is kept as a range: "Last 7 days" moves with today. Only that person sees them.
+- **Admin > Activities and labels.** Rename an activity, move it to another kind, change its sentence; name an
+  operation held but not named; offer or stop offering a refine row; label a value or a coded value. Every change
+  is logged and kept when the installer runs again. Filters show "not in any record yet" until a load has
+  carried their value.
+- **The record page in words.** What happened as a sentence, then every value of the record under its label
+  (point at a label for Purview's path), then the raw JSON.
+- **CSV export says what happened.** Two columns lead each row: the activity's name and the sentence; the
+  operation and the other fields follow as before.
 - **A command to add or change a source.** `tools/Set-AuditSearchSource.ps1` lists what is retrieved, adds a
   workload, and changes a source's filter, keeping what it is not given and refusing a source the load could not
   search. `docs/SOURCES.md` lists the interactions each source holds.
@@ -47,8 +81,8 @@ The first version. It has not been installed anywhere: read "Known limits" befor
   the same command run again carries on. One run at a time is enforced by an application lock.
 - **Shares the tenant's audit-search allowance.** The load counts its own searches across all five sources and
   stays under 100 in any 24 hours, leaving the rest of Microsoft's 200 for other tools.
-- **Search site.** ASP.NET Core Razor Pages on IIS with Windows sign-in. Search by time, source, operation, user,
-  item, location, client IP, record id or text in the object; open a record; export to CSV.
+- **Search site.** ASP.NET Core Razor Pages on IIS with Windows sign-in, with no script in any page: every
+  control works by submitting the form.
 - **Two roles.** Searcher and Admin, granted to accounts or AD groups and matched on the SID. Grants are read on
   every request. The first administrators are named in the site's configuration file.
 - **Every search is logged.** Search, record opened, export and refusal are written to `app.AccessLog` before the
@@ -70,10 +104,10 @@ On macOS (PowerShell 7.6.5, .NET 10 SDK) and in CI on Windows Server with SQL Se
 | Check | Result |
 |---|---|
 | `tests/Test-Engine.ps1`: the engine against a mock audit API. 36,000 records by service filter and by record type, none missing or duplicated; a run stopped part-way and resumed; raw JSON round-trips through the compression; earlier searches counted against the allowance; the load's range and filter rules; a 180-day, 540-million-record first load walked as the loader cuts it, every hour covered with no gap in 109 loads (the arithmetic only, with no records) | 59 checks passed |
-| `web/AuditSearch.Tests`: 29 tests of the access rules, the CSV formula guard, the reporting time zone and the search criteria | Passed |
+| `web/AuditSearch.Tests`: 53 tests of the access rules, the CSV formula guard, the reporting time zone, the search criteria, the plain-language names, labels and sentences, paired paths, and what an activity's sentence may name | Passed |
 | `tests/Test-SiteInstaller.ps1`: 19 checks that a re-run of the site installer keeps what it is not given | Passed |
 | `tests/Test-SourceTool.ps1`: 11 checks of the source tool's rules | Passed |
-| `tests/Test-SqlSyntax.ps1`: the five SQL scripts parse with Microsoft's T-SQL parser (SQL Server 2022 grammar); the installer runs every script in `sql\` | Passed |
+| `tests/Test-SqlSyntax.ps1`: the six SQL scripts parse with Microsoft's T-SQL parser (SQL Server 2022 grammar); the installer runs every script in `sql\` | Passed |
 | `tests/Test-SqlIntegration.ps1`, in CI on SQL Server Express: the database installer creates and upgrades a real database; two small loads merged; no record stored twice; OneDrive and `app@sharepoint` left out and counted; every element a column; a new element in the second load added as a column; an object kept as JSON; a name differing only by case given its own column; search by item and by shredded field; the purge of records and their shredded rows; the source tool; the installer and the merge run again. About ten records in all | 42 checks passed |
 | The site builds with warnings as errors | 0 warnings |
 | PSScriptAnalyzer over every script, with the repository's settings | 0 findings |
@@ -116,14 +150,33 @@ records, possibly a minute or more at 500 million. It is the one page not design
 **The purge deletes in batches.** There is no partitioning. At 3 million records a day that is about 150 batches
 each run for the records, and as many again for the shredded rows.
 
-**Shredding costs time and space that have not been measured.** Each load's JSON is read three times at the merge:
-once for the fixed columns, once to list its element names, once to shred it. The shredded tables roughly double
-the database. No shredded column is indexed, so a search by field reads every record the other filters leave.
+**Shredding costs time and space that have not been measured.** Each load's JSON is read at the merge once for
+the fixed columns, once level by level to list its paths (in tempdb, a window at a time), and once for each
+shredded table. The shredded tables roughly double the database, more where records carry long lists. No shredded column is indexed, so a search by field reads every record the other filters leave.
 
-**Shredding goes one level deep.** An object or list inside a record is one column of JSON text.
+**The catalog is a starting point.** Every activity name, kind, sentence and refine row came from Microsoft's
+documentation, not from a tenant's records. 37 operation names are marked "to check": Power Apps and
+Power Automate (Microsoft lists their events only by friendly name), Copilot Studio (its operation list could not
+be read), and a few SharePoint names that differ between Microsoft's pages. Admin > Activities and labels lists
+what is held but not named, and filters whose value no record has carried. Review both after the first load.
 
-**Records loaded before an element was listed as over the limit or skipped are not re-shredded** if the limit is
-raised later, and there is no command to rebuild the shredded tables from the raw records.
+**Refine rows read every record the other filters leave.** No shredded column is indexed. Pair a refine row with
+an activity, a person, an item or a short time range. "Contains" cannot use an index anywhere.
+
+**The counts beside the results are of the latest 20,000 matches**, not all, and say so when that is fewer than
+match. Their cost on a table of hundreds of millions of rows is not measured.
+
+**Ticked activities match by operation across services.** `SiteDeleted` is both a SharePoint and a Power Pages
+operation; ticking it with no service chosen finds both. Choosing the service or kind first avoids it.
+
+**Power Apps and admin records name their app and environment inside `PropertyCollection`.** The Item and
+Location columns now read them there too, for records loaded from now on. Records already stored keep what
+they had.
+
+**A value listed as over the limit or skipped stays so** until its row in `audit.ShredField` is deleted and
+`audit.usp_RebuildShred` is run. Its run time at volume is not measured.
+
+**A path first seen as too deep to follow and later as a plain value stays skipped.**
 
 **While a load waits on its allowance, the purge waits behind it.** Records past retention are hidden from search
 at once but can stay in the database until the run reaches its purge step: up to 20 hours, when the scheduled

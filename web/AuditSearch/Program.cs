@@ -17,6 +17,7 @@ builder.Services.AddScoped<ViewerService>();
 builder.Services.AddScoped<AccessLog>();
 builder.Services.AddScoped<SearchService>();
 builder.Services.AddScoped<AdminData>();
+builder.Services.AddScoped<CatalogService>();
 /* Every form post is checked for its anti-forgery token. */
 builder.Services.AddRazorPages(o => o.Conventions.ConfigureFilter(new Microsoft.AspNetCore.Mvc.AutoValidateAntiforgeryTokenAttribute()));
 

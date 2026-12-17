@@ -132,6 +132,16 @@ FROM (VALUES
 WHERE NOT EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey);
 GO
 
+/* A source key names its shredded tables (shred.<key>, shred.<key>__<list>): a letter, then letters, digits and single
+   underscores, as tools/Set-AuditSearchSource.ps1 and the merge also require. Added where it is missing; a row that
+   breaks it makes this fail with the constraint's name, before any load downloads what it could not merge. */
+IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'audit.Source') AND name = N'CK_Source_Key')
+    ALTER TABLE audit.Source ADD CONSTRAINT CK_Source_Key
+        CHECK (SourceKey COLLATE Latin1_General_100_BIN2 LIKE '[A-Za-z]%'
+               AND SourceKey COLLATE Latin1_General_100_BIN2 NOT LIKE '%[^A-Za-z0-9_]%'
+               AND CHARINDEX('__', SourceKey) = 0);
+GO
+
 /*  What is left out as not relevant. A rule names a field and one value,
     matched exactly (case as the database collates). SourceKey NULL applies it
     to every source. The merge counts what each rule left out
@@ -342,8 +352,8 @@ SELECT
     LEFT(j.ObjectId, 4000)  AS JsonObjectId,
     LEFT(COALESCE(NULLIF(j.SourceFileName, N''), NULLIF(j.ItemName, N''), NULLIF(j.ReportName, N''), NULLIF(j.DatasetName, N''),
                   NULLIF(j.DashboardName, N''), NULLIF(j.AppName, N''), NULLIF(j.FlowDisplayName, N''), NULLIF(j.BotSchemaName, N''),
-                  NULLIF(j.ListTitle, N''), NULLIF(j.EntityName, N'')), 400)                         AS ItemName,
-    LEFT(COALESCE(NULLIF(j.SiteUrl, N''), NULLIF(j.WorkSpaceName, N''), NULLIF(j.EnvironmentName, N''),
+                  NULLIF(j.ListTitle, N''), NULLIF(j.EntityName, N''), NULLIF(pc.ResourceName, N'')), 400)  AS ItemName,
+    LEFT(COALESCE(NULLIF(j.SiteUrl, N''), NULLIF(j.WorkSpaceName, N''), NULLIF(j.EnvironmentName, N''), NULLIF(pc.EnvironmentName, N''),
                   NULLIF(j.CrmOrganizationUniqueName, N''), NULLIF(j.InstanceUrl, N'')), 1000)       AS Location,
     LEFT(j.ResultStatus, 64) AS ResultStatus
 FROM (SELECT CAST(DECOMPRESS(@AuditDataGz) AS NVARCHAR(MAX)) AS Raw) AS r
@@ -369,8 +379,36 @@ OUTER APPLY OPENJSON(d.Doc) WITH
     BotSchemaName   NVARCHAR(1000)  '$.BotSchemaName',
     EntityName      NVARCHAR(1000)  '$.EntityName',
     CrmOrganizationUniqueName NVARCHAR(1000) '$.CrmOrganizationUniqueName',
-    InstanceUrl     NVARCHAR(2000)  '$.InstanceUrl'
-) AS j;
+    InstanceUrl     NVARCHAR(2000)  '$.InstanceUrl',
+    PropertyCollection NVARCHAR(MAX) '$.PropertyCollection' AS JSON
+) AS j
+/* Power Apps and Power Platform admin records name the app and the environment as Name/Value pairs in
+   PropertyCollection (Microsoft's samples), not as fields of their own. */
+OUTER APPLY (
+    SELECT MAX(CASE WHEN p.Name IN (N'powerplatform.analytics.resource.power_app.display_name', N'powerplatform.analytics.resource.display_name') THEN p.Value END) AS ResourceName,
+           MAX(CASE WHEN p.Name = N'powerplatform.analytics.resource.environment.name' THEN p.Value END) AS EnvironmentName
+    FROM OPENJSON(j.PropertyCollection) WITH (Name NVARCHAR(400) '$.Name', Value NVARCHAR(1000) '$.Value') AS p
+) AS pc;
+GO
+
+/*  Records held by day, source and operation: kept by the merge (what it adds) and the purge (the days it passes),
+    so Admin > Interactions lists what has arrived without counting the record table. */
+IF OBJECT_ID(N'audit.OperationDaily', N'U') IS NULL
+    CREATE TABLE audit.OperationDaily
+    (
+        Day       DATE          NOT NULL,
+        SourceKey VARCHAR(32)   NOT NULL,
+        Operation VARCHAR(128)  NOT NULL,   -- '' where the record has none
+        Records   BIGINT        NOT NULL,
+        CONSTRAINT PK_OperationDaily PRIMARY KEY (Day, SourceKey, Operation)
+    );
+GO
+/* Filled once from the records where it is empty and records exist (an install from before it). */
+IF NOT EXISTS (SELECT 1 FROM audit.OperationDaily) AND EXISTS (SELECT 1 FROM audit.AuditRecord)
+    INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records)
+    SELECT CAST(CreatedUtc AS DATE), SourceKey, ISNULL(Operation, ''), COUNT_BIG(*)
+    FROM audit.AuditRecord
+    GROUP BY CAST(CreatedUtc AS DATE), SourceKey, ISNULL(Operation, '');
 GO
 
 /* ---- Runs --------------------------------------------------------------- */

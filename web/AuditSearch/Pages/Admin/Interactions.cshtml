@@ -1,0 +1,195 @@
+@page
+@model AuditSearch.Pages.Admin.InteractionsModel
+@using AuditSearch.Infrastructure
+@{
+    ViewData["Title"] = "Activities and labels";
+    var cat = Model.Cat;
+    var show = Model.Show ?? "all";
+    var rows = cat.Interactions.Where(i => Model.Source is null || i.SourceKey == Model.Source)
+                  .Where(i => show != "unconfirmed" || !i.Confirmed)
+                  .Where(i => show != "unseen" || Model.RecordsOf(i.SourceKey, i.Operation) == 0)
+                  .OrderBy(i => i.SourceKey).ThenBy(i => i.Category).ThenBy(i => i.Name).ToList();
+    var kinds = cat.Interactions.Select(i => i.Category).Distinct().OrderBy(c => c).ToList();
+}
+<h1>Activities and labels</h1>
+<p class="lede">How the search page says what happened. Each Purview operation has a name, a kind and a sentence; each kind offers values to refine by; each value has a label. A change here is kept when the installer runs again. A row marked "to check" came with the application and has not been seen in a real tenant: the first loads confirm or correct it.</p>
+<partial name="_Messages" />
+
+<form method="get" class="inline">
+    <label>Service
+        <select name="Source">
+            <option value="">Every service</option>
+            @foreach (var s in Model.Sources)
+            {
+                <option value="@s.SourceKey" selected="@(s.SourceKey == Model.Source)">@s.DisplayName</option>
+            }
+        </select>
+    </label>
+    <label>Show
+        <select name="Show">
+            <option value="all" selected="@(show == "all")">Every activity</option>
+            <option value="unconfirmed" selected="@(show == "unconfirmed")">To check (from the shipped list, not yet confirmed)</option>
+            <option value="unseen" selected="@(show == "unseen")">Not seen in the records held</option>
+            <option value="uncatalogued" selected="@(show == "uncatalogued")">Held but not named</option>
+        </select>
+    </label>
+    <button type="submit">Show</button>
+</form>
+
+<datalist id="kinds">
+    @foreach (var k in kinds)
+    {
+        <option value="@k"></option>
+    }
+</datalist>
+
+@if (show == "uncatalogued" || Model.Uncatalogued.Count > 0)
+{
+    <h2>Held but not named (@Model.Uncatalogued.Count)</h2>
+    <p class="hint">Operations in the records that the list does not name. The search page reads them as Purview's term in words, under "Anything not named here". Name them to give them a kind and a sentence.</p>
+    @if (Model.Uncatalogued.Count == 0)
+    {
+        <p class="empty">Every operation held is named.</p>
+    }
+    else
+    {
+        <div class="tablewrap">
+            <table>
+                <thead><tr><th scope="col">Service</th><th scope="col">Purview's term</th><th scope="col" class="num">Records</th><th scope="col">Name it</th></tr></thead>
+                <tbody>
+                    @foreach (var h in Model.Uncatalogued.Take(show == "uncatalogued" ? 500 : 20))
+                    {
+                        <tr>
+                            <td>@h.SourceKey</td>
+                            <td class="mono">@h.Operation</td>
+                            <td class="num">@h.Records.ToString("N0")</td>
+                            <td>
+                                <form method="post" asp-page-handler="Interaction" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline">
+                                    <input type="hidden" name="source" value="@h.SourceKey" />
+                                    <input type="hidden" name="operation" value="@h.Operation" />
+                                    <input name="category" list="kinds" placeholder="Kind" maxlength="100" required />
+                                    <input name="name" value="@Plain.Operation(h.Operation)" maxlength="200" required />
+                                    <input name="sentence" placeholder="{User} ... {Item} in {Location}" maxlength="400" />
+                                    <button type="submit">Name</button>
+                                </form>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+}
+
+@if (show != "uncatalogued")
+{
+    <h2>Activities (@rows.Count)</h2>
+    <p class="hint">A sentence names {User}, {Item}, {Location}, or any value of the record as {field:path}, the path as Admin &gt; Fields lists it. A placeholder the record has no value for is left out with the small word before it ("in {Location}").</p>
+    <div class="tablewrap">
+        <table>
+            <thead><tr><th scope="col">Service</th><th scope="col">Purview's term</th><th scope="col" class="num">Records held</th><th scope="col">Kind · name · sentence</th></tr></thead>
+            <tbody>
+                @foreach (var i in rows)
+                {
+                    <tr>
+                        <td>@i.SourceKey</td>
+                        <td class="mono">@i.Operation @if (!i.Confirmed) { <span class="muted">to check</span> } @if (i.Edited) { <span class="muted">changed here</span> }</td>
+                        <td class="num">@Model.RecordsOf(i.SourceKey, i.Operation).ToString("N0")</td>
+                        <td>
+                            <form method="post" asp-page-handler="Interaction" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline">
+                                <input type="hidden" name="source" value="@i.SourceKey" />
+                                <input type="hidden" name="operation" value="@i.Operation" />
+                                <input name="category" value="@i.Category" list="kinds" maxlength="100" required aria-label="Kind" />
+                                <input name="name" value="@i.Name" maxlength="200" required aria-label="Name" />
+                                <input name="sentence" value="@i.Sentence" maxlength="400" class="wide" aria-label="Sentence" />
+                                <button type="submit">Save</button>
+                            </form>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+
+    <h2>Values to refine by</h2>
+    <p class="hint">What the search page offers first for each kind, under these labels. A filter for "every kind" is offered for all of a service's kinds. "Not in any record yet" means no record held has that value: it finds nothing until one does. A value inside a list of name and value pairs is written List[Name=key].Value.</p>
+    <div class="tablewrap">
+        <table>
+            <thead><tr><th scope="col">Service</th><th scope="col">Kind</th><th scope="col">Label</th><th scope="col">Value (path)</th><th scope="col">Matches</th><th scope="col"></th></tr></thead>
+            <tbody>
+                @foreach (var f in Model.Filters.Where(f => Model.Source is null || f.SourceKey == Model.Source))
+                {
+                    <tr class="@(f.Hidden ? "muted" : "")">
+                        <td>@f.SourceKey</td>
+                        <td>@(f.Category == "" ? "every kind" : f.Category)</td>
+                        <td>@f.Label</td>
+                        <td class="mono wrap">@f.Element @if (Model.Unseen(f)) { <span class="muted">not in any record yet</span> }</td>
+                        <td>@f.Match</td>
+                        <td>
+                            <form method="post" asp-page-handler="FilterHidden" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline-form">
+                                <input type="hidden" name="id" value="@f.FilterId" />
+                                <input type="hidden" name="hidden" value="@(f.Hidden ? "false" : "true")" />
+                                <button type="submit" class="link">@(f.Hidden ? "offer again" : "stop offering")</button>
+                            </form>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+    <form method="post" asp-page-handler="Filter" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline">
+        <label>Service
+            <select name="source">
+                @foreach (var s in Model.Sources)
+                {
+                    <option value="@s.SourceKey" selected="@(s.SourceKey == Model.Source)">@s.DisplayName</option>
+                }
+            </select>
+        </label>
+        <label>Kind <input name="category" list="kinds" placeholder="empty for every kind" maxlength="100" /></label>
+        <label>Label <input name="label" maxlength="100" required /></label>
+        <label>Value <input name="element" maxlength="1200" required placeholder="SourceFileExtension" /></label>
+        <label>Matches
+            <select name="match">
+                @foreach (var m in AuditSearch.Pages.Admin.InteractionsModel.Matches)
+                {
+                    <option value="@m">@m</option>
+                }
+            </select>
+        </label>
+        <button type="submit">Offer it</button>
+    </form>
+
+    <h2>Labels</h2>
+    <p class="hint">The words shown for a value of the record. A value with no label here is named from its path ("Client app name"). Give a coded value (UserType 2) words of its own ("Admin") by filling in "Coded value".</p>
+    <form method="post" asp-page-handler="Label" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline">
+        <label>Service
+            <select name="source">
+                <option value="">Every service</option>
+                @foreach (var s in Model.Sources)
+                {
+                    <option value="@s.SourceKey">@s.DisplayName</option>
+                }
+            </select>
+        </label>
+        <label>Value (path) <input name="element" maxlength="1200" required /></label>
+        <label>Coded value <input name="value" maxlength="200" placeholder="optional" /></label>
+        <label>Shown as <input name="label" maxlength="200" required /></label>
+        <button type="submit">Save</button>
+    </form>
+    <div class="tablewrap">
+        <table>
+            <thead><tr><th scope="col">Service</th><th scope="col">Value (path)</th><th scope="col">Coded value</th><th scope="col">Shown as</th></tr></thead>
+            <tbody>
+                @foreach (var l in cat.Labels.Where(l => Model.Source is null || l.SourceKey == "" || l.SourceKey == Model.Source).OrderBy(l => l.Element, StringComparer.Ordinal))
+                {
+                    <tr><td>@(l.SourceKey == "" ? "every" : l.SourceKey)</td><td class="mono">@l.Element</td><td></td><td>@l.Label @if (l.Edited) { <span class="muted">changed here</span> }</td></tr>
+                }
+                @foreach (var v in cat.ValueLabels.Where(l => Model.Source is null || l.SourceKey == "" || l.SourceKey == Model.Source).OrderBy(l => l.Element, StringComparer.Ordinal).ThenBy(l => l.Value))
+                {
+                    <tr><td>@(v.SourceKey == "" ? "every" : v.SourceKey)</td><td class="mono">@v.Element</td><td class="mono">@v.Value</td><td>@v.Label @if (v.Edited) { <span class="muted">changed here</span> }</td></tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}

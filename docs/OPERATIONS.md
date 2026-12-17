@@ -20,11 +20,12 @@ for most services and up to 24 hours for some.
 
 | Page | Who | What |
 |---|---|---|
-| Search | Searcher, Admin | Filter by time, source, operation, user, item, location, client IP, record id, text anywhere in the object, or any element of the record's JSON by name (choose its source first). A filter matches the whole value; end it with `*` to match what starts with it. Export to CSV. |
-| Record | Searcher, Admin | One record: its fields and its raw JSON |
+| Search | Searcher, Admin | When, What happened (service, kind of activity, the activities to tick), Who and where, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by kind, activity, person and place beside them that narrow the search. Save a search under a name. Export to CSV. |
+| Record | Searcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
+| Admin > Activities and labels | Admin | What each activity is called, its kind and its sentence; the refine rows each kind offers; the label of each value and coded value. Lists operations held but not named. Changes are kept when the installer runs again |
 | Admin > Health | Admin | Each source's last load and position, rows per source, what was left out and why, the last runs and purges |
 | Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; the reporting time zone |
-| Admin > Fields | Admin | Every element found in each source's JSON, the column it has in the source's shredded table, and when it was first seen |
+| Admin > Fields | Admin | Every value found in each source's JSON at any depth, by table: its path, its column, and when it was first seen |
 | Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group |
 | Admin > Log | Admin | Who searched for what, opened which record, exported how many rows, and who was refused |
 
@@ -46,6 +47,10 @@ A CSV export holds at most 50,000 rows (10,000 with the raw JSON) and says so wh
 | See what is retrieved | `./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -List`, or Admin > Sources. [SOURCES.md](SOURCES.md) describes each |
 | Add a workload, or change what a source asks for | `tools\Set-AuditSearchSource.ps1`: examples in [SOURCES.md](SOURCES.md) |
 | Allow a source more than 400 columns | Not from the site in this version: the setting `MaxShredColumns` in `audit.PipelineSetting`, 1,000 at most. Elements already listed as over the limit stay so |
+| Name an operation the search shows in Purview's words | Admin > Activities and labels > Show "Held but not named": give it a kind, a name and a sentence |
+| Rename an activity or a kind, or change its sentence | Admin > Activities and labels. A sentence names `{User}`, `{Item}`, `{Location}` or any value as `{field:path}` (the path as Admin > Fields lists it) |
+| Offer a value to refine by for a kind | Admin > Activities and labels > Values to refine by. "Not in any record yet" means it finds nothing until a load carries it |
+| Put a word on a coded value | Admin > Activities and labels > Labels: the value's path, the coded value (`2`) and the words (`Admin`) |
 | Stop loading a source | Admin > Sources > turn it off. Its records stay until they age out. |
 | Leave an account's records out | Admin > Sources > add an exclusion rule. It applies to records loaded from then on; records already stored stay until they age out. |
 | Change the load's schedule or limits | Run `tools\Install-AuditSearchJobServer.ps1` again with `-EveryHours`, `-LookbackHours`, `-MaxSubmissionsPer24h` or `-MaxRunHours` |
@@ -80,17 +85,26 @@ returns records for that filter in the portal.
 **The site answers 503.** It could not write its access log, so it showed nothing. Check that SQL Server is up
 and that the site's account is in `AuditSearchWebApp` (run `Install-AuditSearch.ps1 -WebAppAccount` again).
 
-**A new element appeared in the records.** Nothing to do. The load that first meets it adds its column and says
-so in its log ("1 new element(s) in this load, each now a column of shred.SharePoint: ..."). Admin > Fields
-shows it with the date. Records loaded before it have NULL in that column, which is true: they did not carry it.
+**A new value or list appeared in the records.** Nothing to do. The load that first meets it adds its column or
+table and says so in its log ("2 new value(s) in this load, each now a column, and 1 new list(s), each now a
+table: ..."). Admin > Fields shows it with the date. Records loaded before it have NULL in that column, which is
+true: they did not carry it.
 
-**Admin > Fields shows a red notice.** Some elements got no column. "Over the limit": the source reached 400
-columns, usually because a record type uses ids as element names. "Skipped": the name holds a quote, a backslash
-or a control character, or is longer than 128 characters. Both stay in each record's raw JSON.
+**Admin > Fields shows a red notice.** Some values or lists got no column or table; the reason is beside each.
+"Over the limit": a table reached 400 columns or the source 50 tables, usually because a record type uses ids
+as names. "Skipped": a name in the path holds a quote, a backslash or a control character, the path is longer
+than 1,000 characters, or it is deeper than 16 levels. All stay in each record's raw JSON.
 
-**Reading the shredded tables from Power BI or SQL.** `shred.<SourceKey>` joins to `audit.AuditRecord` on
-`CreatedUtc` and `RecordId`. Every column is text; an object or list is JSON text for `JSON_VALUE` and
-`OPENJSON`. The site's own account cannot read them: give a reporting account `SELECT` on the schema `shred`.
+**Raising a limit, or shredding again.** Set `MaxShredColumns` or `MaxShredTables` in `audit.PipelineSetting`,
+delete the rows listed as over the limit from `audit.ShredField` (or `audit.ShredTable`), then, while no load
+runs, `EXEC audit.usp_RebuildShred @SourceKey = 'SharePoint', @Reset = 1;`. It reads every record of the source
+again, 50,000 at a time. At volume this takes hours: it has not been measured.
+
+**Reading the shredded tables from Power BI or SQL.** `shred.<SourceKey>` and each list table
+(`shred.<SourceKey>__<list>`) join to `audit.AuditRecord` on `CreatedUtc` and `RecordId`; a list table adds
+`RowPath`, the item's position (`0`, `1`, and `0.1` for a list in a list). `audit.ShredTable` and
+`audit.ShredField` say which path each table and column holds. Every column is text. The site's own account
+cannot read the tables: give a reporting account `SELECT` on the schema `shred`.
 
 **A search times out.** A search may run 60 seconds. Narrow the time range, or use a filter that starts a value
 (`report*`) in place of text anywhere in the object, which reads every record in the range.

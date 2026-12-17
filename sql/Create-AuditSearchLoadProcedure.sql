@@ -232,6 +232,14 @@ BEGIN
     /* The same records, every element a column. In this transaction: a record and its shredded row arrive together. */
     EXEC audit.usp_ShredCandidates @SourceKey = @source;
 
+    /* What arrived, by day and operation, for Admin > Interactions. */
+    MERGE audit.OperationDaily AS t
+    USING (SELECT CAST(CreatedDateTime AS DATE) AS Day, ISNULL(Operation, '') AS Operation, COUNT_BIG(*) AS Records
+           FROM #cand GROUP BY CAST(CreatedDateTime AS DATE), ISNULL(Operation, '')) AS s
+        ON t.Day = s.Day AND t.SourceKey = @source AND t.Operation = s.Operation
+    WHEN MATCHED THEN UPDATE SET Records = t.Records + s.Records
+    WHEN NOT MATCHED THEN INSERT (Day, SourceKey, Operation, Records) VALUES (s.Day, @source, s.Operation, s.Records);
+
     DELETE FROM audit.LoadExclusion WHERE LoadId = @loadId;
     INSERT INTO audit.LoadExclusion (LoadId, Reason, Records)
     SELECT @loadId, Reason, SUM(Records) FROM #out GROUP BY Reason;

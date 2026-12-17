@@ -48,6 +48,7 @@ $script:SqlScripts = @(
     'Create-AuditSearchShredProcedure.sql'
     'Create-AuditSearchLoadProcedure.sql'
     'Create-AuditSearchPurgeProcedure.sql'
+    'Create-AuditSearchCatalog.sql'
     'Create-AuditSearchAppSchema.sql'
 )
 

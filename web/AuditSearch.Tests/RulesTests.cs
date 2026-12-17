@@ -177,15 +177,17 @@ public class FieldCriteriaTests
     [Fact]
     public void A_field_search_is_normalized_described_and_repeated()
     {
+        /* The old single field filter becomes the first refine row, and is repeated as one. */
         var c = new SearchCriteria { Source = "SharePoint", Field = " UserAgent ", FieldValue = " Mozilla* " }.Normalized();
-        Assert.Equal("UserAgent", c.Field);
-        Assert.Equal("Mozilla*", c.FieldValue);
+        Assert.Null(c.Field);
+        var f = Assert.Single(c.F);
+        Assert.Equal(("UserAgent", "starts", "Mozilla"), (f.Field, f.Op, f.Value));
         var json = c.Describe(new DateTime(2026, 12, 1), new DateTime(2026, 12, 2));
-        Assert.Contains("\"field\":\"UserAgent\"", json);
-        Assert.Contains("\"fieldValue\":\"Mozilla*\"", json);
+        Assert.Contains("UserAgent starts Mozilla", json);
         var v = c.RouteValues();
-        Assert.Equal("UserAgent", v["Field"]);
-        Assert.Equal("Mozilla*", v["FieldValue"]);
+        Assert.Equal("UserAgent", v["F[0].Field"]);
+        Assert.Equal("Mozilla", v["F[0].Value"]);
+        Assert.False(v.ContainsKey("Field"));
     }
 
     [Fact]
@@ -193,7 +195,7 @@ public class FieldCriteriaTests
     {
         var c = new SearchCriteria { User = "avery@contoso.com" }.Normalized();
         Assert.Null(c.Field);
-        Assert.DoesNotContain("field", c.Describe(new DateTime(2026, 12, 1), new DateTime(2026, 12, 2)));
+        Assert.DoesNotContain("filters", c.Describe(new DateTime(2026, 12, 1), new DateTime(2026, 12, 2)));
         Assert.False(c.RouteValues().ContainsKey("Field"));
     }
 }

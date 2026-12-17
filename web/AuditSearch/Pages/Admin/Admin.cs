@@ -208,8 +208,140 @@ public sealed class FieldsModel(AdminData admin) : AdminPage
     {
         Fields = await admin.ShredFieldsAsync();
         ListsWithoutTable = await admin.ShredTablesWithoutTableAsync();
-        MaxColumns = await admin.SettingAsync("MaxShredColumns", "400");
-        MaxTables = await admin.SettingAsync("MaxShredTables", "50");
+        /* The limits as the shredder applies them (audit.ShredLimits), not the raw settings. */
+        var (cols, tables) = await admin.ShredLimitsAsync();
+        MaxColumns = cols.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        MaxTables = tables.ToString(System.Globalization.CultureInfo.InvariantCulture);
         await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Fields", "viewed");
     }
+}
+
+/// <summary>
+/// The catalog in plain language: what each activity is called and how it reads as a sentence, which values each
+/// kind offers to refine by, and what each value and coded value is called. Every change is logged, and marked so a
+/// re-run of the installer keeps it.
+/// </summary>
+public sealed class InteractionsModel(AdminData admin, CatalogService catalogs) : AdminPage
+{
+    public static readonly string[] Matches = ["exact", "prefix", "contains", "number", "date"];
+
+    [BindProperty(SupportsGet = true)] public string? Source { get; set; }
+    [BindProperty(SupportsGet = true)] public string? Show { get; set; }   // all | unconfirmed | uncatalogued | unseen
+
+    public Catalog Cat { get; private set; } = Catalog.Empty;
+    public List<(string SourceKey, string DisplayName)> Sources { get; private set; } = [];
+    public List<OperationHeld> Held { get; private set; } = [];
+    public List<FilterAdminRow> Filters { get; private set; } = [];
+    public HashSet<(string, string)> Fields { get; private set; } = [];
+
+    public long RecordsOf(string source, string operation) => Held.Where(h => h.SourceKey == source && h.Operation == operation).Sum(h => h.Records);
+
+    /// <summary>Operations held that the catalog does not name: each reads as Purview's term in words until named here.</summary>
+    public List<OperationHeld> Uncatalogued => Held.Where(h => Cat.Find(h.SourceKey, h.Operation) is null && (Source is null || h.SourceKey == Source))
+                                                   .OrderByDescending(h => h.Records).ToList();
+
+    /// <summary>A filter whose value no record of its source has had yet: a hypothesis until a load confirms it.</summary>
+    public bool Unseen(FilterAdminRow f)
+    {
+        var p = Plain.Pair(f.Element);
+        var e = p is { } x ? $"{x.List}[].{x.Field}" : f.Element;
+        return !Fields.Contains((f.SourceKey, e));
+    }
+
+    async Task LoadAsync()
+    {
+        Cat = await catalogs.GetAsync();
+        Sources = await admin.SourceNamesAsync();
+        Held = await admin.OperationsHeldAsync();
+        Filters = await admin.FiltersAdminAsync();
+        Fields = (await admin.SearchableFieldsAsync()).Select(f => (f.SourceKey, f.Element)).ToHashSet();
+        if (Source is not null && Sources.All(s => s.SourceKey != Source)) Source = null;
+    }
+
+    public async Task OnGetAsync()
+    {
+        await LoadAsync();
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions", "viewed");
+    }
+
+    static string? Text(string? s, int max) { s = s?.Trim(); return string.IsNullOrEmpty(s) ? null : s.Length <= max ? s : s[..max]; }
+
+    public async Task<IActionResult> OnPostInteractionAsync(string source, string operation, string? category, string? name, string? sentence)
+    {
+        await LoadAsync();
+        category = Text(category, 100); name = Text(name, 200); sentence = Text(sentence, 400); operation = Text(operation, 128) ?? "";
+        if (Sources.All(s => s.SourceKey != source) || operation.Length == 0) { Problem = "No such source or activity."; return Back(); }
+        if (category is null || name is null) { Problem = "An activity needs a kind and a name."; return Back(); }
+        if (sentence is not null && SentenceProblem(sentence) is { } why) { Problem = why; return Back(); }
+        var before = Cat.Find(source, operation);
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions",
+            $"activity {source}/{operation}: \"{before?.Category}\" \"{before?.Name}\" -> \"{category}\" \"{name}\"; sentence \"{sentence}\"");
+        await admin.SetInteractionAsync(source, operation, category, name, sentence, Viewer.Name);
+        Message = $"{operation} now reads as \"{name}\", under {category}.";
+        return Back();
+    }
+
+    public async Task<IActionResult> OnPostFilterAsync(string source, string? category, string? label, string? element, string? match, int sortOrder = 100)
+    {
+        await LoadAsync();
+        category = Text(category, 100) ?? ""; label = Text(label, 100); element = Text(element, 1200);
+        if (Sources.All(s => s.SourceKey != source)) { Problem = "No such source."; return Back(); }
+        if (label is null || element is null || !Matches.Contains(match)) { Problem = "A filter needs a label, the value it reads (its path, as Admin > Fields lists it) and how it matches."; return Back(); }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions", $"filter {source}/{(category == "" ? "every kind" : category)}: \"{label}\" = {element} ({match})");
+        await admin.AddFilterAsync(source, category, label, element, match!, Math.Clamp(sortOrder, 0, 10000));
+        Message = Unseen(new FilterAdminRow(0, source, category, label, element, match!, 0, true, true, false))
+            ? $"\"{label}\" is offered. No {source} record held so far has {element}: it finds nothing until one does."
+            : $"\"{label}\" is offered.";
+        return Back();
+    }
+
+    public async Task<IActionResult> OnPostFilterHiddenAsync(int id, bool hidden)
+    {
+        await LoadAsync();
+        var f = Filters.FirstOrDefault(x => x.FilterId == id);
+        if (f is null) { Problem = "No such filter."; return Back(); }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions", $"filter {f.SourceKey}/{f.Category} \"{f.Label}\": {(hidden ? "taken off the form" : "offered again")}");
+        await admin.SetFilterHiddenAsync(id, hidden);
+        Message = hidden ? $"\"{f.Label}\" is no longer offered." : $"\"{f.Label}\" is offered again.";
+        return Back();
+    }
+
+    public async Task<IActionResult> OnPostLabelAsync(string? source, string? element, string? label, string? value)
+    {
+        await LoadAsync();
+        source = Text(source, 32) ?? ""; element = Text(element, 1200); label = Text(label, 200); value = Text(value, 200);
+        if (source != "" && Sources.All(s => s.SourceKey != source)) { Problem = "No such source."; return Back(); }
+        if (element is null || label is null) { Problem = "A label needs the value's path and the words to show."; return Back(); }
+        if (value is null)
+        {
+            await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions", $"label {(source == "" ? "every source" : source)} {element} -> \"{label}\"");
+            await admin.SetLabelAsync(source, element, label);
+            Message = $"{element} now reads as \"{label}\".";
+        }
+        else
+        {
+            await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions", $"value label {(source == "" ? "every source" : source)} {element} = {value} -> \"{label}\"");
+            await admin.SetValueLabelAsync(source, element, value, label);
+            Message = $"{element} {value} now reads as \"{label}\".";
+        }
+        return Back();
+    }
+
+    /// <summary>A sentence may name {User}, {Item}, {Location} and {field:path}, and nothing else in braces.</summary>
+    public static string? SentenceProblem(string sentence)
+    {
+        var i = 0;
+        while ((i = sentence.IndexOf('{', i)) >= 0)
+        {
+            var close = sentence.IndexOf('}', i);
+            if (close < 0) return "A sentence has a { with no } after it.";
+            var name = sentence[(i + 1)..close];
+            if (name is not ("User" or "Item" or "Location") && !(name.StartsWith("field:", StringComparison.Ordinal) && name.Length > 6))
+                return $"{{{name}}} is not something a sentence can name. Use {{User}}, {{Item}}, {{Location}} or {{field:path}}.";
+            i = close + 1;
+        }
+        return null;
+    }
+
+    IActionResult Back() => RedirectToPage(new { Source, Show });
 }

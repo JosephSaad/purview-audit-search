@@ -1,123 +1,312 @@
 @page
 @model IndexModel
+@using AuditSearch.Infrastructure
 @{
     ViewData["Title"] = "Search";
     var q = Model.Q;
+    var cat = Model.Cat;
     string Local(DateTime? d) => d?.ToString("yyyy-MM-ddTHH:mm", System.Globalization.CultureInfo.InvariantCulture) ?? "";
+    var facets = Model.Result?.Facets ?? [];
+    int CountOf(string? source, string op) => facets.Where(f => f.Dimension == "Interaction" && f.SourceKey == source && f.Value == op).Sum(f => f.Records);
+    var choices = Model.FieldChoices();
+    var kindItems = q.Source is not null && q.Category is not null && q.Category != Catalog.OtherCategoryCode
+        ? cat.Interactions.Where(i => i.SourceKey == q.Source && i.Category == q.Category).OrderBy(i => i.Name).ToList()
+        : [];
 }
 <h1>Search audit records</h1>
-<p class="lede">SharePoint and Power Platform records from the last @Model.RetentionDays days. Times are @Model.Zone.Name.</p>
+<p class="lede">What people did in SharePoint and Power Platform over the last @Model.RetentionDays days, in plain words. Times are @Model.Zone.Name.</p>
+
+@if (Model.Message is not null)
+{
+    <p class="notice" role="status">@Model.Message</p>
+}
 
 <form method="get" class="filters" role="search">
     <input type="hidden" name="run" value="1" />
-    <div class="row">
-        <label>From <input type="datetime-local" name="From" value="@Local(q.From)" required /></label>
-        <label>To <input type="datetime-local" name="To" value="@Local(q.To)" required /></label>
-        <label>Source
-            <select name="Source">
-                <option value="">All sources</option>
-                @foreach (var s in Model.Sources)
+
+    <fieldset class="band">
+        <legend>When</legend>
+        <div class="row">
+            <label>Time range
+                <select name="Range">
+                    @foreach (var r in SearchCriteria.Ranges)
+                    {
+                        <option value="@r.Code" selected="@(q.Range == r.Code)">@r.Text</option>
+                    }
+                    <option value="custom" selected="@(q.Range == "custom")">Between the dates below</option>
+                </select>
+            </label>
+            <label>From <input type="datetime-local" name="From" value="@Local(q.From)" /></label>
+            <label>To <input type="datetime-local" name="To" value="@Local(q.To)" /></label>
+        </div>
+    </fieldset>
+
+    <fieldset class="band">
+        <legend>What happened</legend>
+        <div class="row">
+            <label>Service
+                <select name="Source">
+                    <option value="">Every service</option>
+                    @foreach (var s in Model.Sources)
+                    {
+                        <option value="@s.SourceKey" selected="@(s.SourceKey == q.Source)">@s.DisplayName</option>
+                    }
+                </select>
+            </label>
+            <label>Kind of activity
+                <select name="Kind">
+                    <option value="">Any activity</option>
+                    @foreach (var s in Model.Sources.Where(s => q.Source is null || s.SourceKey == q.Source))
+                    {
+                        var kinds = cat.Categories(s.SourceKey).ToList();
+                        <optgroup label="@s.DisplayName">
+                            @foreach (var k in kinds)
+                            {
+                                var code = s.SourceKey + "|" + k.Category;
+                                <option value="@code" selected="@(q.Kind == code)">@k.Category (@k.Items.Count)</option>
+                            }
+                            <option value="@(s.SourceKey + "|" + Catalog.OtherCategoryCode)" selected="@(q.Kind == s.SourceKey + "|" + Catalog.OtherCategoryCode)">Anything not named here</option>
+                        </optgroup>
+                    }
+                </select>
+            </label>
+        </div>
+        @if (kindItems.Count > 0)
+        {
+            <div class="choices" role="group" aria-label="Activities of this kind">
+                <p class="hint">Tick the activities to see; none ticked shows them all.@(Model.Result is null ? "" : " The numbers count the latest matches.")</p>
+                @foreach (var i in kindItems)
                 {
-                    <option value="@s.SourceKey" selected="@(s.SourceKey == q.Source)">@s.DisplayName</option>
+                    var n = CountOf(i.SourceKey, i.Operation);
+                    <label class="check" title="Purview calls this @i.Operation">
+                        <input type="checkbox" name="Ops" value="@i.Operation" checked="@q.Ops.Contains(i.Operation)" />
+                        @i.Name @if (n > 0) { <span class="count">@n.ToString("N0")</span> }
+                    </label>
                 }
-            </select>
-        </label>
-        <label>Operation <input name="Operation" value="@q.Operation" placeholder="FileDownloaded, or File*" maxlength="128" /></label>
-    </div>
+            </div>
+        }
+        else if (q.Ops.Count > 0)
+        {
+            <div class="choices" role="group" aria-label="Activities chosen">
+                @foreach (var op in q.Ops)
+                {
+                    <label class="check"><input type="checkbox" name="Ops" value="@op" checked /> @cat.NameOf(q.Source, op)</label>
+                }
+            </div>
+        }
+        else
+        {
+            <p class="hint">Choose a kind of activity and search, and its activities are listed here to tick.</p>
+        }
+    </fieldset>
+
+    <fieldset class="band">
+        <legend>Who and where</legend>
+        <div class="row">
+            <label>Person <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
+            <label>File, report or item <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
+            <label>Site, workspace or environment <input name="Location" value="@q.Location" placeholder="https://contoso.sharepoint.com/sites/finance*" maxlength="1000" /></label>
+            <label>IP address <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
+        </div>
+        <p class="hint">These match exactly; end a value with * to match what starts with it.</p>
+    </fieldset>
+
+    <fieldset class="band">
+        <legend>Refine by anything in the record</legend>
+        @if (q.Source is null)
+        {
+            <p class="hint">Choose a service or a kind of activity first: the list then offers every value its records hold, named in words, with the most useful for that kind first.</p>
+        }
+        @{ var n0 = 0; }
+        @foreach (var f in Model.FormRows())
+        {
+            var i = n0++;
+            <div class="row refine">
+                <label>Value
+                    <select name="F[@i].Field">
+                        <option value="">(choose)</option>
+                        @if (!string.IsNullOrEmpty(f.Field) && !choices.Any(c => c.Element == f.Field))
+                        {
+                            <option value="@f.Field" selected>@Model.FieldLabel(f.Field)</option>
+                        }
+                        @foreach (var g in choices.GroupBy(c => c.Group))
+                        {
+                            <optgroup label="@g.Key">
+                                @foreach (var c in g)
+                                {
+                                    <option value="@c.Element" selected="@(c.Element == f.Field)" title="@c.Element">@c.Label</option>
+                                }
+                            </optgroup>
+                        }
+                    </select>
+                </label>
+                <label class="narrow">How
+                    <select name="F[@i].Op">
+                        @{ var defOp = f.Op ?? Catalog.DefaultOperator(f.Field is null ? null : cat.FilterFor(q.Source, q.Category, f.Field)?.Match); }
+                        @foreach (var o in Catalog.Operators)
+                        {
+                            <option value="@o.Code" selected="@(o.Code == defOp)">@o.Text</option>
+                        }
+                    </select>
+                </label>
+                <label>Compared with <input name="F[@i].Value" value="@f.Value" maxlength="400" /></label>
+            </div>
+        }
+        <p class="hint">Every row must hold. A value in a list (several people shared with, several details) matches when any item has it. "Is more than" and "is before" compare numbers, or dates such as 2026-03-01T14:00Z. Search again to get more empty rows, up to @SearchCriteria.MaxFilters.</p>
+    </fieldset>
+
+    <details class="band" open="@(q.Operation is not null || q.ObjectContains is not null || q.RecordId is not null)">
+        <summary>By Purview's own terms</summary>
+        <div class="row">
+            <label>Operation <input name="Operation" value="@q.Operation" placeholder="FileDownloaded, or File*" maxlength="128" /></label>
+            <label>Object contains <input name="ObjectContains" value="@q.ObjectContains" placeholder="any part of the path or URL" maxlength="400" /></label>
+            <label>Record id <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
+        </div>
+        <p class="hint">"Object contains" reads every record the other filters leave: pair it with a short time range.</p>
+    </details>
+
     <div class="row">
-        <label>User <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
-        <label>Item name <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
-        <label>Site, workspace or environment <input name="Location" value="@q.Location" placeholder="https://contoso.sharepoint.com/sites/finance*" maxlength="1000" /></label>
-    </div>
-    <div class="row">
-        <label>Object contains <input name="ObjectContains" value="@q.ObjectContains" placeholder="any part of the path" maxlength="400" /></label>
-        <label>Client IP <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
-        <label>Record id <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
-    </div>
-    <div class="row">
-        <label>Field (any value in the record, at any depth)
-            <input name="Field" value="@q.Field" list="fields" placeholder="AppAccessContext.ClientAppName" maxlength="1200" autocomplete="off" />
-        </label>
-        <datalist id="fields">
-            @foreach (var f in Model.Fields.Select(f => f.Element).Distinct(StringComparer.Ordinal).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-            {
-                <option value="@f"></option>
-            }
-        </datalist>
-        <label>has the value <input name="FieldValue" value="@q.FieldValue" placeholder="exact, or Mozilla*" maxlength="400" /></label>
         <span class="actions">
             <button type="submit">Search</button>
-            <a asp-page="/Index">Clear</a>
+            <a asp-page="/Index">Start again</a>
         </span>
     </div>
-    <p class="hint">A value matches exactly; end it with * to match what starts with it. "Object contains" reads every record the other filters leave, so pair it with a short date range or another filter. So does a field: every element of a record's JSON can be searched by name, in one source at a time.</p>
 </form>
+
+@if (Model.Saved.Count > 0)
+{
+    <section class="saved" aria-label="Your saved searches">
+        <h2>Your saved searches</h2>
+        <ul>
+            @foreach (var s in Model.Saved)
+            {
+                <li>
+                    <a href="/@s.Query">@s.Name</a>
+                    <form method="post" asp-page-handler="DeleteSaved" class="inline-form">
+                        <input type="hidden" name="id" value="@s.SavedSearchId" />
+                        <button type="submit" class="link">delete</button>
+                    </form>
+                </li>
+            }
+        </ul>
+    </section>
+}
 
 @if (Model.Error is not null)
 {
     <p class="error" role="alert">@Model.Error</p>
 }
 
-@if (Model.Result is { } r)
+@if (Model.Result is { } res)
 {
-    var last = Math.Max(1, (int)Math.Ceiling(Math.Min(r.Matches, r.CountCap) / (double)SearchService.PageSize));
+    var last = Math.Max(1, (int)Math.Ceiling(Math.Min(res.Matches, res.CountCap) / (double)SearchService.PageSize));
     <div class="resultbar">
-        <strong>@(r.CountCapped ? $"More than {r.CountCap:N0}" : r.Matches.ToString("N0")) record@(r.Matches == 1 ? "" : "s")</strong>
-        <span>@Model.Zone.Show(r.FromUtc) to @Model.Zone.Show(r.ToUtc) (@Model.Zone.Name)</span>
-        @if (r.Matches > 0)
+        <strong>@(res.CountCapped ? $"More than {res.CountCap:N0}" : res.Matches.ToString("N0")) record@(res.Matches == 1 ? "" : "s")</strong>
+        <span>@Model.Zone.Show(res.FromUtc) to @Model.Zone.Show(res.ToUtc) (@Model.Zone.Name)</span>
+        @if (res.Matches > 0)
         {
             <span class="export">
                 Export CSV:
-                <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route()">fields</a> ·
-                <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route(raw: true)">fields and raw JSON</a>
+                <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route()">summary and fields</a> ·
+                <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route(raw: true)">with raw JSON</a>
                 <span class="hint">(up to @Model.MaxExport.ToString("N0") rows; @Model.MaxExportRaw.ToString("N0") with raw JSON)</span>
             </span>
         }
     </div>
-    @if (r.Matches == 0)
+    <form method="post" asp-page-handler="Save" class="inline save">
+        <input type="hidden" name="query" value="@IndexModel.QueryOf(q)" />
+        <label>Save this search as <input name="name" maxlength="100" required /></label>
+        <button type="submit">Save</button>
+    </form>
+
+    @if (res.Matches == 0)
     {
-        <p class="empty">No record matches. Widen the dates, or check that the source has loaded that far (Admin &gt; Health).</p>
+        <p class="empty">No record matches. Widen the time range, remove a filter, or check that the service has loaded that far (Admin &gt; Health).</p>
     }
     else
     {
-        <div class="tablewrap">
-            <table>
-                <thead>
-                    <tr>
-                        <th scope="col">Time (@Model.Zone.Name)</th>
-                        <th scope="col">Source</th>
-                        <th scope="col">Operation</th>
-                        <th scope="col">User</th>
-                        <th scope="col">Item</th>
-                        <th scope="col">Site, workspace or environment</th>
-                        <th scope="col">Client IP</th>
-                        <th scope="col"><span class="sr">Open</span></th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var row in r.Rows)
-                    {
-                        <tr>
-                            <td class="nowrap">@Model.Zone.Show(row.CreatedUtc)</td>
-                            <td>@row.SourceKey</td>
-                            <td>@row.Operation</td>
-                            <td>@row.UserId</td>
-                            <td class="wrap" title="@row.ObjectId">@(row.ItemName ?? row.ObjectId)</td>
-                            <td class="wrap">@row.Location</td>
-                            <td>@row.ClientIp</td>
-                            <td><a asp-page="/Record" asp-route-id="@row.RecordId">Open</a></td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
+        <div class="results">
+            <aside class="facets" aria-label="Narrow the results">
+                <h2>Narrow to</h2>
+                @if (res.FacetsSampled)
+                {
+                    <p class="hint">Counted over the latest @res.Facets[0].Sampled.ToString("N0") matches.</p>
+                }
+                @{
+                    var acts = facets.Where(f => f.Dimension == "Interaction").ToList();
+                    var kinds = acts.GroupBy(f => (f.SourceKey, Kind: cat.CategoryOf(f.SourceKey, f.Value))).OrderByDescending(g => g.Sum(f => f.Records)).ToList();
+                }
+                @if (q.Category is null && kinds.Count > 1)
+                {
+                    <h3>Kind of activity</h3>
+                    <ul>
+                        @foreach (var g in kinds.Take(12))
+                        {
+                            var code = g.Key.SourceKey + "|" + (g.Key.Kind == Catalog.OtherCategory ? Catalog.OtherCategoryCode : g.Key.Kind);
+                            <li><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => { c.Source = g.Key.SourceKey; c.Kind = code; c.Ops = []; }))">@g.Key.Kind</a> <span class="muted">@Model.SourceName(g.Key.SourceKey)</span> <span class="count">@g.Sum(f => f.Records).ToString("N0")</span></li>
+                        }
+                    </ul>
+                }
+                @if (acts.Count > 0)
+                {
+                    <h3>Activity</h3>
+                    <ul>
+                        @foreach (var f in acts.Take(15))
+                        {
+                            <li><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => { c.Source = f.SourceKey; c.Ops = [f.Value]; c.Operation = null; }))" title="@f.Value">@cat.NameOf(f.SourceKey, f.Value)</a> <span class="count">@f.Records.ToString("N0")</span></li>
+                        }
+                    </ul>
+                }
+                @{ var people = facets.Where(f => f.Dimension == "Person").ToList(); }
+                @if (people.Count > 1)
+                {
+                    <h3>Person</h3>
+                    <ul>
+                        @foreach (var f in people)
+                        {
+                            <li><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.User = f.Value))">@f.Value</a> <span class="count">@f.Records.ToString("N0")</span></li>
+                        }
+                    </ul>
+                }
+                @{ var places = facets.Where(f => f.Dimension == "Location").ToList(); }
+                @if (places.Count > 1)
+                {
+                    <h3>Site, workspace or environment</h3>
+                    <ul>
+                        @foreach (var f in places)
+                        {
+                            <li class="wrap"><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.Location = f.Value))">@f.Value</a> <span class="count">@f.Records.ToString("N0")</span></li>
+                        }
+                    </ul>
+                }
+            </aside>
+            <ol class="sentences">
+                @foreach (var row in res.Rows)
+                {
+                    <li>
+                        <div class="when nowrap">@Model.Zone.Show(row.CreatedUtc)</div>
+                        <div class="what">
+                            <span class="tag" title="Purview calls this @row.Operation">@cat.NameOf(row.SourceKey, row.Operation)</span>
+                            <span class="sentence">@cat.Sentence(row)</span>
+                            <div class="meta">
+                                @Model.SourceName(row.SourceKey)
+                                @if (row.UserId is not null) { <text> · </text><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.User = row.UserId))" title="Only this person">only this person</a> }
+                                @if (row.ClientIp is not null) { <text> · from </text>@row.ClientIp }
+                                @if (row.ResultStatus is not null && row.ResultStatus != "Succeeded") { <text> · </text><span class="bad">@cat.ValueOf(row.SourceKey, "ResultStatus", row.ResultStatus)</span> }
+                                · <a asp-page="/Record" asp-route-id="@row.RecordId">details</a>
+                            </div>
+                        </div>
+                    </li>
+                }
+            </ol>
         </div>
         <nav class="pager" aria-label="Pages">
             @if (Model.P > 1)
             {
                 <a asp-page="/Index" asp-all-route-data="Model.Route(Model.P - 1)">Previous</a>
             }
-            <span>Page @Model.P of @last@(r.CountCapped ? "+" : "")</span>
-            @if (r.Rows.Count == SearchService.PageSize && (Model.P < last || r.CountCapped))
+            <span>Page @Model.P of @last@(res.CountCapped ? "+" : "")</span>
+            @if (res.Rows.Count == SearchService.PageSize && (Model.P < last || res.CountCapped))
             {
                 <a asp-page="/Index" asp-all-route-data="Model.Route(Model.P + 1)">Next</a>
             }

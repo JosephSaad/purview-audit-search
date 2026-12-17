@@ -32,6 +32,9 @@ public sealed record ShredTableRow(string SourceKey, string Element, string? Tab
 public sealed record PurgeRow(int PurgeId, DateTime StartedUtc, DateTime? EndedUtc, DateTime CutoffUtc, int RetentionDays, bool WhatIf, long? RecordsDeleted);
 public sealed record ExclusionRow(string SourceKey, int LoadId, string Reason, long Records);
 public sealed record LogRow(long LogId, DateTime AtUtc, string UserName, string Action, string Path, string? Detail, int? Records, string? ClientIp);
+public sealed record SavedSearchRow(int SavedSearchId, string Name, string Query, DateTime CreatedUtc);
+public sealed record OperationHeld(string SourceKey, string Operation, long Records, DateTime FirstDay, DateTime LastDay);
+public sealed record FilterAdminRow(int FilterId, string SourceKey, string Category, string Label, string Element, string Match, int SortOrder, bool Confirmed, bool Edited, bool Hidden);
 public sealed record PendingLoad(int LoadId, string SourceKey, DateTime RangeStartUtc, DateTime RangeEndUtc, DateTime StartedUtc, DateTime? DownloadedUtc);
 
 /// <summary>What the Admin pages read and change. Every change is written to the access log by the page that makes it.</summary>
@@ -152,6 +155,74 @@ public sealed class AdminData(Db db)
         OFFSET @skip ROWS FETCH NEXT @size ROWS ONLY
         OPTION (RECOMPILE)
         """, new { user, action, skip = (Math.Clamp(page, 1, 100000) - 1) * size, size });
+
+    public async Task<(int MaxColumns, int MaxTables)> ShredLimitsAsync() =>
+        (await db.QueryAsync<(int, int)>("SELECT MaxColumns, MaxTables FROM audit.ShredLimits()")).FirstOrDefault((400, 50));
+
+    /* ---- Saved searches: each person's own, by SID ------------------------- */
+
+    public Task<List<SavedSearchRow>> SavedSearchesAsync(string sid) => db.QueryAsync<SavedSearchRow>(
+        "SELECT SavedSearchId, Name, Query, CreatedUtc FROM app.SavedSearch WHERE OwnerSid = @sid ORDER BY Name", new { sid });
+
+    /// <summary>Saves under the name, replacing a search of this person's with the same name.</summary>
+    public Task SaveSearchAsync(string sid, string name, string query) => db.ExecuteAsync("""
+        MERGE app.SavedSearch WITH (HOLDLOCK) AS t
+        USING (SELECT @sid AS OwnerSid, @name AS Name) AS s ON t.OwnerSid = s.OwnerSid AND t.Name = s.Name
+        WHEN MATCHED THEN UPDATE SET Query = @query, CreatedUtc = SYSUTCDATETIME()
+        WHEN NOT MATCHED THEN INSERT (OwnerSid, Name, Query) VALUES (@sid, @name, @query);
+        """, new { sid, name, query });
+
+    /// <summary>Deletes one of this person's saved searches; another person's id deletes nothing.</summary>
+    public Task DeleteSavedSearchAsync(string sid, int id) =>
+        db.ExecuteAsync("DELETE FROM app.SavedSearch WHERE SavedSearchId = @id AND OwnerSid = @sid", new { id, sid });
+
+    /* ---- The catalog: an admin's change is marked Edited, so a re-run of the installer keeps it ---- */
+
+    public Task<List<OperationHeld>> OperationsHeldAsync() =>
+        db.QueryAsync<OperationHeld>("EXEC app.usp_ListOperations");
+
+    public Task<List<FilterAdminRow>> FiltersAdminAsync() => db.QueryAsync<FilterAdminRow>(
+        "SELECT FilterId, SourceKey, Category, Label, Element, Match, SortOrder, Confirmed, Edited, Hidden FROM app.InteractionFilter ORDER BY SourceKey, Category, SortOrder, Label");
+
+    /// <summary>Names an operation, or renames it: its kind, its name, its sentence.</summary>
+    public Task SetInteractionAsync(string source, string operation, string category, string name, string? sentence, string by) => db.ExecuteAsync("""
+        MERGE app.Interaction WITH (HOLDLOCK) AS t
+        USING (SELECT @source AS SourceKey, @operation AS Operation) AS s ON t.SourceKey = s.SourceKey AND t.Operation = s.Operation
+        WHEN MATCHED THEN UPDATE SET Category = @category, Name = @name, Sentence = @sentence, Confirmed = 1, Edited = 1,
+                                     UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by
+        WHEN NOT MATCHED THEN INSERT (SourceKey, Operation, Category, Name, Sentence, Confirmed, Edited, UpdatedBy)
+                              VALUES (@source, @operation, @category, @name, @sentence, 1, 1, @by);
+        """, new { source, operation, category, name, sentence, by });
+
+    /// <summary>Adds a filter to a kind's list, or changes the one with that label.</summary>
+    public Task AddFilterAsync(string source, string category, string label, string element, string match, int sortOrder) => db.ExecuteAsync("""
+        IF NOT EXISTS (SELECT 1 FROM app.InteractionFilter WITH (UPDLOCK, HOLDLOCK) WHERE SourceKey = @source AND Category = @category AND Label = @label)
+            INSERT INTO app.InteractionFilter (SourceKey, Category, Label, Element, Match, SortOrder, Confirmed, Edited)
+            VALUES (@source, @category, @label, @element, @match, @sortOrder, 1, 1);
+        ELSE
+            UPDATE app.InteractionFilter SET Element = @element, Match = @match, SortOrder = @sortOrder, Edited = 1, Hidden = 0, Confirmed = 1
+            WHERE SourceKey = @source AND Category = @category AND Label = @label;
+        """, new { source, category, label, element, match, sortOrder });
+
+    /// <summary>Takes a filter off the form, or puts it back. Kept as a row, so a re-run of the installer does not restore it.</summary>
+    public Task SetFilterHiddenAsync(int id, bool hidden) =>
+        db.ExecuteAsync("UPDATE app.InteractionFilter SET Hidden = @hidden, Edited = 1 WHERE FilterId = @id", new { id, hidden });
+
+    public Task SetLabelAsync(string source, string element, string label) => db.ExecuteAsync("""
+        MERGE app.FieldLabel WITH (HOLDLOCK) AS t
+        USING (SELECT @source AS SourceKey, CAST(HASHBYTES('SHA2_256', CAST(@element AS NVARCHAR(1200)) COLLATE Latin1_General_100_BIN2) AS BINARY(32)) AS ElementHash) AS s
+            ON t.SourceKey = s.SourceKey AND t.ElementHash = s.ElementHash
+        WHEN MATCHED THEN UPDATE SET Label = @label, Edited = 1
+        WHEN NOT MATCHED THEN INSERT (SourceKey, Element, Label, Edited) VALUES (@source, @element, @label, 1);
+        """, new { source, element, label });
+
+    public Task SetValueLabelAsync(string source, string element, string value, string label) => db.ExecuteAsync("""
+        MERGE app.ValueLabel WITH (HOLDLOCK) AS t
+        USING (SELECT @source AS SourceKey, CAST(HASHBYTES('SHA2_256', CAST(@element AS NVARCHAR(1200)) COLLATE Latin1_General_100_BIN2) AS BINARY(32)) AS ElementHash, @value AS Value) AS s
+            ON t.SourceKey = s.SourceKey AND t.ElementHash = s.ElementHash AND t.Value = s.Value COLLATE Latin1_General_100_BIN2
+        WHEN MATCHED THEN UPDATE SET Label = @label, Edited = 1
+        WHEN NOT MATCHED THEN INSERT (SourceKey, Element, Value, Label, Edited) VALUES (@source, @element, @value, @label, 1);
+        """, new { source, element, value, label });
 
     async Task<T?> Single<T>(string sql, object? args) => (await db.QueryAsync<T>(sql, args)).FirstOrDefault();
 

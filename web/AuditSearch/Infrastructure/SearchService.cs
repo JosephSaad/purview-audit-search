@@ -8,22 +8,55 @@ using Microsoft.Extensions.Options;
 
 namespace AuditSearch.Infrastructure;
 
+/// <summary>One refine row: a value of the record, an operator, and what to compare with.</summary>
+public sealed class FilterInput
+{
+    public string? Field { get; set; }
+    public string? Op { get; set; }
+    public string? Value { get; set; }
+}
+
 /// <summary>What a search asks for. Dates are local times in the reporting zone, as the form shows them.</summary>
 public sealed class SearchCriteria
 {
+    public const int MaxFilters = 10;
+    public const int MaxOperations = 60;
+
+    /// <summary>The quick ranges the form offers, and how far back each reaches.</summary>
+    public static readonly (string Code, string Text, TimeSpan Span)[] Ranges =
+    [
+        ("1h", "Last hour", TimeSpan.FromHours(1)),
+        ("24h", "Last 24 hours", TimeSpan.FromHours(24)),
+        ("7d", "Last 7 days", TimeSpan.FromDays(7)),
+        ("30d", "Last 30 days", TimeSpan.FromDays(30)),
+        ("90d", "Last 90 days", TimeSpan.FromDays(90)),
+        ("180d", "Last 180 days", TimeSpan.FromDays(180)),
+    ];
+
     public DateTime? From { get; set; }
     public DateTime? To { get; set; }
+    /// <summary>A quick range (24h, 7d...): From and To are then worked out from now. Empty or "custom" uses From and To.</summary>
+    public string? Range { get; set; }
     public string? Source { get; set; }
+    /// <summary>A kind of interaction, as the form's list sends it: "SharePoint|Sharing and access", or "~other".</summary>
+    public string? Kind { get; set; }
+    /// <summary>One operation, exact or ending in * (the field people type).</summary>
     public string? Operation { get; set; }
+    /// <summary>Interactions ticked: exact operations.</summary>
+    public List<string> Ops { get; set; } = [];
     public string? User { get; set; }
     public string? Item { get; set; }
     public string? Location { get; set; }
     public string? ObjectContains { get; set; }
     public string? ClientIp { get; set; }
     public string? RecordId { get; set; }
-    /// <summary>One element of the record's JSON, by its name as the JSON writes it, and the value it must have. Needs Source.</summary>
+    public List<FilterInput> F { get; set; } = [];
+    /// <summary>The single field filter of earlier links: kept so a saved link still works, read as one refine row.</summary>
     public string? Field { get; set; }
     public string? FieldValue { get; set; }
+
+    /// <summary>The category the Kind names, or null. "~other" is every operation the catalog does not list.</summary>
+    public string? Category => Kind is null ? null : Kind.Contains('|') ? Kind[(Kind.IndexOf('|') + 1)..] : Kind;
 
     static string? Clean(string? s, int max)
     {
@@ -32,39 +65,91 @@ public sealed class SearchCriteria
         return s.Length <= max ? s : s[..max];
     }
 
-    /// <summary>Trimmed, blanks to null, each value cut to its parameter's width.</summary>
-    public SearchCriteria Normalized() => new()
+    /// <summary>Trimmed, blanks to null, each value cut to its parameter's width; empty refine rows dropped; Kind's source made Source.</summary>
+    public SearchCriteria Normalized()
     {
-        From = From, To = To,
-        Source = Clean(Source, 32), Operation = Clean(Operation, 128), User = Clean(User, 512), Item = Clean(Item, 400),
-        Location = Clean(Location, 1000), ObjectContains = Clean(ObjectContains, 400), ClientIp = Clean(ClientIp, 128),
-        RecordId = Clean(RecordId, 64), Field = Clean(Field, 1200), FieldValue = Clean(FieldValue, 400),
-    };
+        var kind = Clean(Kind, 140);
+        var source = Clean(Source, 32);
+        if (kind is not null && kind.Contains('|'))
+        {
+            var ks = kind[..kind.IndexOf('|')];
+            if (ks.Length > 0) source ??= ks;
+            if (!string.Equals(ks, source, StringComparison.Ordinal)) kind = null;   // a kind of another source than the one chosen
+        }
+        var filters = F.Select(f => new FilterInput { Field = Clean(f.Field, 1200), Op = Clean(f.Op, 16)?.ToLowerInvariant(), Value = Clean(f.Value, 400) })
+                       .Where(f => f.Field is not null)
+                       .ToList();
+        var field = Clean(Field, 1200);
+        var fieldValue = Clean(FieldValue, 400);
+        if (field is not null && fieldValue is not null)
+            filters.Insert(0, fieldValue.EndsWith('*')
+                ? new FilterInput { Field = field, Op = "starts", Value = fieldValue.TrimEnd('*') }
+                : new FilterInput { Field = field, Op = "is", Value = fieldValue });
+        return new()
+        {
+            From = From, To = To, Range = Clean(Range, 8), Source = source, Kind = kind,
+            Operation = Clean(Operation, 128),
+            Ops = Ops.Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.Ordinal).Take(MaxOperations + 1).ToList(),
+            User = Clean(User, 512), Item = Clean(Item, 400), Location = Clean(Location, 1000), ObjectContains = Clean(ObjectContains, 400),
+            ClientIp = Clean(ClientIp, 128), RecordId = Clean(RecordId, 64), F = filters,
+        };
+    }
+
+    /// <summary>The refine rows as the search procedure takes them: a JSON list of {field, op, value}; null for none.</summary>
+    public string? FiltersJson() => F.Count == 0 ? null
+        : JsonSerializer.Serialize(F.Select(f => new Dictionary<string, string?> { ["field"] = f.Field, ["op"] = f.Op, ["value"] = f.Value }));
 
     /// <summary>The filters as one line of JSON, for the access log: what was searched for, not what was found.</summary>
     public string Describe(DateTime fromUtc, DateTime toUtc)
     {
-        var d = new Dictionary<string, string> { ["fromUtc"] = fromUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), ["toUtc"] = toUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) };
+        var d = new Dictionary<string, object> { ["fromUtc"] = fromUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), ["toUtc"] = toUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) };
         void Add(string k, string? v) { if (v is not null) d[k] = v; }
-        Add("source", Source); Add("operation", Operation); Add("user", User); Add("item", Item); Add("location", Location);
+        Add("source", Source); Add("category", Category); Add("operation", Operation); Add("user", User); Add("item", Item); Add("location", Location);
         Add("objectContains", ObjectContains); Add("clientIp", ClientIp); Add("recordId", RecordId);
-        Add("field", Field); Add("fieldValue", FieldValue);
+        if (Ops.Count > 0) d["operations"] = Ops;
+        if (F.Count > 0) d["filters"] = F.Select(f => $"{f.Field} {f.Op} {f.Value}".TrimEnd()).ToList();
         return JsonSerializer.Serialize(d);
     }
 
-    /// <summary>The query string that repeats this search, for paging and export links.</summary>
+    /// <summary>The query string that repeats this search, for paging, export and saved-search links.</summary>
     public Dictionary<string, string> RouteValues()
     {
         var d = new Dictionary<string, string> { ["run"] = "1" };
         void Add(string k, string? v) { if (!string.IsNullOrWhiteSpace(v)) d[k] = v.Trim(); }
-        if (From is { } f) d["From"] = f.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
-        if (To is { } t) d["To"] = t.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
-        Add("Source", Source); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location);
+        if (!string.IsNullOrEmpty(Range) && Range != "custom") d["Range"] = Range;
+        else
+        {
+            if (From is { } f) d["From"] = f.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
+            if (To is { } t) d["To"] = t.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
+        }
+        Add("Source", Source); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location);
         Add("ObjectContains", ObjectContains); Add("ClientIp", ClientIp); Add("RecordId", RecordId);
-        Add("Field", Field); Add("FieldValue", FieldValue);
+        for (var i = 0; i < Ops.Count; i++) d[$"Ops[{i}]"] = Ops[i];
+        for (var i = 0; i < F.Count; i++)
+        {
+            d[$"F[{i}].Field"] = F[i].Field ?? "";
+            Add($"F[{i}].Op", F[i].Op);
+            Add($"F[{i}].Value", F[i].Value);
+        }
         return d;
     }
+
+    /// <summary>A copy of these criteria with one change, for the links that narrow a search.</summary>
+    public SearchCriteria With(Action<SearchCriteria> change)
+    {
+        var c = new SearchCriteria
+        {
+            From = From, To = To, Range = Range, Source = Source, Kind = Kind, Operation = Operation, Ops = [.. Ops],
+            User = User, Item = Item, Location = Location, ObjectContains = ObjectContains, ClientIp = ClientIp, RecordId = RecordId,
+            F = F.Select(f => new FilterInput { Field = f.Field, Op = f.Op, Value = f.Value }).ToList(),
+        };
+        change(c);
+        return c;
+    }
 }
+
+/// <summary>A count of the latest matches by interaction, person or location.</summary>
+public sealed record FacetRow(string Dimension, string? SourceKey, string Value, int Records, int Sampled, int FacetCap);
 
 public sealed class AuditRow
 {
@@ -107,11 +192,17 @@ public sealed class AuditRecordDetail
     public DateTime LoadedUtc { get; set; }
 }
 
-public sealed record SearchResult(List<AuditRow> Rows, int Matches, int CountCap, DateTime FromUtc, DateTime ToUtc)
+public sealed record SearchResult(List<AuditRow> Rows, int Matches, int CountCap, DateTime FromUtc, DateTime ToUtc, List<FacetRow> Facets)
 {
+    /// <summary>The facets counted fewer records than match: they describe the latest FacetCap, not all.</summary>
+    public bool FacetsSampled => Facets.Count > 0 && Facets[0].Sampled >= Facets[0].FacetCap && Matches > Facets[0].Sampled;
+
     /// <summary>The count stopped at the cap: there are more matches than were counted.</summary>
     public bool CountCapped => Matches > CountCap;
 }
+
+/// <summary>The procedure refused the filters as malformed (50140): the page shows why.</summary>
+public sealed class SearchRefusedException(string message) : Exception(message);
 
 /// <summary>The search took longer than it is allowed: the page says how to narrow it.</summary>
 public sealed class SearchTimeoutException(int seconds) : Exception($"The search ran longer than {seconds} seconds.")
@@ -128,24 +219,27 @@ public sealed class SearchService(Db db, IOptions<AppOptions> options)
 {
     public const int PageSize = 50;
 
-    public async Task<SearchResult> SearchAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw)
+    /// <param name="criteria">Normalized criteria (SearchCriteria.Normalized).</param>
+    public async Task<SearchResult> SearchAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
     {
-        var c = criteria.Normalized();
+        var c = criteria;
         var timeout = Math.Clamp(options.Value.SearchTimeoutSeconds, 5, 600);
-        if (includeRaw || pageSize > PageSize) timeout *= 5;   // an export reads far more than a page
+        if (pageSize > PageSize) timeout *= 5;   // an export reads far more than a page
         var args = new DynamicParameters();
         args.Add("FromUtc", fromUtc, DbType.DateTime2);
         args.Add("ToUtc", toUtc, DbType.DateTime2);
         args.Add("SourceKey", c.Source, DbType.AnsiString, size: 32);
         args.Add("Operation", c.Operation);
+        args.Add("Category", c.Category);
+        args.Add("Operations", c.Ops.Count == 0 ? null : string.Join(',', c.Ops));
+        args.Add("Filters", c.FiltersJson());
+        args.Add("WithFacets", withFacets);
         args.Add("UserId", c.User);
         args.Add("ItemName", c.Item);
         args.Add("Location", c.Location);
         args.Add("ObjectContains", c.ObjectContains);
         args.Add("ClientIp", c.ClientIp);
         args.Add("RecordId", c.RecordId, DbType.AnsiString, size: 64);
-        args.Add("Field", c.Field);
-        args.Add("FieldValue", c.FieldValue);
         args.Add("Page", Math.Clamp(page, 1, 100000));
         args.Add("PageSize", pageSize);
         args.Add("IncludeRaw", includeRaw);
@@ -155,11 +249,16 @@ public sealed class SearchService(Db db, IOptions<AppOptions> options)
             await using var grid = await conn.QueryMultipleAsync(new CommandDefinition("app.usp_SearchAuditRecords", args, commandType: CommandType.StoredProcedure, commandTimeout: timeout));
             var rows = (await grid.ReadAsync<AuditRow>()).AsList();
             var (matches, cap, f, t) = await grid.ReadSingleAsync<(int, int, DateTime, DateTime)>();
-            return new SearchResult(rows, matches, cap, f, t);
+            var facets = withFacets ? (await grid.ReadAsync<FacetRow>()).AsList() : [];
+            return new SearchResult(rows, matches, cap, f, t, facets);
         }
         catch (SqlException ex) when (ex.Number == -2)
         {
             throw new SearchTimeoutException(timeout);
+        }
+        catch (SqlException ex) when (ex.Number == 50140)
+        {
+            throw new SearchRefusedException(ex.Message);
         }
     }
 

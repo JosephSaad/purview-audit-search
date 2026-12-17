@@ -9,10 +9,11 @@
     server's version and collation, on any SQL Server 2017 or later you can create a database on. It creates a database named AuditSearchTest_<random>, and drops it at the end unless
     -Keep is given. It touches nothing else and calls nothing outside the server.
 
-    It checks: no record stored twice; OneDrive and the excluded accounts left out and counted; every JSON element
-    a column of shred.SharePoint; a new element in a later load added as a column; an element that is an object
-    stored as JSON, and as text when a later record has it as a plain value; the search by a shredded field; the
-    purge of records and their shredded rows; and that the installer runs twice.
+    It checks: no record stored twice; OneDrive and the excluded accounts left out and counted; every value a
+    column, at any depth, and every list a table; a new element in a later load added as a column; the search by
+    each refine operator, by a paired value, by kind, by activity, with facets; the catalog kept across a re-run;
+    the purge of records and their shredded rows; the upgrade from the first shape; the column limit; and that
+    the installer runs twice.
 
 .EXAMPLE
     ./tests/Test-SqlIntegration.ps1 -SqlServer localhost -TrustServerCertificate
@@ -80,8 +81,8 @@ try {
     $sp = '"Workload":"SharePoint","SiteUrl":"https://contoso.sharepoint.com/sites/a","ClientIP":"10.0.0.1"'
     # r1 carries lists: of objects (one with an object inside), of plain values, and of lists.
     $r1 = '{' + $sp + ',"UserId":"avery@contoso.com","SourceFileName":"Budget.xlsx","ExtendedProperties":[{"Name":"A","Value":"1"},{"Name":"B","Value":"2","Extra":{"X":"y"}}],"Tags":["t1","t2"],"Matrix":[[1,2],[3]]}'
-    # r4 carries an object with an object inside.
-    $r4 = '{' + $sp + ',"UserId":"casey@contoso.com","AppAccessContext":{"AADSessionId":"abc","Client":{"Name":"Edge"}},"Custom Field":"it''s"}'
+    # r4 carries an object with an object inside, and a list of name and value pairs.
+    $r4 = '{' + $sp + ',"UserId":"casey@contoso.com","AppAccessContext":{"AADSessionId":"abc","Client":{"Name":"Edge"}},"Custom Field":"it''s","PropertyCollection":[{"Name":"app.name","Value":"Expenses"},{"Name":"other","Value":"x"}]}'
     Add-TestLoad -Start $t0 -End $t0.AddHours(1) -Records @(
         @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
         @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
@@ -121,7 +122,7 @@ try {
     # ---- Load 2: a record again, and a record with an element never seen ------------------------------
     Add-TestLoad -Start $t0.AddHours(1) -End $t0.AddHours(2) -Records @(
         @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
-        @{ Id = 'r5'; Operation = 'FileAccessed'; User = 'drew@contoso.com';  Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"drew@contoso.com`",`"BrandNewElement`":42,`"AppAccessContext`":`"plain`",`"workload`":`"lower`"}" }
+        @{ Id = 'r5'; Operation = 'FileAccessed'; User = 'drew@contoso.com';  Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"drew@contoso.com`",`"BrandNewElement`":42,`"When`":`"2026-01-02T03:04:05Z`",`"AppAccessContext`":`"plain`",`"workload`":`"lower`"}" }
     )
     Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
 
@@ -132,32 +133,98 @@ try {
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT BrandNewElement FROM shred.SharePoint WHERE RecordId = 'r5'") -eq '42') 'holding the new record''s value, a number as its text'
     Check ((Invoke-TestSql -Scalar -Sql "SELECT BrandNewElement FROM shred.SharePoint WHERE RecordId = 'r1'") -is [DBNull]) 'and NULL for the records before it'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext FROM shred.SharePoint WHERE RecordId = 'r5'") -eq 'plain') 'a path seen as an object and as a plain value gets a column for the plain value'
-    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT ColumnName FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND JsonKey = N'workload'") -eq 'workload_2') 'an element differing only by case gets its own column (workload_2)'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT ColumnName FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND Element = N'workload'") -eq 'workload_2') 'an element differing only by case gets its own column (workload_2)'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT workload_2 FROM shred.SharePoint WHERE RecordId = 'r5'") -eq 'lower') 'holding its own value'
 
     # ---- Search -----------------------------------------------------------------------------------
     $search = {
         param([hashtable] $P)
-        $all = @{ '@f' = $t0.AddDays(-1); '@t' = $now; '@src' = $null; '@item' = $null; '@field' = $null; '@value' = $null }
+        $all = @{ '@f' = $t0.AddDays(-1); '@t' = $now; '@src' = $null; '@item' = $null; '@flt' = $null; '@cat' = $null; '@ops' = $null }
         foreach ($k in $P.Keys) { $all[$k] = $P[$k] }
-        @(Invoke-TestSql -Parameters $all -Sql 'EXEC app.usp_SearchAuditRecords @FromUtc = @f, @ToUtc = @t, @SourceKey = @src, @ItemName = @item, @Field = @field, @FieldValue = @value;')
+        @(Invoke-TestSql -Parameters $all -Sql 'EXEC app.usp_SearchAuditRecords @FromUtc = @f, @ToUtc = @t, @SourceKey = @src, @ItemName = @item, @Filters = @flt, @Category = @cat, @Operations = @ops;')
     }
+    # One refine row, or several: field, op, value.
+    function Filters([object[]] $Rows) { ConvertTo-Json -Compress -InputObject @($Rows | ForEach-Object { @{ field = $_[0]; op = $_[1]; value = $_[2] } }) }
+    function Ids($Rows) { (@($Rows | ForEach-Object { [string] $_.RecordId }) | Sort-Object) -join ',' }
+
     $hit = & $search @{ '@item' = 'Budg*' }
-    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r1') 'a search by the start of the item name finds the record'
-    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'BrandNewElement'; '@value' = '42' }
-    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r5') 'a search by a shredded field finds the record'
-    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'Custom Field'; '@value' = 'it*' }
-    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r4') 'by the start of its value too'
-    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'AppAccessContext.Client.Name'; '@value' = 'Ed*' }
-    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r4') 'by a value two objects down'
-    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'ExtendedProperties[].Name'; '@value' = 'B' }
-    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r1') 'by a value in any item of a list'
-    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'Tags[]'; '@value' = 't2' }
-    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r1') 'by an item of a list of plain values'
-    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'NoSuchElement'; '@value' = 'x' }
+    Check ((Ids $hit) -eq 'r1') 'a search by the start of the item name finds the record'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('BrandNewElement', 'is', '42'))) }
+    Check ((Ids $hit) -eq 'r5') 'refine: is, on a shredded value'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('SourceFileName', 'isnot', 'Budget.xlsx'))) }
+    Check ((Ids $hit) -eq 'r4,r5') 'refine: is not, records without the value included'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('Custom Field', 'starts', 'it'))) }
+    Check ((Ids $hit) -eq 'r4') 'refine: starts with'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('SiteUrl', 'contains', 'sites/a'))) }
+    Check ((Ids $hit) -eq 'r1,r4,r5') 'refine: contains'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('Custom Field', 'contains', '%'))) }
+    Check ($hit.Count -eq 0) 'refine: contains takes % as itself, not as a wildcard'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('AppAccessContext.Client.Name', 'has', $null))) }
+    Check ((Ids $hit) -eq 'r4') 'refine: has any value, two objects down'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('SourceFileName', 'empty', $null))) }
+    Check ((Ids $hit) -eq 'r4,r5') 'refine: is empty'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('BrandNewElement', 'gt', '41.5'))) }
+    $miss = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('BrandNewElement', 'lt', '41.5'))) }
+    Check ((Ids $hit) -eq 'r5' -and $miss.Count -eq 0) 'refine: more and less than, as numbers'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('When', 'ge', '2026-01-01'))) }
+    $miss = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('When', 'lt', '2026-01-02T03:04:05Z'))) }
+    Check ((Ids $hit) -eq 'r5' -and $miss.Count -eq 0) 'refine: on or after and before, as dates'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('BrandNewElement', 'gt', 'abc'))) }
+    Check ($hit.Count -eq 0) 'a comparison with neither a number nor a date matches nothing'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(@('SiteUrl', 'contains', 'sites/a'), @('SourceFileName', 'is', 'Budget.xlsx'))) }
+    Check ((Ids $hit) -eq 'r1') 'every refine row must hold'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('ExtendedProperties[].Name', 'is', 'B'))) }
+    Check ((Ids $hit) -eq 'r1') 'a value in any item of a list'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('Tags[]', 'is', 't2'))) }
+    Check ((Ids $hit) -eq 'r1') 'an item of a list of plain values'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('PropertyCollection[Name=app.name].Value', 'is', 'Expenses'))) }
+    $miss = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('PropertyCollection[Name=other].Value', 'is', 'Expenses'))) }
+    Check ((Ids $hit) -eq 'r4' -and $miss.Count -eq 0) 'a paired value: the Value of the item whose Name is given, not of another item'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = (Filters @(, @('NoSuchElement', 'is', 'x'))) }
     Check ($hit.Count -eq 0) 'a field the source does not have matches nothing'
-    $hit = & $search @{ '@src' = 'PowerBI'; '@field' = 'BrandNewElement'; '@value' = '42' }
+    $hit = & $search @{ '@src' = 'PowerBI'; '@flt' = (Filters @(, @('BrandNewElement', 'is', '42'))) }
     Check ($hit.Count -eq 0) 'nor does another source''s field'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@flt' = '[]' }
+    Check ($hit.Count -eq 3) 'an empty list of refine rows refines nothing'
+    foreach ($bad in '{"field":"SiteUrl"}', '[{"field":"SiteUrl","op":"bogus","value":"x"}]', '[{"field":"SiteUrl","op":"is"}]') {
+        $refused = $false
+        try { & $search @{ '@src' = 'SharePoint'; '@flt' = $bad } | Out-Null } catch { $refused = "$_" -match 'Search refused' }
+        Check $refused "malformed refine rows are refused: $bad"
+    }
+
+    # ---- What happened: kinds and activities --------------------------------------------------------------
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM app.Interaction') -ge 200) 'the catalog names the activities'
+    $hit = & $search @{ '@cat' = 'Files and folders' }
+    Check ((Ids $hit) -eq 'r1,r4,r5') 'a kind finds the records of its activities'
+    $hit = & $search @{ '@cat' = 'Sharing and access' }
+    Check ($hit.Count -eq 0) 'and no others'
+    $hit = & $search @{ '@ops' = 'FileDeleted' }
+    $two = & $search @{ '@ops' = 'FileDeleted, FileAccessed' }
+    Check ((Ids $hit) -eq 'r4' -and (Ids $two) -eq 'r1,r4,r5') 'activities ticked find their records'
+    $hit = & $search @{ '@cat' = '~other' }
+    Check ($hit.Count -eq 0) 'nothing is "not named" while the catalog names every operation held'
+    Check ([long] (Invoke-TestSql -Scalar -Sql "SELECT SUM(Records) FROM audit.OperationDaily WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed'") -eq 2) 'the daily counts hold each record added once'
+    $ops = Invoke-TestSql -Sql 'EXEC app.usp_ListOperations;'
+    Check (@($ops | Where-Object { $_.Operation -eq 'FileAccessed' -and [long] $_.Records -eq 2 }).Count -eq 1) 'the activity list reads them'
+
+    # Facets: the third result set, counted over the latest matches.
+    $b = [System.Data.SqlClient.SqlConnectionStringBuilder]::new()
+    $b['Data Source'] = $SqlServer; $b['Initial Catalog'] = $Database; $b['Integrated Security'] = $true; $b['Encrypt'] = $true; $b['TrustServerCertificate'] = [bool] $TrustServerCertificate
+    $c = [System.Data.SqlClient.SqlConnection]::new($b.ConnectionString)
+    try {
+        $c.Open(); $cmd = $c.CreateCommand()
+        $cmd.CommandText = 'EXEC app.usp_SearchAuditRecords @FromUtc = @f, @ToUtc = @t, @WithFacets = 1, @FacetCap = 100;'
+        [void] $cmd.Parameters.AddWithValue('@f', $t0.AddDays(-1)); [void] $cmd.Parameters.AddWithValue('@t', $now)
+        $ds = [System.Data.DataSet]::new(); [void] [System.Data.SqlClient.SqlDataAdapter]::new($cmd).Fill($ds)
+    }
+    finally { $c.Dispose() }
+    $facet = @($ds.Tables[2].Rows)
+    Check ($ds.Tables.Count -eq 3 -and @($facet | Where-Object { $_.Dimension -eq 'Interaction' -and $_.Value -eq 'FileAccessed' -and [int] $_.Records -eq 2 }).Count -eq 1) 'facets count the matches by activity'
+    Check (@($facet | Where-Object { $_.Dimension -eq 'Person' }).Count -eq 3 -and [int] $facet[0].Sampled -eq 3) 'and by person, saying how many they counted'
+
+    Invoke-TestSql -Sql "DELETE FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileDeleted'; UPDATE app.Interaction SET Name = N'Opened (ours)', Edited = 1 WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed';" | Out-Null
+    $hit = & $search @{ '@cat' = '~other' }
+    Check ((Ids $hit) -eq 'r4') 'an operation the catalog does not name is found under "not named"'
 
     # ---- Rebuild ----------------------------------------------------------------------------------
     Invoke-TestSql -Sql 'EXEC audit.usp_RebuildShred @Reset = 1;' | Out-Null
@@ -180,7 +247,7 @@ EXEC (@s);
     Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;' | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'r1'") -eq 0) 'the purge deleted the record past retention'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId = 'r1'") -eq 0) 'and its shredded row'
-    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1'") + [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Matrix_2 WHERE RecordId = 'r1'") -eq 0) 'and the rows of its lists'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1'") + [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Matrix_2 WHERE RecordId = 'r1'") + [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Tags WHERE RecordId = 'r1'") -eq 0) 'and the rows of its lists'
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2) 'and nothing else'
 
     # ---- The source tool ------------------------------------------------------------------------------
@@ -196,6 +263,9 @@ EXEC (@s);
     # ---- Again ------------------------------------------------------------------------------------
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'BrandNewElement'") -eq 1 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2) 'the installer run again keeps the records, the shredded rows and the added columns'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Name FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed'") -eq 'Opened (ours)') 'and keeps an activity an admin renamed'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Name FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileDeleted'") -eq 'Deleted a file') 'and brings back a shipped one that went missing'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.check_constraints WHERE name = N'CK_Source_Key'") -eq 1) 'a source key that cannot name a table is refused by the database too'
 
     # ---- Upgrade from the first shape (top-level elements only) -----------------------------------------
     Invoke-TestSql -Sql @'
@@ -212,6 +282,18 @@ CREATE TABLE shred.SharePoint (CreatedUtc DATETIME2(7) NOT NULL, RecordId VARCHA
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.PipelineSetting WHERE Name = N'ShredRebuildPending'") -eq 0) 'and clears its mark, so the next run does not rebuild'
     Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
     Check ($true) 'a merge with nothing waiting says so and does nothing'
+
+    # ---- Past the column limit ------------------------------------------------------------------------
+    $cols = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.ShredField AS f JOIN audit.ShredTable AS t ON t.TableId = f.TableId WHERE t.TableName = N'SharePoint' AND f.Status = 'Column'")
+    Invoke-TestSql -Sql "INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'MaxShredColumns', @n);" -Parameters @{ '@n' = [string] $cols } | Out-Null
+    Add-TestLoad -Start $t0.AddHours(2) -End $t0.AddHours(3) -Records @(
+        @{ Id = 'r6'; Operation = 'FileAccessed'; User = 'drew@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"drew@contoso.com`",`"OneTooMany`":`"x`"}" }
+    )
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Status FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND Element = N'OneTooMany'") -eq 'OverLimit' -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'r6'") -eq 1) 'a value past the column limit is listed with no column, and its record is still stored'
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT MaxColumns FROM audit.ShredLimits()') -eq $cols) 'the limit as applied is the setting'
+    Invoke-TestSql -Sql "UPDATE audit.PipelineSetting SET Value = N'5000' WHERE Name = N'MaxShredColumns';" | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT MaxColumns FROM audit.ShredLimits()') -eq 400) 'and a setting out of range reads as the default'
 }
 finally {
     if (-not $Keep) {

@@ -74,7 +74,7 @@ logins:
 ./Install-AuditSearch.ps1 -SqlServer sql01 -ServiceAccount 'CONTOSO\svc-auditsearch$' -WebAppAccount 'CONTOSO\svc-auditweb$'
 ```
 
-It creates `PurviewAuditSearch` (SIMPLE recovery), runs the five scripts in `sql\`, stores `RetentionDays` (180)
+It creates `PurviewAuditSearch` (SIMPLE recovery), runs the six scripts in `sql\`, stores `RetentionDays` (180)
 and `ReportingTimeZone` (UTC), makes the load's account owner of the data and adds the site's account to
 `AuditSearchWebApp`.
 

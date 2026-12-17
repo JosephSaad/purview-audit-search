@@ -12,23 +12,35 @@
 }
 else
 {
-    <h1>@r.Operation <span class="muted">@r.SourceKey</span></h1>
+    <h1>@Model.Name <span class="muted">@Model.Cat.CategoryOf(r.SourceKey, r.Operation)</span></h1>
+    <p class="lede">@Model.Sentence</p>
     <dl class="fields">
-        <dt>Time (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc)</dd>
-        <dt>Time (UTC)</dt><dd>@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff")</dd>
-        <dt>Record id</dt><dd>@r.RecordId</dd>
-        <dt>Record type</dt><dd>@r.RecordType</dd>
-        <dt>Service</dt><dd>@r.Service</dd>
-        <dt>User</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({r.UserType})")</dd>
-        <dt>Item</dt><dd>@r.ItemName</dd>
+        <dt>When (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc) <span class="muted">(@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC)</span></dd>
+        <dt>Person</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({Model.Cat.ValueOf(r.SourceKey, "UserType", r.UserType)})")</dd>
+        <dt>File, report or item</dt><dd>@r.ItemName</dd>
         <dt>Site, workspace or environment</dt><dd>@r.Location</dd>
-        <dt>Object</dt><dd class="wrap">@r.ObjectId</dd>
-        <dt>Client IP</dt><dd>@r.ClientIp</dd>
-        <dt>Result</dt><dd>@r.ResultStatus</dd>
+        <dt>Full address of the item</dt><dd class="wrap">@r.ObjectId</dd>
+        <dt>IP address</dt><dd>@r.ClientIp</dd>
+        <dt>Outcome</dt><dd>@(r.ResultStatus is null ? "" : Model.Cat.ValueOf(r.SourceKey, "ResultStatus", r.ResultStatus))</dd>
+        <dt>Purview's names</dt><dd class="muted">@r.Operation · @r.RecordType · @r.Service · record @r.RecordId</dd>
         <dt>Loaded (UTC)</dt><dd>@r.LoadedUtc.ToString("yyyy-MM-dd HH:mm") in load @r.LoadId</dd>
     </dl>
-    <h2>Raw record</h2>
-    <p class="hint">The record as Microsoft Purview returned it, unchanged.</p>
-    <pre class="json">@Model.Json</pre>
+    <h2>Everything the record says</h2>
+    <p class="hint">Each value of the record in words. Point at a label to see Purview's own name for it.</p>
+    <div class="tablewrap">
+        <table class="plain">
+            <tbody>
+                @foreach (var v in Model.Values)
+                {
+                    <tr><th scope="row" title="@v.Path">@v.Label</th><td class="pre">@v.Value</td></tr>
+                }
+            </tbody>
+        </table>
+    </div>
+    <details>
+        <summary>Raw record</summary>
+        <p class="hint">The record as Microsoft Purview returned it, unchanged.</p>
+        <pre class="json">@Model.Json</pre>
+    </details>
     <p><a asp-page="/Index">Back to search</a></p>
 }

@@ -6,9 +6,11 @@ Server, keeps them for **180 days** (six months, as long as Purview itself keeps
 
 - **The raw record is kept.** Every record's full JSON is stored as Purview returned it, compressed, beside the
   columns the search uses.
-- **Every element is a column.** Each source has a shredded table (`shred.SharePoint`, `shred.PowerBI` ...) with
-  one column for every top-level element of its records' JSON. When a load brings an element not seen before,
-  its column is added before that load is merged. Any element can be searched by name.
+- **Every value is a column, at any depth.** Each source has a shredded table (`shred.SharePoint`, `shred.PowerBI`
+  ...) with one row per record. A value inside an object is a column named by its path
+  (`AppAccessContext.ClientAppName` → `AppAccessContext_ClientAppName`). A list is a table of its own, one row
+  per item (`shred.SharePoint__ExtendedProperties`). When a load brings a value or list not seen before, its
+  column or table is added before that load is merged. Any value can be searched by its path.
 - **Nothing is stored twice.** One row per Purview record id, enforced by the merge and by a unique index.
 - **180 days, then gone.** One setting (`RetentionDays`) decides what the load accepts, what the purge deletes and
   what a search can return. Retention is counted from the time of the event, in UTC.
@@ -26,7 +28,8 @@ It is built on the framework of [copilot-audit-backfill](https://github.com/Jose
 | `Invoke-AuditSearchLoad.ps1`, `AuditSearchEngine.cs` | Loads each source through the Microsoft Graph audit log query API |
 | `Invoke-AuditSearchPipeline.ps1` | The scheduled run: load, then purge |
 | `tools/Install-AuditSearchJobServer.ps1` | Stores the sign-in settings and registers the scheduled task |
-| `web/AuditSearch/` | The search site: ASP.NET Core Razor Pages (`.cshtml`) on IIS, Windows sign-in |
+| `web/AuditSearch/` | The search site: ASP.NET Core Razor Pages (`.cshtml`) on IIS, Windows sign-in. Search by what people did, in plain words |
+| `sql/Create-AuditSearchCatalog.sql` | The activities, their kinds and sentences, the refine rows each kind offers, and the labels for values |
 | `web/Install-AuditSearchSite.ps1` | Installs or updates the site on IIS |
 | `tools/Set-AuditSearchSource.ps1` | Lists the sources; adds or changes one |
 | `tests/`, `web/AuditSearch.Tests/` | Tests |
