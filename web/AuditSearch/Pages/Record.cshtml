@@ -17,11 +17,12 @@ else
     <dl class="fields">
         <dt>When (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc) <span class="muted">(@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC)</span></dd>
         <dt>Person</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({Model.Cat.ValueOf(r.SourceKey, "UserType", r.UserType)})")</dd>
-        <dt>File, report or item</dt><dd>@r.ItemName</dd>
-        <dt>Site, workspace or environment</dt><dd>@r.Location</dd>
-        <dt>Full address of the item</dt><dd class="wrap">@r.ObjectId</dd>
-        <dt>IP address</dt><dd>@r.ClientIp</dd>
-        <dt>Outcome</dt><dd>@(r.ResultStatus is null ? "" : Model.Cat.ValueOf(r.SourceKey, "ResultStatus", r.ResultStatus))</dd>
+        @foreach (var (label, value, cls) in new (string, string?, string)[] {
+            ("File, report or item", r.ItemName, ""), ("Site, workspace or environment", r.Location, ""), ("Full address of the item", r.ObjectId, "wrap"),
+            ("IP address", r.ClientIp, ""), ("Outcome", r.ResultStatus is null ? null : Model.Cat.ValueOf(r.SourceKey, "ResultStatus", r.ResultStatus), "") })
+        {
+            if (!string.IsNullOrWhiteSpace(value)) { <dt>@label</dt><dd class="@cls">@value</dd> }
+        }
         <dt>Purview's names</dt><dd class="muted">@r.Operation · @r.RecordType · @r.Service · record @r.RecordId</dd>
         <dt>Loaded (UTC)</dt><dd>@r.LoadedUtc.ToString("yyyy-MM-dd HH:mm") in load @r.LoadId</dd>
     </dl>

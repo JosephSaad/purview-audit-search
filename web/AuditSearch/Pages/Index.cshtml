@@ -52,6 +52,8 @@ else
 
 <form method="get" class="filters" role="search">
     <input type="hidden" name="run" value="1" />
+    <details class="formbody" open="@(!Model.Run || Model.Error is not null || Model.Result is null)">
+    <summary class="change">Change this search</summary>
 
     <fieldset class="band">
         <legend>When</legend>
@@ -200,6 +202,7 @@ else
             <a asp-page="/Index">Start again</a>
         </span>
     </div>
+    </details>
 </form>
 
 @if (Model.Saved.Count > 0)
@@ -304,7 +307,7 @@ else
                     <ul>
                         @foreach (var f in places)
                         {
-                            <li class="wrap"><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.Location = f.Value))">@f.Value</a> <span class="count">@f.Records.ToString("N0")</span></li>
+                            <li class="wrap"><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.Location = f.Value))" title="@f.Value">@Plain.Place(f.Value)</a> <span class="count">@f.Records.ToString("N0")</span></li>
                         }
                     </ul>
                 }

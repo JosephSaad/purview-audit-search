@@ -13,7 +13,9 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     /// <summary>The filters, from the query string, so a search is a link that can be kept.</summary>
     [BindProperty(SupportsGet = true, Name = "")] public SearchCriteria Q { get; set; } = new();
     [BindProperty(SupportsGet = true)] public int P { get; set; } = 1;
-    [BindProperty(SupportsGet = true, Name = "run")] public bool Run { get; set; }
+    /// <summary>run=1 in the query string: the form was submitted. Read as text: "1" does not bind to a bool.</summary>
+    [BindProperty(SupportsGet = true, Name = "run")] public string? RunFlag { get; set; }
+    public bool Run => RunFlag is "1" or "true" or "True";
     [BindProperty(SupportsGet = true, Name = "raw")] public bool Raw { get; set; }
 
     public Catalog Cat { get; private set; } = Catalog.Empty;
@@ -193,12 +195,12 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     (DateTime FromUtc, DateTime ToUtc)? Check()
     {
         if (Q.From >= Q.To) { Error = "The start of the time range must be before its end."; return null; }
-        if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That source is not one of the sources collected."; return null; }
-        if (Q.Ops.Count > SearchCriteria.MaxOperations) { Error = $"Tick at most {SearchCriteria.MaxOperations} interactions, or choose their kind instead."; return null; }
+        if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That service is not one of the services collected."; return null; }
+        if (Q.Ops.Count > SearchCriteria.MaxOperations) { Error = $"Tick at most {SearchCriteria.MaxOperations} activities, or choose their kind instead."; return null; }
         if (Q.F.Count > SearchCriteria.MaxFilters) { Error = $"Use at most {SearchCriteria.MaxFilters} refine rows."; return null; }
         if (Q.F.Count > 0 && Q.Source is null)
         {
-            Error = "To refine by a value of the record, choose a source or a kind of interaction first: each source names its values its own way.";
+            Error = "To refine by a value of the record, choose a service or a kind of activity first: each service names its values its own way.";
             return null;
         }
         foreach (var f in Q.F)

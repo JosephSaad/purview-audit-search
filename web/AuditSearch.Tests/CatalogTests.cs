@@ -20,6 +20,13 @@ public class PlainTests
     [InlineData("PropertyCollection[Name=powerplatform.analytics.resource.power_app.display_name].Value", "Power app display name")]
     public void A_path_reads_as_words(string path, string words) => Assert.Equal(words, Plain.Element(path));
 
+    [Theory]
+    [InlineData("https://contoso.sharepoint.com/sites/finance", "finance")]
+    [InlineData("https://contoso.sharepoint.com/teams/Sales%20EMEA/Shared Documents", "Sales EMEA")]
+    [InlineData("https://contoso.sharepoint.com/", "contoso.sharepoint.com")]
+    [InlineData("Finance analytics", "Finance analytics")]
+    public void A_place_reads_as_its_name(string location, string name) => Assert.Equal(name, Plain.Place(location));
+
     [Fact]
     public void A_paired_key_keeps_its_dots_in_one_level()
     {
@@ -32,7 +39,7 @@ public class PlainTests
     public void A_missing_value_takes_its_preposition_with_it()
     {
         string? R(string n) => n switch { "User" => "ann@contoso.com", "Item" => "Budget.xlsx", _ => null };
-        Assert.Equal("Ann@contoso.com opened Budget.xlsx", Plain.Render("{User} opened {Item} in {Location}", R));
+        Assert.Equal("ann@contoso.com opened Budget.xlsx", Plain.Render("{User} opened {Item} in {Location}", R));
         Assert.Equal("", Plain.Render("{Location}", R));
     }
 
@@ -104,10 +111,11 @@ public class CatalogTests
     {
         var c = Make();
         var row = new AuditRow { SourceKey = "SharePoint", Operation = "FileDownloaded", UserId = "ann@contoso.com", ItemName = "Budget.xlsx" };
-        Assert.Equal("Ann@contoso.com downloaded Budget.xlsx", c.Sentence(row));
+        Assert.Equal("ann@contoso.com downloaded Budget.xlsx", c.Sentence(row));
         var share = new AuditRow { SourceKey = "PowerBI", Operation = "ShareReport", UserId = "ann@contoso.com", ItemName = "Sales",
                                    AuditData = """{"SharingInformation":[{"RecipientEmail":"ben@contoso.com"}]}""" };
-        Assert.Equal("Ann@contoso.com shared the report Sales with ben@contoso.com", c.Sentence(share));
+        Assert.Equal("ann@contoso.com shared the report Sales with ben@contoso.com", c.Sentence(share));
+        Assert.Equal("Someone used an anyone link", Plain.Render("Someone used an anyone link {Item}", _ => "x")[..27]);
         var other = new AuditRow { SourceKey = "SharePoint", Operation = "FileAccessed", UserId = "ann@contoso.com", ObjectId = "https://contoso.sharepoint.com/sites/x/Plan%20A.docx" };
         Assert.Equal("ann@contoso.com: file accessed · Plan A.docx", c.Sentence(other));
     }

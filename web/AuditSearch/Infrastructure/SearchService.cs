@@ -215,12 +215,12 @@ public sealed class SearchTimeoutException(int seconds) : Exception($"The search
 /// page and the CSV export call the same method with the same criteria, so they cannot disagree, and the procedures
 /// apply the retention boundary whatever is asked.
 /// </summary>
-public sealed class SearchService(Db db, IOptions<AppOptions> options)
+public class SearchService(Db db, IOptions<AppOptions> options)
 {
     public const int PageSize = 50;
 
     /// <param name="criteria">Normalized criteria (SearchCriteria.Normalized).</param>
-    public async Task<SearchResult> SearchAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
+    public virtual async Task<SearchResult> SearchAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
     {
         var c = criteria;
         var timeout = Math.Clamp(options.Value.SearchTimeoutSeconds, 5, 600);
@@ -262,7 +262,7 @@ public sealed class SearchService(Db db, IOptions<AppOptions> options)
         }
     }
 
-    public async Task<AuditRecordDetail?> GetAsync(string recordId)
+    public virtual async Task<AuditRecordDetail?> GetAsync(string recordId)
     {
         await using var conn = db.Connection();
         var p = new DynamicParameters();

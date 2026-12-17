@@ -1,0 +1,311 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using AuditSearch.Infrastructure;
+using Microsoft.Extensions.Options;
+
+namespace AuditSearch.Preview;
+
+/// <summary>Sample records and the shipped catalog, read from sql/Create-AuditSearchCatalog.sql so the preview shows what an install seeds.</summary>
+sealed class PreviewData
+{
+    public required List<InteractionRow> Interactions { get; init; }
+    public required List<FilterRow> Filters { get; init; }
+    public required List<LabelRow> Labels { get; init; }
+    public required List<ValueLabelRow> Values { get; init; }
+    public required List<AuditRow> Records { get; init; }
+    public List<SavedSearchRow> Saved { get; } = [];
+    public Catalog Catalog => new(Interactions, Filters, Labels, Values);
+
+    public static readonly (string Key, string Name)[] Sources =
+        [("SharePoint", "SharePoint"), ("PowerBI", "Power BI"), ("PowerPlatform", "Power Platform"), ("Dataverse", "Dataverse"), ("CopilotStudio", "Copilot Studio")];
+
+    public static PreviewData Load()
+    {
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "sql", "Create-AuditSearchCatalog.sql"))) dir = Path.GetDirectoryName(dir);
+        if (dir is null) throw new InvalidOperationException("Run the preview from inside the repository: it reads sql/Create-AuditSearchCatalog.sql.");
+        var sql = File.ReadAllText(Path.Combine(dir, "sql", "Create-AuditSearchCatalog.sql"));
+        var id = 0;
+        return new PreviewData
+        {
+            Interactions = Block(sql, "@interaction").Select(v => new InteractionRow(v[0], v[1], v[2], v[3], v[4], v[5] == "1", false)).ToList(),
+            Filters = Block(sql, "@filter").Select(v => new FilterRow(++id, v[0], v[1], v[2], v[3], v[4], int.Parse(v[5], CultureInfo.InvariantCulture), v[6] == "1", false)).ToList(),
+            Labels = Block(sql, "@label").Select(v => new LabelRow(v[0], v[1], v[2], false)).ToList(),
+            Values = Block(sql, "@value").Select(v => new ValueLabelRow(v[0], v[1], v[2], v[3], false)).ToList(),
+            Records = Sample(),
+        };
+    }
+
+    /// <summary>The rows of one INSERT INTO @name (...) VALUES block, each a list of its values as text.</summary>
+    static List<List<string>> Block(string sql, string name)
+    {
+        var start = sql.IndexOf($"INSERT INTO {name} ", StringComparison.Ordinal);
+        start = sql.IndexOf("VALUES", start, StringComparison.Ordinal) + 6;
+        var rows = new List<List<string>>();
+        var i = start;
+        while (i < sql.Length)
+        {
+            while (i < sql.Length && char.IsWhiteSpace(sql[i])) i++;
+            if (sql[i] == ';' || sql[i] != '(') break;
+            i++;
+            var row = new List<string>();
+            while (true)
+            {
+                while (char.IsWhiteSpace(sql[i])) i++;
+                if (sql[i] == 'N' && sql[i + 1] == '\'') i++;
+                if (sql[i] == '\'')
+                {
+                    var sb = new StringBuilder();
+                    i++;
+                    while (true)
+                    {
+                        if (sql[i] == '\'' && sql[i + 1] == '\'') { sb.Append('\''); i += 2; }
+                        else if (sql[i] == '\'') { i++; break; }
+                        else sb.Append(sql[i++]);
+                    }
+                    row.Add(sb.ToString());
+                }
+                else
+                {
+                    var j = i;
+                    while (sql[i] != ',' && sql[i] != ')') i++;
+                    row.Add(sql[j..i].Trim());
+                }
+                while (char.IsWhiteSpace(sql[i])) i++;
+                if (sql[i] == ',') { i++; continue; }
+                i++; // )
+                break;
+            }
+            rows.Add(row);
+            while (i < sql.Length && char.IsWhiteSpace(sql[i])) i++;
+            if (i < sql.Length && sql[i] == ',') i++;
+        }
+        return rows;
+    }
+
+    /// <summary>About 300 records over the last 7 days: people of CONTOSO doing what the catalog names, and a few things it does not.</summary>
+    static List<AuditRow> Sample()
+    {
+        var rnd = new Random(42);
+        string[] people = ["avery@contoso.com", "blake@contoso.com", "casey@contoso.com", "drew@contoso.com", "emery@contoso.com", "frankie@contoso.com"];
+        string[] sites = ["https://contoso.sharepoint.com/sites/finance", "https://contoso.sharepoint.com/sites/hr", "https://contoso.sharepoint.com/sites/marketing"];
+        string[] files = ["Budget 2027.xlsx", "Salaries.xlsx", "Board deck.pptx", "Roadmap.docx", "Brand guide.pdf", "Offer letter.docx"];
+        string[] agents = ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edge/131.0", "Microsoft Office Excel 2016", "OneDriveSync/24.1"];
+        string[] workspaces = ["Finance analytics", "Sales pipeline", "HR people metrics"];
+        string[] reports = ["Quarterly revenue", "Headcount by team", "Pipeline forecast"];
+        string[] guests = ["partner@fabrikam.com", "auditor@tailspintoys.com"];
+        (string Op, int Weight)[] sp =
+        [
+            ("FileAccessed", 40), ("FileModified", 15), ("FileDownloaded", 14), ("FileUploaded", 6), ("PageViewed", 18), ("SearchQueryPerformed", 6),
+            ("SharingSet", 7), ("AnonymousLinkCreated", 3), ("SecureLinkCreated", 3), ("FileSyncDownloadedFull", 5), ("FileRecycled", 3),
+            ("FileDeletedSecondStageRecycleBin", 2), ("SiteCollectionAdminAdded", 1), ("FileSensitivityLabelRemoved", 2), ("FileMalwareDetected", 1),
+            ("FileVersionsAllDeleted", 2),
+        ];
+        (string Op, int Weight)[] bi = [("ViewReport", 30), ("ViewDashboard", 10), ("ExportReport", 6), ("AnalyzeInExcel", 4), ("ShareReport", 4), ("PublishToWebReport", 1), ("DLPRuleMatch", 1)];
+        (string Op, int Weight)[] pp = [("LaunchPowerApp", 12), ("CreateFlow", 2), ("EditFlow", 3)];
+        string Pick((string Op, int Weight)[] ops)
+        {
+            var n = rnd.Next(ops.Sum(o => o.Weight));
+            foreach (var (op, w) in ops) { if (n < w) return op; n -= w; }
+            return ops[0].Op;
+        }
+        var now = DateTime.UtcNow;
+        var rows = new List<AuditRow>();
+        for (var i = 0; i < 300; i++)
+        {
+            var when = now.AddMinutes(-rnd.Next(7 * 24 * 60));
+            var user = people[rnd.Next(people.Length)];
+            var ip = $"10.20.{rnd.Next(1, 4)}.{rnd.Next(2, 250)}";
+            var bucket = rnd.Next(100);
+            var d = new Dictionary<string, object?> { ["CreationTime"] = when.ToString("s", CultureInfo.InvariantCulture), ["Id"] = Guid.NewGuid().ToString(), ["UserId"] = user, ["ClientIP"] = ip, ["UserType"] = 0, ["ResultStatus"] = "Succeeded" };
+            AuditRow row;
+            if (bucket < 65)
+            {
+                var op = Pick(sp);
+                var site = sites[rnd.Next(sites.Length)];
+                var file = files[rnd.Next(files.Length)];
+                var folder = site + "/Shared Documents";
+                d["Workload"] = "SharePoint"; d["Operation"] = op; d["SiteUrl"] = site; d["SourceRelativeUrl"] = "Shared Documents";
+                d["SourceFileName"] = file; d["SourceFileExtension"] = Path.GetExtension(file).TrimStart('.'); d["ItemType"] = "File";
+                d["UserAgent"] = agents[rnd.Next(agents.Length)];
+                d["AppAccessContext"] = new Dictionary<string, object?> { ["ClientAppName"] = rnd.Next(2) == 0 ? "Microsoft Teams" : "SharePoint Online Web Client", ["AADSessionId"] = Guid.NewGuid().ToString() };
+                if (op is "SharingSet" or "SecureLinkCreated")
+                {
+                    var guest = rnd.Next(3) == 0;
+                    d["TargetUserOrGroupName"] = guest ? guests[rnd.Next(guests.Length)] : people[rnd.Next(people.Length)];
+                    d["TargetUserOrGroupType"] = guest ? "Guest" : "Member";
+                    d["EventData"] = "<PermissionsGranted>Contribute</PermissionsGranted>";
+                }
+                if (op == "SiteCollectionAdminAdded") { d["TargetUserOrGroupName"] = people[rnd.Next(people.Length)]; d["ItemType"] = "Site"; d.Remove("SourceFileName"); }
+                if (op == "SearchQueryPerformed") { d["SearchQueryText"] = new[] { "salaries", "budget", "layoffs plan" }[rnd.Next(3)]; d.Remove("SourceFileName"); }
+                if (op == "PageViewed") { d["SourceFileName"] = "Home.aspx"; d["ItemType"] = "Page"; }
+                if (op == "FileSensitivityLabelRemoved") d["SourceLabel"] = "Confidential";
+                row = new AuditRow { SourceKey = "SharePoint", RecordType = "SharePointFileOperation", Service = "SharePoint", Operation = op, ItemName = d.GetValueOrDefault("SourceFileName") as string, Location = site, ObjectId = folder + "/" + file };
+            }
+            else if (bucket < 92)
+            {
+                var op = Pick(bi);
+                var ws = workspaces[rnd.Next(workspaces.Length)];
+                var rep = reports[rnd.Next(reports.Length)];
+                d["Workload"] = "PowerBI"; d["Operation"] = op; d["WorkSpaceName"] = ws; d["ReportName"] = rep; d["DatasetName"] = rep + " model";
+                d["ConsumptionMethod"] = rnd.Next(3) == 0 ? "Teams" : "Power BI Web"; d["DistributionMethod"] = rnd.Next(2) == 0 ? "Workspace" : "Shared";
+                if (op == "ShareReport") d["SharingInformation"] = new[] { new Dictionary<string, object?> { ["RecipientEmail"] = people[rnd.Next(people.Length)], ["ResharePermission"] = "Read" }, new Dictionary<string, object?> { ["RecipientEmail"] = guests[0], ["ResharePermission"] = "Read" } };
+                if (op is "ExportReport") d["ExportedArtifactInfo"] = new Dictionary<string, object?> { ["ExportType"] = rnd.Next(2) == 0 ? "PDF" : "Excel" };
+                if (op == "DLPRuleMatch") d["DataClassification"] = "Credit card number";
+                row = new AuditRow { SourceKey = "PowerBI", RecordType = "PowerBIAudit", Service = "PowerBI", Operation = op, ItemName = rep, Location = ws };
+            }
+            else
+            {
+                var op = Pick(pp);
+                d["Workload"] = "PowerPlatform"; d["Operation"] = op;
+                string? item;
+                if (op == "LaunchPowerApp")
+                {
+                    item = new[] { "Expense claims", "Leave requests" }[rnd.Next(2)];
+                    d["PropertyCollection"] = new[]
+                    {
+                        new Dictionary<string, object?> { ["Name"] = "powerplatform.analytics.resource.power_app.display_name", ["Value"] = item },
+                        new Dictionary<string, object?> { ["Name"] = "powerplatform.analytics.resource.environment.name", ["Value"] = "Contoso (default)" },
+                        new Dictionary<string, object?> { ["Name"] = "enduser.role", ["Value"] = "User" },
+                    };
+                }
+                else { item = new[] { "Notify finance of new invoices", "Copy HR forms" }[rnd.Next(2)]; d["FlowDisplayName"] = item; d["FlowConnectorNames"] = "SharePoint, Office 365 Outlook"; }
+                row = new AuditRow { SourceKey = "PowerPlatform", RecordType = "PowerAppsApp", Service = "PowerApps", Operation = op, ItemName = item, Location = "Contoso (default)" };
+            }
+            row.CreatedUtc = when;
+            row.RecordId = (string)d["Id"]!;
+            row.UserId = user;
+            row.UserType = "Regular";
+            row.ClientIp = ip;
+            row.ResultStatus = "Succeeded";
+            row.AuditData = JsonSerializer.Serialize(d);
+            rows.Add(row);
+        }
+        return rows.OrderByDescending(r => r.CreatedUtc).ToList();
+    }
+
+    /// <summary>The values a refine row can name: every path of the sample records, by source.</summary>
+    public List<(string SourceKey, string Element)> Fields() =>
+        Records.SelectMany(r => Plain.Flatten(r.AuditData).Select(v => (r.SourceKey, v.Path))).Distinct().OrderBy(x => x.SourceKey).ThenBy(x => x.Path).ToList();
+}
+
+/// <summary>Answers the site's queries from the sample data, matched by what each query reads. Nothing is written but saved searches.</summary>
+sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(options)
+{
+    static Task<List<T>> L<T>(System.Collections.IEnumerable items) => Task.FromResult(items.Cast<T>().ToList());
+
+    public override Task<List<T>> QueryAsync<T>(string sql, object? args = null, int timeout = 60)
+    {
+        if (sql.Contains("FROM app.RoleGrant")) return L<T>(new[] { (PreviewAuth.Sid, "Admin") });
+        if (sql.Contains("FROM audit.Source ORDER BY")) return L<T>(PreviewData.Sources.Select(s => (s.Key, s.Name)));
+        if (sql.Contains("FROM audit.ShredField WHERE Status = 'Column'")) return L<T>(data.Fields());
+        if (sql.Contains("FROM app.InteractionFilter WHERE Hidden")) return L<T>(data.Filters);
+        if (sql.Contains("FROM app.InteractionFilter")) return L<T>(data.Filters.Select(f => new FilterAdminRow(f.FilterId, f.SourceKey, f.Category, f.Label, f.Element, f.Match, f.SortOrder, f.Confirmed, f.Edited, false)));
+        if (sql.Contains("FROM app.Interaction")) return L<T>(data.Interactions);
+        if (sql.Contains("FROM app.FieldLabel")) return L<T>(data.Labels);
+        if (sql.Contains("FROM app.ValueLabel")) return L<T>(data.Values);
+        if (sql.Contains("FROM app.SavedSearch")) return L<T>(data.Saved.OrderBy(s => s.Name));
+        if (sql.Contains("usp_ListOperations"))
+            return L<T>(data.Records.GroupBy(r => (r.SourceKey, r.Operation!))
+                .Select(g => new OperationHeld(g.Key.SourceKey, g.Key.Item2, g.Count(), g.Min(r => r.CreatedUtc).Date, g.Max(r => r.CreatedUtc).Date)));
+        if (sql.Contains("audit.ShredLimits")) return L<T>(new[] { (400, 50) });
+        return Task.FromResult(new List<T>());
+    }
+
+    public override Task<T?> ScalarAsync<T>(string sql, object? args = null, int timeout = 60) where T : default
+    {
+        object? v = sql.Contains("RetentionCutoffUtc") ? 180 : sql.Contains("ReportingTimeZone") ? "UTC" : null;
+        return Task.FromResult(v is T t ? t : default);
+    }
+
+    public override Task<int> ExecuteAsync(string sql, object? args = null, int timeout = 60)
+    {
+        if (sql.Contains("MERGE app.SavedSearch") && args is not null)
+        {
+            var a = JsonSerializer.Deserialize<Dictionary<string, string>>(JsonSerializer.Serialize(args))!;
+            data.Saved.RemoveAll(s => s.Name == a["name"]);
+            data.Saved.Add(new SavedSearchRow(data.Saved.Count + 1, a["name"], a["query"], DateTime.UtcNow));
+        }
+        if (sql.Contains("DELETE FROM app.SavedSearch") && args is not null)
+        {
+            var id = JsonDocument.Parse(JsonSerializer.Serialize(args)).RootElement.GetProperty("id").GetInt32();
+            data.Saved.RemoveAll(s => s.SavedSearchId == id);
+        }
+        return Task.FromResult(1);
+    }
+}
+
+/// <summary>The search procedure's rules, applied in memory to the sample records: enough to see the pages behave.</summary>
+sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options) : SearchService(db, options)
+{
+    static bool Text(string? have, string? want)
+    {
+        if (want is null) return true;
+        if (have is null) return false;
+        return want.EndsWith('*') ? have.StartsWith(want[..^1], StringComparison.OrdinalIgnoreCase) : string.Equals(have, want, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static bool Refine(AuditRow r, FilterInput f)
+    {
+        var values = Plain.JsonValues(r.AuditData, f.Field!);
+        var v = f.Value ?? "";
+        bool Cmp(string x, Func<int, bool> ok)
+        {
+            if (decimal.TryParse(v, NumberStyles.Number, CultureInfo.InvariantCulture, out var n) && decimal.TryParse(x, NumberStyles.Number, CultureInfo.InvariantCulture, out var m)) return ok(m.CompareTo(n));
+            if (DateTimeOffset.TryParse(v, CultureInfo.InvariantCulture, out var dv) && DateTimeOffset.TryParse(x, CultureInfo.InvariantCulture, out var dx)) return ok(dx.CompareTo(dv));
+            return false;
+        }
+        return f.Op switch
+        {
+            "is" => values.Any(x => string.Equals(x, v, StringComparison.OrdinalIgnoreCase)),
+            "isnot" => !values.Any(x => string.Equals(x, v, StringComparison.OrdinalIgnoreCase)),
+            "starts" => values.Any(x => x.StartsWith(v, StringComparison.OrdinalIgnoreCase)),
+            "contains" => values.Any(x => x.Contains(v, StringComparison.OrdinalIgnoreCase)),
+            "has" => values.Any(x => x.Length > 0),
+            "empty" => !values.Any(x => x.Length > 0),
+            "gt" => values.Any(x => Cmp(x, c => c > 0)),
+            "ge" => values.Any(x => Cmp(x, c => c >= 0)),
+            "lt" => values.Any(x => Cmp(x, c => c < 0)),
+            "le" => values.Any(x => Cmp(x, c => c <= 0)),
+            _ => false,
+        };
+    }
+
+    public override Task<SearchResult> SearchAsync(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
+    {
+        var cat = data.Catalog;
+        var cutoff = DateTime.UtcNow.AddDays(-180);
+        if (fromUtc < cutoff) fromUtc = cutoff;
+        var m = data.Records.Where(r => r.CreatedUtc >= fromUtc && r.CreatedUtc < toUtc
+                && (c.Source is null || r.SourceKey == c.Source)
+                && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
+                && (c.Ops.Count == 0 || c.Ops.Contains(r.Operation!))
+                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Text(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
+                && (c.RecordId is null || r.RecordId == c.RecordId)
+                && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
+                && c.F.All(f => Refine(r, f)))
+            .ToList();
+        var rows = m.Skip((Math.Max(1, page) - 1) * pageSize).Take(pageSize).ToList();
+        List<FacetRow> facets = [];
+        if (withFacets)
+        {
+            var s = m.Take(20000).ToList();
+            facets.AddRange(s.GroupBy(r => (r.SourceKey, r.Operation!)).OrderByDescending(g => g.Count()).Take(50).Select(g => new FacetRow("Interaction", g.Key.SourceKey, g.Key.Item2, g.Count(), s.Count, 20000)));
+            facets.AddRange(s.Where(r => r.UserId is not null).GroupBy(r => r.UserId!).OrderByDescending(g => g.Count()).Take(10).Select(g => new FacetRow("Person", null, g.Key, g.Count(), s.Count, 20000)));
+            facets.AddRange(s.Where(r => r.Location is not null).GroupBy(r => r.Location!).OrderByDescending(g => g.Count()).Take(10).Select(g => new FacetRow("Location", null, g.Key, g.Count(), s.Count, 20000)));
+        }
+        return Task.FromResult(new SearchResult(rows, Math.Min(m.Count, 10001), 10000, fromUtc, toUtc, facets));
+    }
+
+    public override Task<AuditRecordDetail?> GetAsync(string recordId)
+    {
+        var r = data.Records.FirstOrDefault(x => x.RecordId == recordId);
+        return Task.FromResult(r is null ? null : new AuditRecordDetail
+        {
+            CreatedUtc = r.CreatedUtc, RecordId = r.RecordId, SourceKey = r.SourceKey, RecordType = r.RecordType, Operation = r.Operation, Service = r.Service,
+            UserId = r.UserId, UserType = "0", ItemName = r.ItemName, Location = r.Location, ObjectId = r.ObjectId, ClientIp = r.ClientIp,
+            ResultStatus = r.ResultStatus, AuditData = r.AuditData, LoadId = 1, LoadedUtc = r.CreatedUtc.AddHours(2),
+        });
+    }
+}

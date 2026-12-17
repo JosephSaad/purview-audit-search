@@ -112,3 +112,8 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); tex
 .chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .chips a { display: inline-block; background: var(--good-bg); color: var(--accent); border: 1px solid var(--line); border-radius: 12px; padding: 1px 10px; font-size: 12.5px; text-decoration: none; }
 .chips a:hover { border-color: var(--accent); }
+.formbody > summary.change { cursor: pointer; font-weight: 600; color: var(--accent); padding: 2px 0 10px; }
+.formbody:not([open]) > summary.change { padding-bottom: 6px; }
+.catalog-edit { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(220px, 1.6fr) auto; gap: 6px; min-width: 520px; }
+.catalog-edit input[name=sentence] { grid-column: 1 / 3; }
+.catalog-edit button { grid-row: 1 / 3; grid-column: 3; align-self: center; }

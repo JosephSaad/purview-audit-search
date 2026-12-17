@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\AuditSearch\AuditSearch.csproj" />
+    <ProjectReference Include="..\AuditSearch.Preview\AuditSearch.Preview.csproj" />
   </ItemGroup>
 
 </Project>

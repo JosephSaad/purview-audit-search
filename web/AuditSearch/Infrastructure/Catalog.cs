@@ -121,7 +121,7 @@ public sealed class Catalog
         {
             "User" => Plain.Person(row.UserId),
             "Item" => row.ItemName ?? Plain.ShortObject(row.ObjectId),
-            "Location" => row.Location,
+            "Location" => Plain.Place(row.Location),
             _ when name.StartsWith("field:", StringComparison.Ordinal) => Plain.JsonValue(row.AuditData, name[6..]),
             _ => null,
         };
@@ -227,6 +227,20 @@ public static partial class Plain
     /// <summary>The account as people know it: ann@contoso.com stays; a service account's own name is kept.</summary>
     public static string? Person(string? userId) => string.IsNullOrWhiteSpace(userId) ? null : userId.Trim();
 
+    /// <summary>
+    /// A place as people say it: a SharePoint site by its name (https://contoso.sharepoint.com/sites/finance → "finance"),
+    /// another address by its host, a workspace or environment name as it is.
+    /// </summary>
+    public static string? Place(string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location)) return null;
+        if (!Uri.TryCreate(location.Trim(), UriKind.Absolute, out var uri) || (uri.Scheme != "https" && uri.Scheme != "http")) return location.Trim();
+        var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < parts.Length - 1; i++)
+            if (parts[i] is "sites" or "teams" or "personal") return Uri.UnescapeDataString(parts[i + 1]);
+        return uri.Host;
+    }
+
     /// <summary>The last part of a URL or path, which is usually the item's name.</summary>
     public static string? ShortObject(string? objectId)
     {
@@ -246,6 +260,8 @@ public static partial class Plain
         var sb = new StringBuilder();
         var any = false;
         var i = 0;
+        /* A sentence starting with a value keeps it as written: "ann@contoso.com shared …", not "Ann@contoso.com". */
+        var startsWithValue = template.TrimStart().StartsWith('{');
         while (i < template.Length)
         {
             var open = template.IndexOf('{', i);
@@ -269,7 +285,7 @@ public static partial class Plain
         if (!any) return "";
         var s = MultiSpace().Replace(sb.ToString(), " ").Trim();
         s = s.Replace(" ,", ",").Replace(" .", ".");
-        return UpperFirst(s);
+        return startsWithValue ? s : UpperFirst(s);
     }
 
     [GeneratedRegex(@"\s{2,}")]
@@ -281,13 +297,8 @@ public static partial class Plain
     /// </summary>
     public static string? JsonValue(string? json, string path)
     {
-        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(path)) return null;
-        try
+        var found = JsonValues(json, path).Where(v => v.Length > 0).Distinct(StringComparer.Ordinal).ToList();
         {
-            using var doc = JsonDocument.Parse(json);
-            var found = new List<string>();
-            Walk(doc.RootElement, Segments(path).ToArray(), 0, found);
-            found = found.Where(v => v.Length > 0).Distinct(StringComparer.Ordinal).ToList();
             return found.Count switch
             {
                 0 => null,
@@ -297,7 +308,20 @@ public static partial class Plain
                 _ => $"{found[0]}, {found[1]} and {found.Count - 2} more",
             };
         }
-        catch (JsonException) { return null; }
+    }
+
+    /// <summary>Every value at a path, one for each item of the lists on the way. Empty when the record does not have it.</summary>
+    public static List<string> JsonValues(string? json, string path)
+    {
+        var found = new List<string>();
+        if (string.IsNullOrWhiteSpace(json) || string.IsNullOrWhiteSpace(path)) return found;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            Walk(doc.RootElement, Segments(path).ToArray(), 0, found);
+        }
+        catch (JsonException) { }
+        return found;
     }
 
     static void Walk(JsonElement e, string[] parts, int at, List<string> found)

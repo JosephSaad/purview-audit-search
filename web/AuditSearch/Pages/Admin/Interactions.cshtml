@@ -64,7 +64,7 @@
                             <td class="mono">@h.Operation</td>
                             <td class="num">@h.Records.ToString("N0")</td>
                             <td>
-                                <form method="post" asp-page-handler="Interaction" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline">
+                                <form method="post" asp-page-handler="Interaction" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="catalog-edit">
                                     <input type="hidden" name="source" value="@h.SourceKey" />
                                     <input type="hidden" name="operation" value="@h.Operation" />
                                     <input name="category" list="kinds" placeholder="Kind" maxlength="100" required />
@@ -96,7 +96,7 @@
                         <td class="mono">@i.Operation @if (!i.Confirmed) { <span class="muted">to check</span> } @if (i.Edited) { <span class="muted">changed here</span> }</td>
                         <td class="num">@Model.RecordsOf(i.SourceKey, i.Operation).ToString("N0")</td>
                         <td>
-                            <form method="post" asp-page-handler="Interaction" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="inline">
+                            <form method="post" asp-page-handler="Interaction" asp-route-Source="@Model.Source" asp-route-Show="@Model.Show" class="catalog-edit">
                                 <input type="hidden" name="source" value="@i.SourceKey" />
                                 <input type="hidden" name="operation" value="@i.Operation" />
                                 <input name="category" value="@i.Category" list="kinds" maxlength="100" required aria-label="Kind" />

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.0 - 2026-12-17
+
+The site now runs on a developer's computer with sample data, and CI renders its pages on every push. Before this, no page had been opened in a browser: every check stopped at the database and the C# helpers. Opening it found four defects, fixed here.
+
+- **A submitted search now runs.** The form sends `run=1`; the page read it as a true/false value, and "1" does not bind to one, so every search, including all ten common questions, showed the empty form again. The page now reads the value as text. A page test runs each common question.
+- **The form folds away once a search runs.** The results started a full screen below the top. They now follow the summary sentence and the chips, and "Change this search" opens the form again. The form stays open when there is an error to read.
+- **Sentences keep a person's address as written.** "Drew@contoso.com shared…" is now "drew@contoso.com shared…". A sentence still starts with a capital when it starts with a word.
+- **Places read as names.** A SharePoint site appears as "finance", not its full address, in sentences and in "Narrow to". The full address is on the link's tooltip and on the record page.
+- Smaller wording: two activities both named "Approved an access request" are now told apart; account type 0 reads "Regular user"; error messages say "service" and "activity" like the rest of the page; empty rows are left off the record page; the admin activity editor shows whole names and sentences.
+- **Preview host** (`web/AuditSearch.Preview`): the real site with 300 sample records and the shipped catalog, signed in as a sample Admin. Run `dotnet run --project web/AuditSearch.Preview` and open http://localhost:5199/. Its README says what it does not show.
+- **Page tests:** 6 tests render the search page, every common question, a refine row on a paired value, an error, a record and the admin pages. 64 tests in all.
+
+### Known limits
+
+- The pages were checked in a browser against sample data only. They have not run on IIS, with Windows sign-in, or against a real SQL Server database with real records.
+- The preview's search repeats the procedure's rules in C#. A difference between the two shows only in `tests/Test-SqlIntegration.ps1`, not in the preview.
+
 ## 1.0.0 - 2026-12-16
 
 The first version. It has not been installed anywhere: read "Known limits" before the first install.
