@@ -27,10 +27,10 @@ for most services and up to 24 hours for some.
 | Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; the reporting time zone |
 | Admin > Fields | Admin | Every value found in each source's JSON at any depth, by table: its path, its column, and when it was first seen |
 | Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group |
-| Admin > Log | Admin | Who searched for what, opened which record, exported how many rows, and who was refused |
+| Admin > Log | Admin | Who searched for what (how many it found, which page they saw), opened which record, exported how many rows, and who was refused |
 
-Every search, record opened and export is logged before the result is served. The log holds what was asked for,
-not what was returned. When the log cannot be written the site answers 503 and shows nothing.
+Every search, record opened and export is logged before the result is served. The log holds what was asked for
+and how many records it found and showed, not the records themselves. When the log cannot be written the site answers 503 and shows nothing.
 
 A CSV export holds at most 50,000 rows (10,000 with the raw JSON) and says so when it stops there.
 

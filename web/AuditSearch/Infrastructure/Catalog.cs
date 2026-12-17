@@ -245,7 +245,7 @@ public static partial class Plain
     {
         ["fromUtc"] = "From", ["toUtc"] = "To", ["source"] = "Service", ["category"] = "Kind", ["operation"] = "Purview operation",
         ["user"] = "Person", ["item"] = "Item", ["location"] = "Place", ["objectContains"] = "Address contains", ["clientIp"] = "IP address",
-        ["recordId"] = "Record", ["operations"] = "Activities", ["filters"] = "Refined by",
+        ["recordId"] = "Record", ["operations"] = "Activities", ["filters"] = "Refined by", ["found"] = "Found", ["page"] = "Page",
     };
 
     /// <summary>
@@ -266,10 +266,20 @@ public static partial class Plain
                     ? string.Join("; ", p.Value.EnumerateArray().Select(v => v.ToString()))
                     : p.Value.ToString();
                 if (p.Name == "location") value = Place(value.TrimEnd('*')) + (value.EndsWith('*') ? " and below" : "");
+                if (p.Name == "found") value = FoundCount(value);
                 return ((string?)LogLabels.GetValueOrDefault(p.Name, p.Name), value);
             }).ToList();
         }
         catch (JsonException) { return [(null, detail)]; }
+    }
+
+    /// <summary>"8052" as "8,052 records", "more than 10000" as "more than 10,000 records", as the search page says it.</summary>
+    static string FoundCount(string value)
+    {
+        const string more = "more than ";
+        var prefix = value.StartsWith(more, StringComparison.Ordinal) ? more : "";
+        if (!long.TryParse(value[prefix.Length..], NumberStyles.None, CultureInfo.InvariantCulture, out var n)) return value;
+        return $"{prefix}{n.ToString("N0", CultureInfo.InvariantCulture)} record{(n == 1 && prefix == "" ? "" : "s")}";
     }
 
     /// <summary>The last part of a URL or path, which is usually the item's name.</summary>

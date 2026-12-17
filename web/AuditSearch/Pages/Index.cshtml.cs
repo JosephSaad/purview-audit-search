@@ -245,7 +245,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         var result = await TrySearchAsync(range, P, SearchService.PageSize, raw: true, facets: true);
         if (result is null) return Page();
         /* Logged before it is shown: a search that cannot be logged is not answered (AccessLog). */
-        await Log.WriteAsync(Viewer, AccessLog.Search, "/", Q.Describe(result.FromUtc, result.ToUtc), result.Rows.Count);
+        await Log.WriteAsync(Viewer, AccessLog.Search, "/", Q.Describe(result, Math.Max(1, P)), result.Rows.Count);
         Result = result;
         return Page();
     }
