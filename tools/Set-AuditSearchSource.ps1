@@ -68,8 +68,8 @@ function Resolve-SourceChange {
         reason, when the result is a source the load would refuse. Pure, for the tests.
     #>
     param([Parameter(Mandatory)][string] $SourceKey, [hashtable] $Existing, [Parameter(Mandatory)][hashtable] $Given)
-    if ($SourceKey -cnotmatch '^[A-Za-z][A-Za-z0-9_]{0,31}$') {
-        throw "-SourceKey '$SourceKey' must start with a letter and hold only letters, digits and underscore, 32 at most: it names the source's table (shred.$SourceKey)."
+    if ($SourceKey -cnotmatch '^[A-Za-z][A-Za-z0-9_]{0,31}$' -or $SourceKey.Contains('__')) {
+        throw "-SourceKey '$SourceKey' must start with a letter and hold only letters, digits and single underscores, 32 at most: it names the source's tables (shred.$SourceKey, and shred.${SourceKey}__<list> for each list)."
     }
     $pick = { param($name, $default) if ($Given.ContainsKey($name)) { $Given[$name] } elseif ($Existing) { $Existing[$name] } else { $default } }
     $r = [ordered]@{

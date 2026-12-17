@@ -200,12 +200,16 @@ public sealed class LogModel(AdminData admin) : AdminPage
 public sealed class FieldsModel(AdminData admin) : AdminPage
 {
     public List<ShredFieldRow> Fields { get; private set; } = [];
+    public List<ShredTableRow> ListsWithoutTable { get; private set; } = [];
     public string MaxColumns { get; private set; } = "400";
+    public string MaxTables { get; private set; } = "50";
 
     public async Task OnGetAsync()
     {
         Fields = await admin.ShredFieldsAsync();
+        ListsWithoutTable = await admin.ShredTablesWithoutTableAsync();
         MaxColumns = await admin.SettingAsync("MaxShredColumns", "400");
+        MaxTables = await admin.SettingAsync("MaxShredTables", "50");
         await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Fields", "viewed");
     }
 }

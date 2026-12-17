@@ -6,39 +6,57 @@
     var notColumns = Model.Fields.Count(f => f.Status != "Column");
 }
 <h1>Fields</h1>
-<p class="lede">Every element found in the records' JSON, by source. Each is a column of the source's shredded table, added by the load that first met it. Times are @Model.Zone.Name.</p>
+<p class="lede">Every value found in the records' JSON, at any depth, by source. A value inside an object is a column named by its path. A list is a table of its own, one row per item. Each table and column was added by the load that first met it. Times are @Model.Zone.Name.</p>
 @if (Model.Fields.Count == 0)
 {
     <p class="empty">No load has been merged yet, so no field is known.</p>
 }
 else
 {
-    @if (notColumns > 0)
+    @if (notColumns > 0 || Model.ListsWithoutTable.Count > 0)
     {
-        <p class="error" role="alert">@notColumns element(s) have no column and cannot be searched as a field. They are still in each record's raw JSON. "Over the limit" means the source reached @Model.MaxColumns columns (the setting MaxShredColumns); "Skipped" means the name cannot be used.</p>
+        <p class="error" role="alert">@notColumns value(s) and @Model.ListsWithoutTable.Count list(s) have no column or table and cannot be searched as a field. They are still in each record's raw JSON. The reason is beside each one. The limits are @Model.MaxColumns columns a table (MaxShredColumns) and @Model.MaxTables tables a source (MaxShredTables).</p>
     }
-    @foreach (var g in Model.Fields.GroupBy(f => f.SourceKey))
+    @foreach (var source in Model.Fields.GroupBy(f => f.SourceKey))
     {
-        <h2>@g.Key <small>@g.Count(f => f.Status == "Column") columns in shred.@g.Key</small></h2>
+        <h2>@source.Key</h2>
+        @foreach (var table in source.GroupBy(f => (f.TableName, f.ListElement)))
+        {
+            <h3>shred.@table.Key.TableName <small>@(table.Key.ListElement == "" ? "one row per record" : $"one row per item of {table.Key.ListElement}") · @table.Count(f => f.Status == "Column") columns</small></h3>
+            <div class="tablewrap">
+            <table>
+                <thead><tr><th scope="col">Field (what a search names)</th><th scope="col">Column</th><th scope="col">State</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col" class="num">Times met</th></tr></thead>
+                <tbody>
+                @foreach (var f in table)
+                {
+                    <tr>
+                        <td>@f.Element</td>
+                        <td>@f.ColumnName</td>
+                        <td>@(f.Status switch { "Column" => "Column", "OverLimit" => "Over the limit", _ => "Skipped" })@if (f.Reason is not null) {<br /><small>@f.Reason</small>}</td>
+                        <td class="nowrap">@T(f.FirstSeenUtc)</td>
+                        <td class="nowrap">@T(f.LastSeenUtc)</td>
+                        <td class="num">@f.TimesSeen.ToString("N0")</td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+            </div>
+        }
+    }
+    @if (Model.ListsWithoutTable.Count > 0)
+    {
+        <h2>Lists with no table</h2>
         <div class="tablewrap">
         <table>
-            <thead><tr><th scope="col">Element in the JSON</th><th scope="col">Column</th><th scope="col">State</th><th scope="col">Holds</th><th scope="col">First seen</th><th scope="col">Last seen</th><th scope="col" class="num">Records downloaded with it</th></tr></thead>
+            <thead><tr><th scope="col">Source</th><th scope="col">List</th><th scope="col">State</th><th scope="col">First seen</th><th scope="col" class="num">Times met</th></tr></thead>
             <tbody>
-            @foreach (var f in g)
+            @foreach (var l in Model.ListsWithoutTable)
             {
-                <tr>
-                    <td>@f.JsonKey</td>
-                    <td>@f.ColumnName</td>
-                    <td>@(f.Status switch { "Column" => "Column", "OverLimit" => "Over the limit", _ => "Skipped" })</td>
-                    <td>@(f.IsJson ? "Text, or JSON for an object or list" : "Text")</td>
-                    <td class="nowrap">@T(f.FirstSeenUtc)</td>
-                    <td class="nowrap">@T(f.LastSeenUtc)</td>
-                    <td class="num">@f.TimesSeen.ToString("N0")</td>
-                </tr>
+                <tr><td>@l.SourceKey</td><td>@l.Element</td><td>Over the limit: the source reached @Model.MaxTables tables</td><td class="nowrap">@T(l.FirstSeenUtc)</td><td class="num">@l.TimesSeen.ToString("N0")</td></tr>
             }
             </tbody>
         </table>
         </div>
     }
-    <p class="hint">"Records downloaded with it" counts each download, so a record re-read by a later load counts again: read it as how common the element is, not as a count of records held.</p>
+    <p class="hint">"Times met" counts each download, and each item of a list, so a record re-read by a later load counts again: read it as how common the value is, not as a count of records held.</p>
 }

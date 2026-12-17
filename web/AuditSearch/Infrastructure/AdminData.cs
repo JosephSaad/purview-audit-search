@@ -27,7 +27,8 @@ public sealed class SourceRow
 public sealed record RuleRow(int RuleId, string? SourceKey, string Field, string MatchValue, bool Enabled, string? Note, DateTime UpdatedUtc, string UpdatedBy);
 public sealed record GrantRow(int GrantId, string PrincipalSid, string PrincipalName, string PrincipalType, string Role, string GrantedBy, DateTime GrantedUtc);
 public sealed record RunRow(int RunId, DateTime StartedUtc, DateTime? EndedUtc, string Status, string? FailedStep, string? Detail, string? Host, DateTime? CertificateExpiresUtc);
-public sealed record ShredFieldRow(string SourceKey, string JsonKey, string? ColumnName, string Status, bool IsJson, DateTime FirstSeenUtc, DateTime LastSeenUtc, long TimesSeen);
+public sealed record ShredFieldRow(string SourceKey, string TableName, string ListElement, string Element, string? ColumnName, string Status, string? Reason, DateTime FirstSeenUtc, DateTime LastSeenUtc, long TimesSeen);
+public sealed record ShredTableRow(string SourceKey, string Element, string? TableName, string Status, DateTime FirstSeenUtc, long TimesSeen);
 public sealed record PurgeRow(int PurgeId, DateTime StartedUtc, DateTime? EndedUtc, DateTime CutoffUtc, int RetentionDays, bool WhatIf, long? RecordsDeleted);
 public sealed record ExclusionRow(string SourceKey, int LoadId, string Reason, long Records);
 public sealed record LogRow(long LogId, DateTime AtUtc, string UserName, string Action, string Path, string? Detail, int? Records, string? ClientIp);
@@ -53,15 +54,24 @@ public sealed class AdminData(Db db)
     public Task<List<(string SourceKey, string DisplayName)>> SourceNamesAsync() =>
         db.QueryAsync<(string, string)>("SELECT SourceKey, DisplayName FROM audit.Source ORDER BY SortOrder, SourceKey");
 
-    /// <summary>Every JSON element seen in each source, and the column it has in the source's shredded table.</summary>
+    /// <summary>Every value seen in each source's JSON, at any depth, with its table and column.</summary>
     public Task<List<ShredFieldRow>> ShredFieldsAsync() => db.QueryAsync<ShredFieldRow>("""
-        SELECT SourceKey, JsonKey, ColumnName, Status, IsJson, FirstSeenUtc, LastSeenUtc, TimesSeen
-        FROM audit.ShredField ORDER BY SourceKey, JsonKey
+        SELECT f.SourceKey, t.TableName, t.Element AS ListElement, f.Element, f.ColumnName, f.Status, f.Reason,
+               f.FirstSeenUtc, f.LastSeenUtc, f.TimesSeen
+        FROM audit.ShredField AS f
+        JOIN audit.ShredTable AS t ON t.TableId = f.TableId
+        ORDER BY f.SourceKey, t.TableId, f.Element
         """);
 
-    /// <summary>The elements a search can name: those with a column, by source.</summary>
-    public Task<List<(string SourceKey, string JsonKey)>> SearchableFieldsAsync() =>
-        db.QueryAsync<(string, string)>("SELECT SourceKey, JsonKey FROM audit.ShredField WHERE Status = 'Column' ORDER BY SourceKey, JsonKey");
+    /// <summary>The lists that got no table of their own (past MaxShredTables).</summary>
+    public Task<List<ShredTableRow>> ShredTablesWithoutTableAsync() => db.QueryAsync<ShredTableRow>("""
+        SELECT SourceKey, Element, TableName, Status, FirstSeenUtc, TimesSeen
+        FROM audit.ShredTable WHERE Status <> 'Table' ORDER BY SourceKey, Element
+        """);
+
+    /// <summary>The values a search can name: those with a column, by source.</summary>
+    public Task<List<(string SourceKey, string Element)>> SearchableFieldsAsync() =>
+        db.QueryAsync<(string, string)>("SELECT SourceKey, Element FROM audit.ShredField WHERE Status = 'Column' ORDER BY SourceKey, Element");
 
     public async Task<List<SourceRow>> SourcesAsync(bool withCounts)
     {

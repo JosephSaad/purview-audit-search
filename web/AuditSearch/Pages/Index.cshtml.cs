@@ -18,8 +18,8 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
 
     public List<(string SourceKey, string DisplayName)> Sources { get; private set; } = [];
     public SearchResult? Result { get; private set; }
-    /// <summary>The JSON elements that have a column, by source: what the field filter can name.</summary>
-    public List<(string SourceKey, string JsonKey)> Fields { get; private set; } = [];
+    /// <summary>The JSON values that have a column, by source: what the field filter can name.</summary>
+    public List<(string SourceKey, string Element)> Fields { get; private set; } = [];
     public string? Error { get; private set; }
     public int RetentionDays { get; private set; } = 180;
     public int MaxExport => Math.Clamp(options.Value.MaxExportRows, 1, 50000);
@@ -59,11 +59,11 @@ public sealed class IndexModel(SearchService search, AdminData admin, IOptions<A
         if (field is not null)
         {
             if (string.IsNullOrWhiteSpace(Q.Source)) { Error = "To search a field, choose the source it belongs to: fields are kept per source."; return null; }
-            if (!Fields.Any(f => f.SourceKey == Q.Source && string.Equals(f.JsonKey, field, StringComparison.Ordinal)))
+            if (!Fields.Any(f => f.SourceKey == Q.Source && string.Equals(f.Element, field, StringComparison.Ordinal)))
             {
-                var near = Fields.FirstOrDefault(f => f.SourceKey == Q.Source && string.Equals(f.JsonKey, field, StringComparison.OrdinalIgnoreCase));
-                Error = near.JsonKey is not null
-                    ? $"No record of that source has a field named \"{field}\". Field names match by case: did you mean \"{near.JsonKey}\"?"
+                var near = Fields.FirstOrDefault(f => f.SourceKey == Q.Source && string.Equals(f.Element, field, StringComparison.OrdinalIgnoreCase));
+                Error = near.Element is not null
+                    ? $"No record of that source has a field named \"{field}\". Field names match by case: did you mean \"{near.Element}\"?"
                     : $"No record of that source has a field named \"{field}\". The field list offers the names that exist.";
                 return null;
             }

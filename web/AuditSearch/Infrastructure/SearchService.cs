@@ -38,7 +38,7 @@ public sealed class SearchCriteria
         From = From, To = To,
         Source = Clean(Source, 32), Operation = Clean(Operation, 128), User = Clean(User, 512), Item = Clean(Item, 400),
         Location = Clean(Location, 1000), ObjectContains = Clean(ObjectContains, 400), ClientIp = Clean(ClientIp, 128),
-        RecordId = Clean(RecordId, 64), Field = Clean(Field, 256), FieldValue = Clean(FieldValue, 400),
+        RecordId = Clean(RecordId, 64), Field = Clean(Field, 1200), FieldValue = Clean(FieldValue, 400),
     };
 
     /// <summary>The filters as one line of JSON, for the access log: what was searched for, not what was found.</summary>

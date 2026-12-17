@@ -78,12 +78,16 @@ try {
 
     # ---- Load 1 -----------------------------------------------------------------------------------
     $sp = '"Workload":"SharePoint","SiteUrl":"https://contoso.sharepoint.com/sites/a","ClientIP":"10.0.0.1"'
+    # r1 carries lists: of objects (one with an object inside), of plain values, and of lists.
+    $r1 = '{' + $sp + ',"UserId":"avery@contoso.com","SourceFileName":"Budget.xlsx","ExtendedProperties":[{"Name":"A","Value":"1"},{"Name":"B","Value":"2","Extra":{"X":"y"}}],"Tags":["t1","t2"],"Matrix":[[1,2],[3]]}'
+    # r4 carries an object with an object inside.
+    $r4 = '{' + $sp + ',"UserId":"casey@contoso.com","AppAccessContext":{"AADSessionId":"abc","Client":{"Name":"Edge"}},"Custom Field":"it''s"}'
     Add-TestLoad -Start $t0 -End $t0.AddHours(1) -Records @(
-        @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"avery@contoso.com`",`"SourceFileName`":`"Budget.xlsx`"}" }
-        @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"avery@contoso.com`",`"SourceFileName`":`"Budget.xlsx`"}" }
+        @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
+        @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
         @{ Id = 'r2'; Operation = 'FileAccessed'; User = 'blake@contoso.com'; Service = 'OneDrive';   Json = '{"Workload":"OneDrive","UserId":"blake@contoso.com","SourceFileName":"Private.docx"}' }
         @{ Id = 'r3'; Operation = 'FileModified'; User = 'app@sharepoint';    Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"app@sharepoint`"}" }
-        @{ Id = 'r4'; Operation = 'FileDeleted';  User = 'casey@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"casey@contoso.com`",`"AppAccessContext`":{`"AADSessionId`":`"abc`"},`"Custom Field`":`"it's`"}" }
+        @{ Id = 'r4'; Operation = 'FileDeleted';  User = 'casey@contoso.com'; Service = 'SharePoint'; Json = $r4 }
     )
     Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
 
@@ -93,29 +97,41 @@ try {
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2) 'each stored record has one shredded row'
     $colRows = Invoke-TestSql -Sql "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint')"
     $cols = @(foreach ($row in $colRows) { [string] $row.name })
-    foreach ($c in 'Workload', 'SiteUrl', 'ClientIP', 'UserId', 'SourceFileName', 'AppAccessContext', 'Custom_Field') {
-        Check ($cols -contains $c) "the element behind [$c] is a column"
+    foreach ($c in 'Workload', 'SiteUrl', 'ClientIP', 'UserId', 'SourceFileName', 'Custom_Field', 'AppAccessContext_AADSessionId', 'AppAccessContext_Client_Name') {
+        Check ($cols -contains $c) "the value behind [$c] is a column"
     }
+    Check (-not ($cols -contains 'AppAccessContext') -and -not ($cols -contains 'ExtendedProperties')) 'an object or a list has no column of its own'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT SourceFileName FROM shred.SharePoint WHERE RecordId = 'r1'") -eq 'Budget.xlsx') 'a plain value is stored as its text'
-    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT JSON_VALUE(AppAccessContext, '$.AADSessionId') FROM shred.SharePoint WHERE RecordId = 'r4'") -eq 'abc') 'an object is stored as JSON that JSON_VALUE reads'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext_AADSessionId FROM shred.SharePoint WHERE RecordId = 'r4'") -eq 'abc') 'a value inside an object is a column named by its path'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext_Client_Name FROM shred.SharePoint WHERE RecordId = 'r4'") -eq 'Edge') 'and two objects down'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Element FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND ColumnName = N'AppAccessContext_Client_Name'") -eq 'AppAccessContext.Client.Name') 'its field is named by its path with dots'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Custom_Field FROM shred.SharePoint WHERE RecordId = 'r4'") -eq "it's") 'an element whose name has a space gets a column named with an underscore'
-    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND JsonKey = N'AppAccessContext' AND IsJson = 1") -eq 1) 'the list marks the object element'
+
+    # ---- Lists ------------------------------------------------------------------------------------
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1'") -eq 2) 'a list is a table, one row an item, the duplicate record not shredded twice'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT CONCAT(Name, N'|', Value, N'|', Extra_X) FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1' AND RowPath = '1'") -eq 'B|2|y') 'each item''s values are its columns, an object inside it too'
+    Check ((Invoke-TestSql -Scalar -Sql "SELECT Extra_X FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1' AND RowPath = '0'") -is [DBNull]) 'and NULL for an item without it'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Element FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND ColumnName = N'Extra_X'") -eq 'ExtendedProperties[].Extra.X') 'a value in a list is named with []'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT STRING_AGG(Value, N',') WITHIN GROUP (ORDER BY RowPath) FROM shred.SharePoint__Tags WHERE RecordId = 'r1'") -eq 't1,t2') 'a list of plain values has one column, Value'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT TableName FROM audit.ShredTable WHERE SourceKey = 'SharePoint' AND Element = N'Matrix[][]'") -eq 'SharePoint__Matrix_2') 'a list of lists is a table again, its name made unique'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT STRING_AGG(CONCAT(RowPath, N'=', Value), N',') WITHIN GROUP (ORDER BY RowPath) FROM shred.SharePoint__Matrix_2 WHERE RecordId = 'r1'") -eq '0.0=1,0.1=2,1.0=3') 'its rows carry both positions'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Tags WHERE RecordId = 'r4'") -eq 0) 'a record without the list has no rows in it'
     Check ((Invoke-TestSql -Scalar -Sql "SELECT SourceFileName FROM shred.SharePoint WHERE RecordId = 'r4'") -is [DBNull]) 'an element a record does not have is NULL'
 
     # ---- Load 2: a record again, and a record with an element never seen ------------------------------
     Add-TestLoad -Start $t0.AddHours(1) -End $t0.AddHours(2) -Records @(
-        @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"avery@contoso.com`",`"SourceFileName`":`"Budget.xlsx`"}" }
+        @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
         @{ Id = 'r5'; Operation = 'FileAccessed'; User = 'drew@contoso.com';  Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"drew@contoso.com`",`"BrandNewElement`":42,`"AppAccessContext`":`"plain`",`"workload`":`"lower`"}" }
     )
     Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
 
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 3) 'load 2 added one record; the one already stored was not stored again'
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT TOP (1) RowsAlreadyLoaded FROM audit.Load ORDER BY LoadId DESC') -eq 1) 'and counted it as already loaded'
-    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 3) 'nor shredded again'
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 3 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties') -eq 2) 'nor shredded again, its lists neither'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'BrandNewElement'") -eq 1) 'the new element became a column'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT BrandNewElement FROM shred.SharePoint WHERE RecordId = 'r5'") -eq '42') 'holding the new record''s value, a number as its text'
     Check ((Invoke-TestSql -Scalar -Sql "SELECT BrandNewElement FROM shred.SharePoint WHERE RecordId = 'r1'") -is [DBNull]) 'and NULL for the records before it'
-    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext FROM shred.SharePoint WHERE RecordId = 'r5'") -eq 'plain') 'an element seen as an object keeps a plain value too'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext FROM shred.SharePoint WHERE RecordId = 'r5'") -eq 'plain') 'a path seen as an object and as a plain value gets a column for the plain value'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT ColumnName FROM audit.ShredField WHERE SourceKey = 'SharePoint' AND JsonKey = N'workload'") -eq 'workload_2') 'an element differing only by case gets its own column (workload_2)'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT workload_2 FROM shred.SharePoint WHERE RecordId = 'r5'") -eq 'lower') 'holding its own value'
 
@@ -132,13 +148,31 @@ try {
     Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r5') 'a search by a shredded field finds the record'
     $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'Custom Field'; '@value' = 'it*' }
     Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r4') 'by the start of its value too'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'AppAccessContext.Client.Name'; '@value' = 'Ed*' }
+    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r4') 'by a value two objects down'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'ExtendedProperties[].Name'; '@value' = 'B' }
+    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r1') 'by a value in any item of a list'
+    $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'Tags[]'; '@value' = 't2' }
+    Check ($hit.Count -eq 1 -and [string] $hit[0].RecordId -eq 'r1') 'by an item of a list of plain values'
     $hit = & $search @{ '@src' = 'SharePoint'; '@field' = 'NoSuchElement'; '@value' = 'x' }
     Check ($hit.Count -eq 0) 'a field the source does not have matches nothing'
     $hit = & $search @{ '@src' = 'PowerBI'; '@field' = 'BrandNewElement'; '@value' = '42' }
     Check ($hit.Count -eq 0) 'nor does another source''s field'
 
+    # ---- Rebuild ----------------------------------------------------------------------------------
+    Invoke-TestSql -Sql 'EXEC audit.usp_RebuildShred @Reset = 1;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 3 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties') -eq 2 -and [string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext_Client_Name FROM shred.SharePoint WHERE RecordId = 'r4'") -eq 'Edge') 'a rebuild from the raw records gives the same rows'
+    Invoke-TestSql -Sql 'EXEC audit.usp_RebuildShred;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 3 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint__Matrix_2') -eq 3) 'and one with nothing missing adds nothing'
+
     # ---- Purge ------------------------------------------------------------------------------------
-    Invoke-TestSql -Sql "UPDATE audit.AuditRecord SET CreatedUtc = DATEADD(DAY, -200, CreatedUtc) WHERE RecordId = 'r1'; UPDATE shred.SharePoint SET CreatedUtc = DATEADD(DAY, -200, CreatedUtc) WHERE RecordId = 'r1';" | Out-Null
+    Invoke-TestSql -Sql @'
+UPDATE audit.AuditRecord SET CreatedUtc = DATEADD(DAY, -200, CreatedUtc) WHERE RecordId = 'r1';
+DECLARE @s NVARCHAR(MAX);
+SELECT @s = STRING_AGG(CAST(N'UPDATE shred.' + QUOTENAME(name) + N' SET CreatedUtc = DATEADD(DAY, -200, CreatedUtc) WHERE RecordId = ''r1'';' AS NVARCHAR(MAX)), N' ')
+FROM sys.tables WHERE schema_id = SCHEMA_ID(N'shred');
+EXEC (@s);
+'@ | Out-Null
     $hit = & $search @{ '@item' = 'Budg*' }
     Check ($hit.Count -eq 0) 'a record past retention is not shown, before any purge'
     Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch;' | Out-Null
@@ -146,6 +180,7 @@ try {
     Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;' | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'r1'") -eq 0) 'the purge deleted the record past retention'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId = 'r1'") -eq 0) 'and its shredded row'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1'") + [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Matrix_2 WHERE RecordId = 'r1'") -eq 0) 'and the rows of its lists'
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2) 'and nothing else'
 
     # ---- The source tool ------------------------------------------------------------------------------
@@ -160,7 +195,21 @@ try {
 
     # ---- Again ------------------------------------------------------------------------------------
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
-    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'BrandNewElement'") -eq 1) 'the installer run again keeps the records and the added columns'
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'BrandNewElement'") -eq 1 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2) 'the installer run again keeps the records, the shredded rows and the added columns'
+
+    # ---- Upgrade from the first shape (top-level elements only) -----------------------------------------
+    Invoke-TestSql -Sql @'
+DECLARE @s NVARCHAR(MAX);
+SELECT @s = STRING_AGG(CAST(N'DROP TABLE shred.' + QUOTENAME(name) + N';' AS NVARCHAR(MAX)), N' ') FROM sys.tables WHERE schema_id = SCHEMA_ID(N'shred');
+EXEC (@s);
+DROP TABLE audit.ShredField;
+DROP TABLE audit.ShredTable;
+CREATE TABLE audit.ShredField (SourceKey VARCHAR(32) NOT NULL, JsonKey NVARCHAR(256) NOT NULL, ColumnName SYSNAME NULL, Status VARCHAR(16) NOT NULL, IsJson BIT NOT NULL);
+CREATE TABLE shred.SharePoint (CreatedUtc DATETIME2(7) NOT NULL, RecordId VARCHAR(64) NOT NULL, AppAccessContext NVARCHAR(MAX) NULL);
+'@ | Out-Null
+    & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2 -and [string] (Invoke-TestSql -Scalar -Sql "SELECT AppAccessContext_Client_Name FROM shred.SharePoint WHERE RecordId = 'r4'") -eq 'Edge') 'the installer upgrades the first shape and shreds every record again'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.PipelineSetting WHERE Name = N'ShredRebuildPending'") -eq 0) 'and clears its mark, so the next run does not rebuild'
     Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
     Check ($true) 'a merge with nothing waiting says so and does nothing'
 }

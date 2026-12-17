@@ -26,8 +26,9 @@ $r = Resolve-SourceChange -SourceKey 'SharePoint' -Existing $sp -Given @{ Requir
 Check ($null -eq $r.RequiredService) "a value given as '' is emptied"
 
 Check (Refused { Resolve-SourceChange -SourceKey 'SharePoint' -Existing $sp -Given @{ Services = '' } } '*every audit record in the tenant*') 'a source left with no filter is refused'
+Check (Refused { Resolve-SourceChange -SourceKey 'Share__Point' -Existing $null -Given @{ Services = 'SharePoint' } } '*single underscores*') 'a key with two underscores is refused: it could take a list table''s name'
 Check (Refused { Resolve-SourceChange -SourceKey 'X' -Existing $null -Given @{ Services = 'A,B'; RecordTypes = 'T' } } '*one service*') 'record types with two services is refused'
-Check (Refused { Resolve-SourceChange -SourceKey 'bad key' -Existing $null -Given @{ Services = 'A' } } '*letters, digits and underscore*') 'a key that cannot name a table is refused'
+Check (Refused { Resolve-SourceChange -SourceKey 'bad key' -Existing $null -Given @{ Services = 'A' } } '*letters, digits and single underscores*') 'a key that cannot name a table is refused'
 Check (Refused { Resolve-SourceChange -SourceKey '1st' -Existing $null -Given @{ Services = 'A' } } '*start with a letter*') 'so is one starting with a digit'
 Check (Refused { Resolve-SourceChange -SourceKey 'X' -Existing $null -Given @{ Operations = ('Op,' * 600) + 'Z' + ('a' * 2100) } } '*Split it into two sources*') 'a filter too long for the table is refused, not cut'
 

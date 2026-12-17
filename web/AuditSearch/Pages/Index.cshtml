@@ -35,11 +35,11 @@
         <label>Record id <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
     </div>
     <div class="row">
-        <label>Field (any element of the record)
-            <input name="Field" value="@q.Field" list="fields" placeholder="UserAgent" maxlength="256" autocomplete="off" />
+        <label>Field (any value in the record, at any depth)
+            <input name="Field" value="@q.Field" list="fields" placeholder="AppAccessContext.ClientAppName" maxlength="1200" autocomplete="off" />
         </label>
         <datalist id="fields">
-            @foreach (var f in Model.Fields.Select(f => f.JsonKey).Distinct(StringComparer.Ordinal).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            @foreach (var f in Model.Fields.Select(f => f.Element).Distinct(StringComparer.Ordinal).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
             {
                 <option value="@f"></option>
             }
