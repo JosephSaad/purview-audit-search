@@ -27,7 +27,9 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     public string? Error { get; private set; }
     [TempData] public string? Message { get; set; }
     public int RetentionDays { get; private set; } = 180;
-    public int MaxExport => Math.Clamp(options.Value.MaxExportRows, 1, 50000);
+    /// <summary>Most rows in one summary file. The rows stream to a temporary file, never all in memory, so a million fits.</summary>
+    public const int MaxExportCeiling = 1_000_000;
+    public int MaxExport => Math.Clamp(options.Value.MaxExportRows, 1, MaxExportCeiling);
     /// <summary>With the raw JSON a row is several kilobytes: fewer rows in one file.</summary>
     public int MaxExportRaw => Math.Min(MaxExport, 10000);
 
@@ -168,20 +170,26 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             var owners = Cat.SourcesOf(Q.Category);
             if (owners.Count == 1) Q.Source = owners[0];
         }
+        /* A date a person could not have meant (year 1, year 9999) is refused, not computed with: AddHours on it throws. */
+        if (!Plausible(Q.From) || !Plausible(Q.To)) { _badDates = true; Q.From = Q.To = null; }
         var now = Zone.ToLocal(DateTime.UtcNow);
         now = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0);
         var quick = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
-        if (quick.Code is not null)
-        {
-            Q.To = now.AddMinutes(1);
-            Q.From = Q.To.Value - quick.Span;
-        }
-        else if (Q.From is null && Q.To is null)
+        if (quick.Code is null && Q.From is null && Q.To is null)
         {
             /* The form opens on the last 24 hours. */
             Q.Range = "24h";
-            Q.To = now.AddMinutes(1);
-            Q.From = Q.To.Value.AddHours(-24);
+            quick = SearchCriteria.Ranges.First(r => r.Code == "24h");
+        }
+        if (quick.Code is not null)
+        {
+            /* Worked out in UTC and only shown in local time: in the hour the clocks go back, local "now" happens
+               twice, and turning it back into UTC picks the first, an hour early. A day is also 24 real hours. */
+            var nowUtc = DateTime.UtcNow;
+            var toUtc = new DateTime(nowUtc.Year, nowUtc.Month, nowUtc.Day, nowUtc.Hour, nowUtc.Minute, 0, DateTimeKind.Utc).AddMinutes(1);
+            _quickUtc = (toUtc - quick.Span, toUtc);
+            Q.To = Zone.ToLocal(toUtc);
+            Q.From = Zone.ToLocal(toUtc - quick.Span);
         }
         else
         {
@@ -194,7 +202,14 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     /// <summary>The form's dates as UTC, or the reason the search cannot run, in words.</summary>
     (DateTime FromUtc, DateTime ToUtc)? Check()
     {
+        if (_badDates) { Error = "Give dates between the years 2000 and 2100."; return null; }
         if (Q.From >= Q.To) { Error = "The start of the time range must be before its end."; return null; }
+        /* The activities go to SQL Server as one comma-separated NVARCHAR(4000): a comma inside one would split it,
+           and a longer list would be cut short silently, so the answer would not be what the log says was asked. */
+        if (Q.Ops.Any(o => o.Contains(',')) || string.Join(',', Q.Ops).Length > 4000)
+        {
+            Error = "Those activities cannot be searched together: choose their kind instead."; return null;
+        }
         if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That service is not one of the services collected."; return null; }
         if (Q.Ops.Count > SearchCriteria.MaxOperations) { Error = $"Tick at most {SearchCriteria.MaxOperations} activities, or choose their kind instead."; return null; }
         if (Q.F.Count > SearchCriteria.MaxFilters) { Error = $"Use at most {SearchCriteria.MaxFilters} refine rows."; return null; }
@@ -224,8 +239,12 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
                 return null;
             }
         }
-        return (Zone.ToUtc(Q.From!.Value), Zone.ToUtc(Q.To!.Value));
+        return _quickUtc ?? (Zone.ToUtc(Q.From!.Value), Zone.ToUtc(Q.To!.Value));
     }
+
+    (DateTime FromUtc, DateTime ToUtc)? _quickUtc;
+    bool _badDates;
+    static bool Plausible(DateTime? d) => d is null || d.Value.Year is >= 2000 and <= 2100;
 
     /// <summary>A paired path (List[Key=k].Field) is searched as two values of the list's items; any other path as itself.</summary>
     static string Pathless(string field) => Plain.Pair(field) is { } p ? $"{p.List}[].{p.Field}" : field;
@@ -255,27 +274,52 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         await PrepareAsync();
         if (Check() is not { } range) return Page();
         var max = Raw ? MaxExportRaw : MaxExport;
-        var result = await TrySearchAsync(range, 1, max, Raw, facets: false);
-        if (result is null) return Page();
-        await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=Export", Q.Describe(result.FromUtc, result.ToUtc) + (Raw ? " +raw" : ""), result.Rows.Count);
 
-        var sb = new StringBuilder();
-        var time = $"Time ({Zone.Name})";
-        string[] head = [time, "TimeUtc", "What happened", "Summary", "Kind", "RecordId", "Source", "RecordType", "Operation", "Service", "User", "UserType", "Item", "Location", "ObjectId", "ClientIp", "Result"];
-        Csv.Line(sb, Raw ? [.. head, "AuditData"] : head);
-        foreach (var r in result.Rows)
+        /* The rows go from SQL Server into a temporary file as they arrive, so a million rows never sit in memory.
+           Nothing is sent until the file is whole and the export is logged with the rows it holds: a failure on the
+           way sends nothing. The file is deleted when it has been sent, or as soon as anything fails. */
+        var path = Path.Combine(Path.GetTempPath(), $"auditsearch-export-{Guid.NewGuid():N}.csv");
+        var file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 << 16, FileOptions.DeleteOnClose | FileOptions.Asynchronous);
+        try
         {
-            var utc = r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
-            string?[] cells = [Zone.Show(r.CreatedUtc), utc, Cat.NameOf(r.SourceKey, r.Operation), Cat.Sentence(r), Cat.CategoryOf(r.SourceKey, r.Operation),
-                r.RecordId, r.SourceKey, r.RecordType, r.Operation, r.Service, r.UserId, r.UserType, r.ItemName, r.Location, r.ObjectId, r.ClientIp, r.ResultStatus];
-            Csv.Line(sb, Raw ? [.. cells, r.AuditData] : cells);
+            ExportResult? result;
+            await using (var w = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), 1 << 16, leaveOpen: true))
+            {
+                var line = new StringBuilder(2048);
+                string[] head = [$"Time ({Zone.Name})", "TimeUtc", "What happened", "Summary", "Kind", "RecordId", "Source", "RecordType", "Operation", "Service", "User", "UserType", "Item", "Location", "ObjectId", "ClientIp", "Result"];
+                Csv.Line(line, Raw ? [.. head, "AuditData"] : head);
+                await w.WriteAsync(line);
+                result = await TryExportAsync(range, max, Raw, async r =>
+                {
+                    line.Clear();
+                    var utc = r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+                    string?[] cells = [Zone.Show(r.CreatedUtc), utc, Cat.NameOf(r.SourceKey, r.Operation), Cat.Sentence(r), Cat.CategoryOf(r.SourceKey, r.Operation),
+                        r.RecordId, r.SourceKey, r.RecordType, r.Operation, r.Service, r.UserId, r.UserType, r.ItemName, r.Location, r.ObjectId, r.ClientIp, r.ResultStatus];
+                    Csv.Line(line, Raw ? [.. cells, r.AuditData] : cells);
+                    await w.WriteAsync(line);
+                });
+                /* A file that stops at the limit says so in its last line, so nobody takes it for the whole answer. */
+                if (result is not null && StoppedAtLimit(result, max))
+                {
+                    line.Clear();
+                    Csv.Line(line, $"Stopped at {max:N0} rows: more records match. Narrow the search and export again.");
+                    await w.WriteAsync(line);
+                }
+            }
+            if (result is null) { await file.DisposeAsync(); return Page(); }
+            await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=Export", Q.Describe(result.FromUtc, result.ToUtc) + (Raw ? " +raw" : ""), result.Written);
+            file.Position = 0;
+            return File(file, "text/csv", $"audit-search-{DateTime.UtcNow:yyyyMMdd-HHmmss}Z.csv");   // disposed, so deleted, once sent
         }
-        /* A file that stops at the limit says so in its last line, so nobody takes it for the whole answer. */
-        if (result.Rows.Count >= max && result.Matches > max)
-            Csv.Line(sb, $"Stopped at {max:N0} rows: more records match. Narrow the search and export again.");
-        var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
-        return File(bytes, "text/csv", $"audit-search-{DateTime.UtcNow:yyyyMMdd-HHmmss}Z.csv");
+        catch
+        {
+            await file.DisposeAsync();
+            throw;
+        }
     }
+
+    /// <summary>The file holds as many rows as it may, and the count, taken to one past that, found more.</summary>
+    public static bool StoppedAtLimit(ExportResult result, int max) => result.Written >= max && result.Matches > max;
 
     /// <summary>Keeps this search under a name, for this person only.</summary>
     public async Task<IActionResult> OnPostSaveAsync(string? name, string? query)
@@ -284,7 +328,9 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         query = query?.Trim() ?? "";
         if (name.Length is 0 or > 100) { Message = "Give the search a name of up to 100 characters."; return RedirectToPage(); }
         /* Only a query string of this page is kept: a saved search is a link to this site, never anywhere else. */
-        if (!query.StartsWith('?') || query.Length > 4000 || query.Contains("//") || query.Contains('\\'))
+        /* Printable ASCII only, as the site's own links are: a line break or other character would be stored and then
+           refused by the server as a redirect, a 500 after the save. */
+        if (!query.StartsWith('?') || query.Length > 4000 || query.Contains("//") || query.Contains('\\') || query.Any(ch => ch is < '!' or > '~'))
         {
             Message = "That search could not be saved: run it first, then save it.";
             return RedirectToPage();
@@ -303,9 +349,16 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         return RedirectToPage();
     }
 
-    async Task<SearchResult?> TrySearchAsync((DateTime FromUtc, DateTime ToUtc) range, int page, int size, bool raw, bool facets)
+    Task<SearchResult?> TrySearchAsync((DateTime FromUtc, DateTime ToUtc) range, int page, int size, bool raw, bool facets) =>
+        TryAsync(() => search.SearchAsync(Q, range.FromUtc, range.ToUtc, page, size, raw, facets));
+
+    Task<ExportResult?> TryExportAsync((DateTime FromUtc, DateTime ToUtc) range, int max, bool raw, Func<AuditRow, Task> write) =>
+        TryAsync(() => search.ExportAsync(Q, range.FromUtc, range.ToUtc, max, raw, write));
+
+    /// <summary>Runs a search; a timeout, a refusal or an unreachable database becomes the page's error, not an exception.</summary>
+    async Task<T?> TryAsync<T>(Func<Task<T>> run) where T : class
     {
-        try { return await search.SearchAsync(Q, range.FromUtc, range.ToUtc, page, size, raw, facets); }
+        try { return await run(); }
         catch (SearchTimeoutException ex)
         {
             Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a person, an interaction, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave.";

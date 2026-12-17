@@ -16,13 +16,18 @@ public sealed class AccessLogUnavailableException(Exception inner) : Exception("
 public sealed class AccessLog(Db db, IHttpContextAccessor http)
 {
     public const string Search = "Search", View = "View", Export = "Export", Denied = "Denied", Admin = "Admin";
+    /// <summary>
+    /// Well above the longest search the form accepts (10 refine rows of 1,600 characters, 60 activities of 128 and
+    /// the other fields come to about 26,000), so a search's filters are never cut. The column is NVARCHAR(MAX).
+    /// </summary>
+    public const int MaxDetail = 64000;
 
     public async Task WriteAsync(Viewer viewer, string action, string path, string? detail, int? records = null)
     {
         var args = new
         {
             sid = Cut(viewer.Sid, 184), name = Cut(viewer.Name, 256), action = Cut(action, 16), path = Cut(path, 400),
-            detail = Cut(detail, 4000), records, ip = Cut(http.HttpContext?.Connection.RemoteIpAddress?.ToString(), 64),
+            detail = Cut(detail, MaxDetail), records, ip = Cut(http.HttpContext?.Connection.RemoteIpAddress?.ToString(), 64),
         };
         const string sql = "INSERT INTO app.AccessLog (UserSid, UserName, Action, Path, Detail, Records, ClientIp) VALUES (@sid, @name, @action, @path, @detail, @records, @ip)";
         try { await db.ExecuteAsync(sql, args, timeout: 15); }

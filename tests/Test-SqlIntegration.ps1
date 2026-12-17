@@ -222,6 +222,24 @@ try {
     Check ($ds.Tables.Count -eq 3 -and @($facet | Where-Object { $_.Dimension -eq 'Interaction' -and $_.Value -eq 'FileAccessed' -and [int] $_.Records -eq 2 }).Count -eq 1) 'facets count the matches by activity'
     Check (@($facet | Where-Object { $_.Dimension -eq 'Person' }).Count -eq 3 -and [int] $facet[0].Sampled -eq 3) 'and by person, saying how many they counted'
 
+    # The CSV export: a page as big as its limit, counted to one past a cap below the matches, and page numbers that
+    # would overflow an INT at that size.
+    function Export([hashtable] $P) {
+        $c = [System.Data.SqlClient.SqlConnection]::new($b.ConnectionString)
+        try {
+            $c.Open(); $cmd = $c.CreateCommand()
+            $cmd.CommandText = 'EXEC app.usp_SearchAuditRecords @FromUtc = @f, @ToUtc = @t, @Page = @p, @PageSize = @s, @CountCap = @cap;'
+            [void] $cmd.Parameters.AddWithValue('@f', $t0.AddDays(-1)); [void] $cmd.Parameters.AddWithValue('@t', $now)
+            foreach ($k in $P.Keys) { [void] $cmd.Parameters.AddWithValue($k, $P[$k]) }
+            $set = [System.Data.DataSet]::new(); [void] [System.Data.SqlClient.SqlDataAdapter]::new($cmd).Fill($set); $set
+        }
+        finally { $c.Dispose() }
+    }
+    $ex = Export @{ '@p' = 1; '@s' = 1000000; '@cap' = 2 }
+    Check (@($ex.Tables[0].Rows).Count -eq 3 -and [int] $ex.Tables[1].Rows[0].Matches -eq 3 -and [int] $ex.Tables[1].Rows[0].CountCap -eq 2) 'an export of a million rows a page returns every match, counted to one past its cap'
+    $ex = Export @{ '@p' = 2147483647; '@s' = 5000000; '@cap' = 5000000 }
+    Check ($ex.Tables.Count -ge 2 -and @($ex.Tables[0].Rows).Count -eq 0 -and [int] $ex.Tables[1].Rows[0].CountCap -eq 1000000) 'a page past the end at more than the ceiling returns nothing, and no INT overflow'
+
     Invoke-TestSql -Sql "DELETE FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileDeleted'; UPDATE app.Interaction SET Name = N'Opened (ours)', Edited = 1 WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed';" | Out-Null
     $hit = & $search @{ '@cat' = '~other' }
     Check ((Ids $hit) -eq 'r4') 'an operation the catalog does not name is found under "not named"'

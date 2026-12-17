@@ -136,6 +136,10 @@ foreach ($a in $BootstrapAdmins) {
     if (-not (Test-BootstrapAdmin $a)) { throw "-BootstrapAdmins '$a' is not DOMAIN\name. The site matches these on the sign-in name: a group or a UPN never matches. Grant groups in Admin > Access. Nothing was changed." }
 }
 if ($AppPoolCredential -and -not $AppPoolIdentity) { $AppPoolIdentity = $AppPoolCredential.UserName; $PSBoundParameters['AppPoolIdentity'] = $AppPoolIdentity }
+if ($PSBoundParameters.ContainsKey('AppPoolIdentity') -and $AppPoolIdentity -and -not $AppPoolIdentity.EndsWith('$') -and -not $AppPoolCredential) {
+    # Written without one, the pool's stored password became empty and the pool stopped starting.
+    throw "-AppPoolIdentity '$AppPoolIdentity' is an ordinary account: give its password with -AppPoolCredential (Get-Credential), or use a gMSA (a name ending in `$). Nothing was changed."
+}
 if ($CertificateThumbprint) {
     $CertificateThumbprint = ConvertTo-Thumbprint $CertificateThumbprint
     if (-not (Test-Path "Cert:\LocalMachine\My\$CertificateThumbprint")) { throw "The certificate $CertificateThumbprint is not in Local Computer > Personal. Nothing was changed." }
@@ -281,9 +285,18 @@ try {
             # New-Website -Ssl makes the binding without SNI; a host-name binding needs it to share port 443.
             Set-WebBinding -Name $SiteName -BindingInformation "*:${Port}:$HostName" -PropertyName sslFlags -Value 1
         }
-        (Get-WebBinding -Name $SiteName -Protocol https -Port $Port -HostHeader $HostName).AddSslCertificate($CertificateThumbprint, 'My')
+        # A binding that has a certificate already refuses a second one ("file already exists"), which stopped a
+        # rerun or a renewal half way: the old one is taken off first.
+        $binding = Get-WebBinding -Name $SiteName -Protocol https -Port $Port -HostHeader $HostName
+        if ("$($binding.certificateHash)" -ne $CertificateThumbprint) {
+            if ($binding.certificateHash) { $binding.RemoveSslCertificate() }
+            $binding.AddSslCertificate($CertificateThumbprint, 'My')
+        }
+        foreach ($plain in @(Get-WebBinding -Name $SiteName -Protocol http)) {
+            Write-Warning "The site still answers on HTTP ($($plain.bindingInformation)), unencrypted. Remove that binding in IIS Manager if it is not needed."
+        }
     }
-    elseif ($site.NewBinding) {
+    elseif ($site.NewBinding -and -not ($siteBefore -and (Get-WebBinding -Name $SiteName -Protocol https))) {
         $proto = 'http'
         if (-not (Get-WebBinding -Name $SiteName -Protocol http -Port $Port -HostHeader $HostName)) {
             New-WebBinding -Name $SiteName -Protocol http -Port $Port -HostHeader $HostName
@@ -291,7 +304,9 @@ try {
         Write-Warning 'No -CertificateThumbprint: the site answers on HTTP only. Windows authentication still protects it, but audit records then cross the network unencrypted: use HTTPS in production.'
     }
     else {
-        # No binding asked for: the site keeps its own.
+        # No binding asked for, or a new host name or port for an HTTPS site without its certificate: the site keeps
+        # its own. An HTTP binding next to the HTTPS one would send audit records unencrypted.
+        if ($site.NewBinding) { Write-Warning 'The site uses HTTPS: give -CertificateThumbprint with -HostName or -Port to change its binding. Its bindings were kept.' }
         $have = @(Get-WebBinding -Name $SiteName | Sort-Object { if ($_.protocol -eq 'https') { 0 } else { 1 } })
         $proto = 'http'
         if ($have) {
@@ -306,7 +321,9 @@ try {
     Set-WebConfigurationProperty -PSPath 'IIS:\' -Location $SiteName -Filter 'system.webServer/security/authentication/anonymousAuthentication' -Name enabled -Value $false
     Set-WebConfigurationProperty -PSPath 'IIS:\' -Location $SiteName -Filter 'system.webServer/security/authentication/windowsAuthentication' -Name enabled -Value $true
     # Kerberos for a host name registered on the app-pool account (the SPN below) needs the pool's own credentials.
-    Set-WebConfigurationProperty -PSPath 'IIS:\' -Location $SiteName -Filter 'system.webServer/security/authentication/windowsAuthentication' -Name useAppPoolCredentials -Value ([bool] $AppPoolIdentity)
+    Set-WebConfigurationProperty -PSPath 'IIS:\' -Location $SiteName -Filter 'system.webServer/security/authentication/windowsAuthentication' -Name useAppPoolCredentials -Value ([bool] $AppPoolIdentity -and [bool] $HostName)
+    # Kerberos only: a host name's SPN is registered to the pool's account (setspn, below). Without a host name the
+    # browser asks for HTTP/<server>, the computer's own SPN, which the pool's account cannot decrypt.
 
     # The app pool writes its logs and reads the rest; the settings file is not for other accounts on the server.
     $acl = Get-Acl (Join-Path $PhysicalPath 'logs')

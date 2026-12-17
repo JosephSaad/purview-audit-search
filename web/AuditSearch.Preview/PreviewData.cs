@@ -354,18 +354,7 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
 
     public override Task<SearchResult> SearchAsync(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
     {
-        var cat = data.Catalog;
-        var cutoff = DateTime.UtcNow.AddDays(-180);
-        if (fromUtc < cutoff) fromUtc = cutoff;
-        var m = data.Records.Where(r => r.CreatedUtc >= fromUtc && r.CreatedUtc < toUtc
-                && (c.Source is null || r.SourceKey == c.Source)
-                && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
-                && (c.Ops.Count == 0 || c.Ops.Contains(r.Operation!))
-                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Text(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
-                && (c.RecordId is null || r.RecordId == c.RecordId)
-                && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
-                && c.F.All(f => Refine(r, f)))
-            .ToList();
+        var m = Matching(c, ref fromUtc, toUtc);
         var rows = m.Skip((Math.Max(1, page) - 1) * pageSize).Take(pageSize).ToList();
         List<FacetRow> facets = [];
         if (withFacets)
@@ -376,6 +365,32 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
             facets.AddRange(s.Where(r => r.Location is not null).GroupBy(r => r.Location!).OrderByDescending(g => g.Count()).Take(10).Select(g => new FacetRow("Location", null, g.Key, g.Count(), s.Count, 20000)));
         }
         return Task.FromResult(new SearchResult(rows, Math.Min(m.Count, 10001), 10000, fromUtc, toUtc, facets));
+    }
+
+    /// <summary>Like the procedure: the first maxRows rows, and the count taken to one past maxRows.</summary>
+    public override async Task<ExportResult> ExportAsync(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write)
+    {
+        var m = Matching(c, ref fromUtc, toUtc);
+        var written = 0;
+        foreach (var r in m.Take(maxRows)) { await write(r); written++; }
+        return new ExportResult(written, Math.Min(m.Count, maxRows + 1), fromUtc, toUtc);
+    }
+
+    List<AuditRow> Matching(SearchCriteria c, ref DateTime fromUtc, DateTime toUtc)
+    {
+        var cat = data.Catalog;
+        var cutoff = DateTime.UtcNow.AddDays(-180);
+        if (fromUtc < cutoff) fromUtc = cutoff;
+        var from = fromUtc;
+        return data.Records.Where(r => r.CreatedUtc >= from && r.CreatedUtc < toUtc
+                && (c.Source is null || r.SourceKey == c.Source)
+                && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
+                && (c.Ops.Count == 0 || c.Ops.Contains(r.Operation!))
+                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Text(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
+                && (c.RecordId is null || r.RecordId == c.RecordId)
+                && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
+                && c.F.All(f => Refine(r, f)))
+            .ToList();
     }
 
     public override Task<AuditRecordDetail?> GetAsync(string recordId)

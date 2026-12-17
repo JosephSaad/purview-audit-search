@@ -12,7 +12,81 @@ namespace AuditSearch.Tests;
 public class PageTests : IClassFixture<PreviewFactory>
 {
     readonly HttpClient _client;
-    public PageTests(PreviewFactory factory) => _client = factory.CreateClient(new() { AllowAutoRedirect = false });
+    readonly PreviewFactory _factory;
+    public PageTests(PreviewFactory factory)
+    {
+        _factory = factory;
+        _client = factory.CreateClient(new() { AllowAutoRedirect = false });
+    }
+
+    [Fact]
+    public async Task An_export_holds_every_match_logs_its_rows_and_leaves_no_file_behind()
+    {
+        var before = Directory.GetFiles(Path.GetTempPath(), "auditsearch-export-*.csv").Length;
+        var r = await _client.GetAsync("/?handler=Export&run=1&Range=7d");
+        Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+        Assert.Equal("text/csv", r.Content.Headers.ContentType?.MediaType);
+        var bytes = await r.Content.ReadAsByteArrayAsync();
+        Assert.Equal([0xEF, 0xBB, 0xBF], bytes[..3]);   // Excel reads it as UTF-8
+        var lines = System.Text.Encoding.UTF8.GetString(bytes[3..]).Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.StartsWith("Time (", lines[0]);
+        Assert.Equal(301, lines.Length);                // the header and all 300 sample records
+        Assert.DoesNotContain(lines, l => l.StartsWith("Stopped at"));
+        Assert.Equal(before, Directory.GetFiles(Path.GetTempPath(), "auditsearch-export-*.csv").Length);
+        var log = await Get("/Admin/Log?Action=Export");
+        Assert.Matches(@"<td class=""num"">300</td>", log);
+    }
+
+    [Fact]
+    public async Task An_export_cut_at_its_limit_says_so_in_its_last_line()
+    {
+        // 300 sample records match; the limit is 100. Before 1.1.2 the count stopped at 10,000, so a file cut at
+        // 50,000 never said it was cut.
+        using var small = _factory.WithWebHostBuilder(b => b.UseSetting("AuditSearch:MaxExportRows", "100"));
+        var csv = await small.CreateClient().GetStringAsync("/?handler=Export&run=1&Range=7d");
+        var lines = csv.TrimStart('﻿').Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(102, lines.Length);                // header, 100 rows, the note
+        Assert.Equal("Stopped at 100 rows: more records match. Narrow the search and export again.", lines[^1]);
+    }
+
+    [Fact]
+    public async Task Another_sites_image_or_export_is_refused_but_a_link_from_mail_still_opens()
+    {
+        async Task<HttpStatusCode> Send(string url, string site, string mode, string dest)
+        {
+            var m = new HttpRequestMessage(HttpMethod.Get, url);
+            m.Headers.Add("Sec-Fetch-Site", site); m.Headers.Add("Sec-Fetch-Mode", mode); m.Headers.Add("Sec-Fetch-Dest", dest);
+            return (await _client.SendAsync(m)).StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.Forbidden, await Send("/?run=1&Range=7d", "cross-site", "no-cors", "image"));
+        Assert.Equal(HttpStatusCode.Forbidden, await Send("/?handler=Export&run=1&Range=7d", "cross-site", "navigate", "document"));
+        Assert.Equal(HttpStatusCode.Forbidden, await Send("/?handler=Export&run=1&Range=7d", "same-site", "no-cors", "image"));
+        Assert.Equal(HttpStatusCode.OK, await Send("/?run=1&Range=7d", "cross-site", "navigate", "document"));
+        Assert.Equal(HttpStatusCode.OK, await Send("/?handler=Export&run=1&Range=7d", "same-origin", "navigate", "document"));
+        Assert.Contains("request from another site", await Get("/Admin/Log?Action=Denied"));
+    }
+
+    [Theory]
+    [InlineData("/?run=1&To=0001-01-01T00:00", "between the years 2000 and 2100")]
+    [InlineData("/?To=0001-01-01T00:00", "Start from a common question")]
+    [InlineData("/?run=1&Range=7d&Ops%5B0%5D=FileAccessed%2CFileDeleted", "cannot be searched together")]
+    public async Task A_crafted_query_string_gets_a_reason_not_a_crash(string url, string expected) =>
+        Assert.Contains(expected, await Get(url));
+
+    [Theory]
+    [InlineData(100, 101, 100, true)]     // full, and the count found one more
+    [InlineData(100, 100, 100, false)]    // exactly the limit matched: the file is whole
+    [InlineData(40, 40, 100, false)]      // fewer than the limit
+    [InlineData(1000000, 1000001, 1000000, true)]
+    public void The_stop_note_is_written_only_when_more_match(int written, int matches, int max, bool expected) =>
+        Assert.Equal(expected, AuditSearch.Pages.IndexModel.StoppedAtLimit(new ExportResult(written, matches, DateTime.UtcNow, DateTime.UtcNow), max));
+
+    [Theory]
+    [InlineData(50000, 50000)]
+    [InlineData(1000000, 1000000)]
+    [InlineData(5000000, 1000000)]        // never past the ceiling, whatever the settings file says
+    public void The_export_limit_reaches_a_million_and_no_further(int configured, int expected) =>
+        Assert.Equal(expected, Math.Clamp(configured, 1, AuditSearch.Pages.IndexModel.MaxExportCeiling));
 
     async Task<string> Get(string url)
     {

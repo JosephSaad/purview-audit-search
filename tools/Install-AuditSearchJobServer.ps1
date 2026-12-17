@@ -86,9 +86,18 @@ if ($null -eq (Invoke-JobSql -Scalar -Sql "SELECT OBJECT_ID(N'audit.PipelineSett
     throw "$Database has no audit.PipelineSetting yet. Run Install-AuditSearch.ps1 first."
 }
 
+# The certificate is checked before anything is saved: a renewal with a mistyped or badly pasted thumbprint replaced
+# the working one, and the next night's load failed. The certificate dialog copies an invisible mark in front.
+if ($CertificateThumbprint) {
+    $CertificateThumbprint = ($CertificateThumbprint -replace '[^0-9A-Fa-f]', '').ToUpperInvariant()
+    if (-not (Get-ChildItem -Path Cert:\LocalMachine\My | Where-Object { $_.Thumbprint -eq $CertificateThumbprint })) {
+        throw "No certificate with thumbprint $CertificateThumbprint in LocalMachine\My on this server. Import the app's certificate with its private key, then run this again. Nothing was changed."
+    }
+}
+
 $tenant = Set-JobSetting -Name 'TenantId' -Given $TenantId
 $client = Set-JobSetting -Name 'ClientId' -Given $ClientId
-$thumb  = Set-JobSetting -Name 'CertificateThumbprint' -Given ($CertificateThumbprint -replace '\s', '')
+$thumb  = Set-JobSetting -Name 'CertificateThumbprint' -Given $CertificateThumbprint
 [void] (Set-JobSetting -Name 'LookbackHours' -Given $(if ($PSBoundParameters.ContainsKey('LookbackHours')) { $LookbackHours }) -Default '24')
 [void] (Set-JobSetting -Name 'MaxSubmissionsPer24h' -Given $(if ($PSBoundParameters.ContainsKey('MaxSubmissionsPer24h')) { $MaxSubmissionsPer24h }) -Default '100')
 [void] (Set-JobSetting -Name 'MaxRunHours' -Given $(if ($PSBoundParameters.ContainsKey('MaxRunHours')) { $MaxRunHours }) -Default '5')
