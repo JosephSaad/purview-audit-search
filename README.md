@@ -81,7 +81,8 @@ Built for volume: the first load brings in six months oldest first, in loads of 
 tenant with hundreds of millions of records is loaded over days without one unbounded transaction.
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) has the sizing and how long the first load takes.
 
-Version 1.0.0 has not been installed anywhere. The engine, the site's rules and the installers' decisions are
-tested, and the database is installed and exercised on SQL Server Express in CI on every push. Nothing has run
-against a live tenant or IIS, and nothing has been measured at volume. [CHANGELOG.md](CHANGELOG.md) lists what was checked and what was not, under "Known limits".
+Version 1.1.1 has been installed on one computer, loading a small tenant with delegated sign-in, with the site on
+IIS. The engine, the site's rules and the installers' decisions are tested, and CI installs the database on SQL
+Server Express and the site on IIS on every push. Nothing has run with an app registration, as a scheduled task,
+on a domain or at volume. [CHANGELOG.md](CHANGELOG.md) lists what was checked and what was not, under "Known limits".
 Read it before the first install.

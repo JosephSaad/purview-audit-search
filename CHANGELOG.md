@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.1 - 2026-12-17
+
+The first tagged release: 1.1.0 and one fix to the access log, found by running the site against a real tenant. It ships with a source bundle: every file needed to build and install it, in one text file that `Split-ChangeBundle.ps1` writes back into its folders.
+
+**Install over 1.1.0:** the database does not change; the installer can be run again but has nothing to do. Build the site and run the site installer again (`web/Install-AuditSearchSite.ps1`, in an elevated Windows PowerShell 5.1). A new install follows [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), or the build guide attached to the release.
+
+### Fixed
+
+- **The access log says how many a search found, and which page was shown.** A search's row held the rows on the page shown, at most 50, in a column named "Records": a search that found 8,052 records read as 50, and each further page read as the same search again. Each search's detail now ends with "Found 8,052 records · Page 2" ("more than 10,000 records" past the count cap), and the column is "Records shown": the rows on the page, the rows exported, or the one record opened. Rows logged before this change have no Found or Page. A page test opens page 2 of a search and reads its row in Admin > Log.
+- **The site has a version.** `AuditSearch.dll` carries 1.1.1 as its product version, so a build can be checked before it is installed.
+
+### Known limits
+
+- **Run once against a live tenant, on one machine.** 1.1.0 was installed on a Windows 11 computer with SQL Server 2025 and IIS on it, loading a small tenant with delegated sign-in (no app registration, no scheduled task). The first load, the search page, record pages, exports and all six admin pages worked there; the access log fault above was found there. Still untried: an app registration with a certificate, the scheduled task, a domain account or gMSA, Kerberos, a remote SQL Server, and volume.
+- **On a computer joined to Entra ID only** (no on-premises domain), SQL Server cannot look up the Entra account that created the database, and every search fails with error 0x54b ("Could not obtain information about Windows NT group/user"): the search procedures run as the database owner. Make `sa` the owner once after the first install: `ALTER AUTHORIZATION ON DATABASE::PurviewAuditSearch TO sa`. `tests/Test-SqlIntegration.ps1` fails on such a computer for the same reason.
+- **On Windows 11 rather than Windows Server**, the site installer's IIS role step uses `Install-WindowsFeature`, which only Windows Server has: turn on IIS and its Windows Authentication feature in Windows Features (or `dism.exe /online /enable-feature /featurename:IIS-WindowsAuthentication /all`) and run the installer with `-SkipFeatureInstall`.
+- `tests/Test-SiteSmoke.ps1 -BaseUrl` against a site holding real records fails two checks by design: it expects records from the last 7 days and the CI sample user `drew@contoso.com`.
+
 ## 1.1.0 - 2026-12-17
 
 The site now runs on a developer's computer with sample data, and CI renders its pages on every push. Before this, no page had been opened in a browser: every check stopped at the database and the C# helpers. Opening it found four defects, fixed here.
