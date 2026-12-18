@@ -45,12 +45,18 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
     public List<RuleRow> Rules { get; private set; } = [];
     public int RetentionDays { get; private set; }
     public string ZoneName { get; private set; } = "UTC";
+    public int FirstLoadDays { get; private set; }
+
+    /// <summary>The FirstLoadDays setting as the load reads it: 1 to 180, anything else 0 (the retention boundary).</summary>
+    public static int ReadFirstLoadDays(string? value) =>
+        int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var d) && d is >= 1 and <= 180 ? d : 0;
 
     async Task LoadAsync()
     {
         Sources = await admin.SourcesAsync(withCounts: false);
         Rules = await admin.RulesAsync();
         RetentionDays = await admin.RetentionDaysAsync();
+        FirstLoadDays = ReadFirstLoadDays(await admin.SettingAsync("FirstLoadDays", "0"));
         ZoneName = await admin.SettingAsync("ReportingTimeZone", "UTC");
     }
 
@@ -83,6 +89,18 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
         Message = days < before
             ? $"Records are now kept {days} days. Older ones stop being shown at once and are deleted by the next run."
             : $"Records are now kept {days} days. Records already deleted do not come back; each source's next load reaches back only as far as its data ends.";
+        return RedirectToPage();
+    }
+
+    public async Task<IActionResult> OnPostFirstLoadAsync(int days)
+    {
+        if (days is < 0 or > 180) { Problem = "The first load starts between 0 and 180 days back (0: at the retention boundary)."; return RedirectToPage(); }
+        var before = ReadFirstLoadDays(await admin.SettingAsync("FirstLoadDays", "0"));
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"FirstLoadDays {before} -> {days}");
+        await admin.SetSettingAsync("FirstLoadDays", days.ToString(System.Globalization.CultureInfo.InvariantCulture), Viewer.Name);
+        Message = days == 0
+            ? "A source never loaded now starts at the retention boundary. Sources already loaded carry on from where their data ends."
+            : $"A source never loaded now starts {days} days back, or at the retention boundary if that is later. Sources already loaded carry on from where their data ends.";
         return RedirectToPage();
     }
 

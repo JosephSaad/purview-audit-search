@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AuditSearch</RootNamespace>
     <!-- The release, as CHANGELOG.md names it: the build guide checks it in the built AuditSearch.dll. -->
-    <Version>1.1.2</Version>
+    <Version>1.1.3</Version>
     <!-- Hosted in IIS on Windows Server: in-process, behind IIS Windows authentication. -->
     <AspNetCoreHostingModel>InProcess</AspNetCoreHostingModel>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

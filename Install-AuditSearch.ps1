@@ -10,7 +10,8 @@
       1. Creates the database when it does not exist (SIMPLE recovery: the bulk loads are minimally logged, and the
          data can be loaded again from Purview for as long as Purview keeps it).
       2. Runs every script in sql\ in order.
-      3. Stores the settings given: -RetentionDays (180 unless set) and -ReportingTimeZone (UTC unless set).
+      3. Stores the settings given: -RetentionDays (180 unless set), -FirstLoadDays (0, the retention boundary,
+         unless set) and -ReportingTimeZone (UTC unless set).
       4. Gives -ServiceAccount (the account the scheduled load runs as) ownership of the build, and adds
          -WebAppAccount (the site's application pool account) to the role AuditSearchWebApp, which can run the
          search procedures and cannot select the records.
@@ -35,6 +36,9 @@ param(
     [string] $WebAppAccount,
     [switch] $SkipLogins,
     [ValidateRange(1, 180)] [int] $RetentionDays,
+    # How far back a source never loaded starts: 1 to 180 days, or 0 for the retention boundary. Records then
+    # build up to RetentionDays as the days pass. Kept as it is when not given.
+    [ValidateRange(0, 180)] [int] $FirstLoadDays,
     [string] $ReportingTimeZone
 )
 
@@ -177,9 +181,13 @@ function Invoke-Main {
             $ok = Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.time_zone_info WHERE name = @z' -Parameters @{ '@z' = $ReportingTimeZone }
             if ([int] $ok -eq 0) { throw "'$ReportingTimeZone' is not a time zone SQL Server knows. Use a Windows zone name, as in: SELECT name FROM sys.time_zone_info." }
         }
-        $days = Set-InstallSetting -Name 'RetentionDays' -Given $(if ($PSBoundParameters.ContainsKey('RetentionDays')) { $RetentionDays }) -Default '180'
+        $days = Set-InstallSetting -Name 'RetentionDays' -Given $(if ($script:Given.ContainsKey('RetentionDays')) { $RetentionDays }) -Default '180'
         $zone = Set-InstallSetting -Name 'ReportingTimeZone' -Given $ReportingTimeZone -Default 'UTC'
         Write-Step "Records are kept $days day(s). Times are shown in $zone."
+        if ($script:Given.ContainsKey('FirstLoadDays')) {
+            [void] (Set-InstallSetting -Name 'FirstLoadDays' -Given ([string] $FirstLoadDays) -Default '0')
+            Write-Step $(if ($FirstLoadDays -gt 0) { "A source never loaded starts $FirstLoadDays day(s) back; records build up to $days day(s) from there." } else { 'A source never loaded starts at the retention boundary.' })
+        }
 
         # The scheduled load runs the schema scripts at every start and bulk loads: it owns the build.
         if ($ServiceAccount) { Grant-DatabaseAccess -Account $ServiceAccount -Role 'db_owner' }
@@ -190,4 +198,6 @@ function Invoke-Main {
     Write-Step 'Done. Next: tools\Install-AuditSearchJobServer.ps1 on the job server, then web\Install-AuditSearchSite.ps1 on the web server.'
 }
 
+# The script's own parameters: inside Invoke-Main, $PSBoundParameters is the function's, which has none.
+$script:Given = @{} + $PSBoundParameters
 if ($MyInvocation.InvocationName -ne '.') { Invoke-Main }

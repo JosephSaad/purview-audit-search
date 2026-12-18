@@ -282,6 +282,12 @@ EXEC (@s);
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'BrandNewElement'") -eq 1 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2) 'the installer run again keeps the records, the shredded rows and the added columns'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Name FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed'") -eq 'Opened (ours)') 'and keeps an activity an admin renamed'
+    & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -RetentionDays 90 -FirstLoadDays 30
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT DATEDIFF(DAY, audit.RetentionCutoffUtc(), SYSUTCDATETIME())") -eq 90 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT audit.SettingInt(N'FirstLoadDays', 0)") -eq 30) 'the installer stores -RetentionDays and -FirstLoadDays when given'
+    & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT DATEDIFF(DAY, audit.RetentionCutoffUtc(), SYSUTCDATETIME())") -eq 90 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT audit.SettingInt(N'FirstLoadDays', 0)") -eq 30) 'and keeps both when run again without them'
+    & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -RetentionDays 180 -FirstLoadDays 0
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT DATEDIFF(DAY, audit.RetentionCutoffUtc(), SYSUTCDATETIME())") -eq 180 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT audit.SettingInt(N'FirstLoadDays', 0)") -eq 0) 'and sets them back'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Name FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileDeleted'") -eq 'Deleted a file') 'and brings back a shipped one that went missing'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.check_constraints WHERE name = N'CK_Source_Key'") -eq 1) 'a source key that cannot name a table is refused by the database too'
 

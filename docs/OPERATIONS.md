@@ -24,7 +24,7 @@ for most services and up to 24 hours for some.
 | Record | Searcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
 | Admin > Activities and labels | Admin | What each activity is called, its kind and its sentence; the refine rows each kind offers; the label of each value and coded value. Lists operations held but not named. Changes are kept when the installer runs again |
 | Admin > Health | Admin | Each source's last load and position, rows per source, what was left out and why, the last runs and purges |
-| Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; the reporting time zone |
+| Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; how far back a first load starts; the reporting time zone |
 | Admin > Fields | Admin | Every value found in each source's JSON at any depth, by table: its path, its column, and when it was first seen |
 | Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group |
 | Admin > Log | Admin | Who searched for what (how many it found, which page they saw), opened which record, exported how many rows, and who was refused |
@@ -49,6 +49,7 @@ default); raise that for exports that time out.
 | Give someone access | Admin > Access. Grant an AD group where you can: leavers lose access when they leave the group. |
 | Remove someone's access | Admin > Access > Revoke. It takes effect at their next click. |
 | Change retention | Admin > Sources. Shortening it hides the older records from search at once; the next run deletes them. Lengthening it does not bring back what was deleted: the load carries on from where each source's data ends. |
+| Start a first load less far back | Admin > Sources > First load, or `Install-AuditSearch.ps1 -FirstLoadDays 30`. A source never loaded (including one added later) then starts 30 days back, and its records build up to the retention as the days pass. A source already loaded is not changed. 0 starts at the retention boundary. |
 | See what is retrieved | `./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -List`, or Admin > Sources. [SOURCES.md](SOURCES.md) describes each |
 | Add a workload, or change what a source asks for | `tools\Set-AuditSearchSource.ps1`: examples in [SOURCES.md](SOURCES.md) |
 | Allow a source more than 400 columns | Not from the site in this version: the setting `MaxShredColumns` in `audit.PipelineSetting`, 1,000 at most. Elements already listed as over the limit stay so |
@@ -59,7 +60,7 @@ default); raise that for exports that time out.
 | Stop loading a source | Admin > Sources > turn it off. Its records stay until they age out. |
 | Leave an account's records out | Admin > Sources > add an exclusion rule. It applies to records loaded from then on; records already stored stay until they age out. |
 | Change the load's schedule or limits | Run `tools\Install-AuditSearchJobServer.ps1` again with `-EveryHours`, `-LookbackHours`, `-MaxSubmissionsPer24h` or `-MaxRunHours` |
-| See how far the first load has reached | Admin > Health: each source's "Data ends" moves forward from 180 days ago to now |
+| See how far the first load has reached | Admin > Health: each source's "Data ends" moves forward from 180 days ago (or `FirstLoadDays` ago) to now |
 | Renew the certificate | Create the new one, upload its public key to the app registration, then run `tools\Install-AuditSearchJobServer.ps1 -SqlServer sql01 -CertificateThumbprint <new>` |
 | Change the first administrators | `web\Install-AuditSearchSite.ps1 -BootstrapAdmins 'CONTOSO\name'` |
 

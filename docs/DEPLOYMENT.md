@@ -80,6 +80,9 @@ and `ReportingTimeZone` (UTC), makes the load's account owner of the data and ad
 
 - Another retention or time zone: add `-RetentionDays 90 -ReportingTimeZone 'Eastern Standard Time'`. The zone is
   a Windows time zone name. Both can be changed later in Admin > Sources.
+- A shorter first load: add `-FirstLoadDays 30`. Each source's first load then reads only the last 30 days, and the
+  records build up to `RetentionDays` as the days pass. Set it before the first load runs; it can also be set in
+  Admin > Sources, and it applies to any source added later.
 - A DBA creates the logins: add `-SkipLogins`.
 - SQL Server uses its own self-signed certificate: add `-TrustServerCertificate` here and in the next two steps.
 

@@ -88,6 +88,18 @@ public class PageTests : IClassFixture<PreviewFactory>
     public void The_export_limit_reaches_a_million_and_no_further(int configured, int expected) =>
         Assert.Equal(expected, Math.Clamp(configured, 1, AuditSearch.Pages.IndexModel.MaxExportCeiling));
 
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData("", 0)]
+    [InlineData("0", 0)]
+    [InlineData("30", 30)]
+    [InlineData("180", 180)]
+    [InlineData("181", 0)]       // out of range is read as the retention boundary, as the load reads it
+    [InlineData("-5", 0)]
+    [InlineData("thirty", 0)]
+    public void FirstLoadDays_is_read_as_the_load_reads_it(string? stored, int expected) =>
+        Assert.Equal(expected, AuditSearch.Pages.Admin.SourcesModel.ReadFirstLoadDays(stored));
+
     async Task<string> Get(string url)
     {
         var r = await _client.GetAsync(url);
@@ -181,7 +193,9 @@ public class PageTests : IClassFixture<PreviewFactory>
         Assert.Contains("Connectors used", fields);
         Assert.DoesNotContain("shred.shred.", fields);
         Assert.Contains(@"CONTOSO\Compliance Investigators", await Get("/Admin/Access"));
-        Assert.Contains("app@sharepoint", await Get("/Admin/Sources"));
+        var sources = await Get("/Admin/Sources");
+        Assert.Contains("app@sharepoint", sources);
+        Assert.Contains("Start a source's first load", sources);
         await Get("/Admin/Health");
         Assert.Contains("Search", await Get("/Admin/Log"));
     }
