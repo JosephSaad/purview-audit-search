@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.3 - 2026-12-18
+
+A first load can start less far back than the retention, so a new install is searchable in hours, not days, and builds up to the full retention as the days pass.
+
+**Install over 1.1.2:** copy the files and, to use it, run `Install-AuditSearch.ps1 -FirstLoadDays 30` again (or set it in Admin > Sources). Build the site and run `web/Install-AuditSearchSite.ps1` again for the new Admin field. No schema change.
+
+### Added
+
+- **`FirstLoadDays`: how far back a source's first load starts.** 1 to 180 days, or 0 (the default) for the retention boundary as before. With 30, a source that has never been loaded reads only the last 30 days; records are then kept for `RetentionDays` (180 unless set), so the store fills up to 180 days over the next five months. A source already loaded carries on from where its data ends and is not changed; a source added later, or switched on for the first time, uses it. Set with `Install-AuditSearch.ps1 -FirstLoadDays`, or in Admin > Sources > First load (logged in the access log). `Invoke-AuditSearchLoad.ps1 -Status` shows it, and the first load's log line names it.
+### Fixed
+
+- **`Install-AuditSearch.ps1 -RetentionDays` was ignored.** The installer looked for it in its inner function's parameters, which never hold it, so a value given on the command line was never stored: a new install kept 180 days, and a rerun kept what was there. It is now stored when given, and kept when not (as the docs said). Retention set in Admin > Sources was not affected.
+- **Tests:** three load-range tests (30 days back, a setting past the retention boundary, a source already loaded) and a page test for the new field and how the setting is read.
+
+### Known limits
+
+- **It does not reach back later.** Days before the first load's start are never loaded: setting `FirstLoadDays` back to 0 does not fetch them, since each source carries on from where its data ends. To get them, empty the store and load again (Purview keeps 180 days).
+- **The 1.1.2 known limits still stand.**
+
 ## 1.1.2 - 2026-12-17
 
 Bigger CSV exports, and the fixes from an adversarial review of the whole code: the site, the SQL, the load engine and the installers, each read end to end by a separate reviewer.

@@ -8,9 +8,10 @@
 
       1. Opens a load from where that source's data ends, less a lookback over what Purview may have delivered
          late, up to the start of the current hour. A source never loaded starts at the retention boundary
-         (180 days back unless set). A long range is loaded oldest first as several loads of about
-         -TargetRecordsPerLoad records each, one a source in turn, so no merge is unbounded and no source waits
-         behind another. A load a previous run left unfinished is resumed first, whichever source it belongs to.
+         (180 days back unless set), or FirstLoadDays back when that setting is set and is later. A long range
+         is loaded oldest first as several loads of about -TargetRecordsPerLoad records each, one a source in
+         turn, so no merge is unbounded and no source waits behind another. A load a previous run left
+         unfinished is resumed first, whichever source it belongs to.
       2. Runs the engine (AuditSearchEngine.cs): audit searches sized to stay under the per-search record cap,
          adaptive download streams, parallel bulk load into audit.LoadStage. Every window's state is a row in
          audit.LoadWindow, so a stop, a crash or a reboot loses only what was in flight.
@@ -279,8 +280,9 @@ function Get-FirstWindowSpan {
 
 function Resolve-LoadRange {
     <#
-        The next load's range for one source. A source with no data starts at the retention boundary. One with
-        data starts where it ends, less a lookback, never before the boundary. The range ends at the start of the
+        The next load's range for one source. A source with no data starts at the retention boundary, or
+        FirstLoadDays before the current hour when that is later (0: the boundary). One with data starts where it
+        ends, less a lookback, never before the boundary. The range ends at the start of the
         current hour (a whole hour, so a load never catches an hour half-delivered and misses its tail), or
         MaxLoadHours after its start when that is sooner: a long range is loaded oldest first, a piece at a time.
 
@@ -297,13 +299,17 @@ function Resolve-LoadRange {
         [Parameter(Mandatory)][datetime] $RetentionCutoffUtc,
         [int] $LookbackHours = 24,
         [Nullable[datetime]] $BaseLoadedUtc,
-        [double] $MaxLoadHours = 0
+        [double] $MaxLoadHours = 0,
+        [int] $FirstLoadDays = 0
     )
     $end = [datetime]::new($NowUtc.Year, $NowUtc.Month, $NowUtc.Day, $NowUtc.Hour, 0, 0, [DateTimeKind]::Utc)
     $c = $RetentionCutoffUtc
     # The boundary cut to its hour, so windows start on whole hours.
     $floor = [datetime]::new($c.Year, $c.Month, $c.Day, $c.Hour, 0, 0, [DateTimeKind]::Utc)
-    if ($null -eq $BaseEndUtc) { $start = $floor }
+    if ($null -eq $BaseEndUtc) {
+        $start = $floor
+        if ($FirstLoadDays -gt 0 -and $end.AddDays(-$FirstLoadDays) -gt $start) { $start = $end.AddDays(-$FirstLoadDays) }
+    }
     else {
         $base = [datetime]::SpecifyKind([datetime] $BaseEndUtc, [DateTimeKind]::Utc)
         if ($end -le $base) { return $null }
@@ -318,6 +324,14 @@ function Resolve-LoadRange {
     if ($MaxLoadHours -gt 0 -and $start.AddHours($MaxLoadHours) -lt $end) { $end = $start.AddHours($MaxLoadHours) }
     if ($end -le $start) { return $null }
     return [pscustomobject]@{ Start = $start; End = $end }
+}
+
+function Get-FirstLoadSetting {
+    <# FirstLoadDays from audit.PipelineSetting: 1 to 180, else 0 (a first load starts at the retention boundary). #>
+    $d = Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'FirstLoadDays', 0)"
+    $n = if ($null -eq $d -or $d -is [DBNull]) { 0 } else { [int] $d }
+    if ($n -lt 1 -or $n -gt 180) { return 0 }
+    return $n
 }
 
 function Get-EnabledSource {
@@ -369,6 +383,8 @@ FROM audit.Source AS s ORDER BY s.SortOrder, s.SourceKey
     else { Write-Log 'No load is in progress.' }
     $cut = Invoke-Sql -As Scalar -Sql 'SELECT audit.RetentionCutoffUtc()'
     $used = Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())'
+    $first = Get-FirstLoadSetting
+    Write-Log $(if ($first -gt 0) { "A source never loaded starts $first day(s) back (FirstLoadDays), or at the retention boundary if that is later." } else { 'A source never loaded starts at the retention boundary.' })
     Write-Log ('Retention boundary: {0:yyyy-MM-dd HH:mm}Z. Searches submitted by merged loads in the last 24 hours: {1} of {2}.' -f $cut, $used, $MaxSubmissionsPer24h)
 }
 
@@ -628,7 +644,8 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
         $lastRecords = if ($l.RowsStaged -is [DBNull]) { 0 } else { [long] $l.RowsStaged }
     }
     $chunk = Get-LoadSpan -LastHours $lastHours -LastRecords $lastRecords -TargetRecords $TargetRecordsPerLoad
-    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $LookbackHours -BaseLoadedUtc $loaded -MaxLoadHours $chunk
+    $firstDays = Get-FirstLoadSetting
+    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $LookbackHours -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays
     if (-not $range) {
         Write-Log ('{0}: nothing more to load, the data reaches {1:yyyy-MM-dd HH:mm}Z.' -f $SourceRow.SourceKey, $base)
         return $null
@@ -639,7 +656,7 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
 INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter) OUTPUT INSERTED.LoadId VALUES (@k, @s, @e, @f);
 '@
     $behind = ($NowUtc - $range.End).TotalHours
-    $note = if ($null -eq $base) { ', the first load' } elseif ($range.Start -lt $base) { ', the first {0:N0} h a lookback over data already loaded' -f ($base - $range.Start).TotalHours } else { '' }
+    $note = if ($null -eq $base) { if ($firstDays -gt 0) { ", the first load, from $firstDays day(s) back at most (FirstLoadDays)" } else { ', the first load' } } elseif ($range.Start -lt $base) { ', the first {0:N0} h a lookback over data already loaded' -f ($base - $range.Start).TotalHours } else { '' }
     if ($behind -ge 1) { $note += ', {0:N0} h more behind it' -f $behind }
     Write-Log ('{0}: new load {1}: {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z ({4:N0} h{5}).' -f $SourceRow.SourceKey, $id, $range.Start, $range.End,
                ($range.End - $range.Start).TotalHours, $note)

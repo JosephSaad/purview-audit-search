@@ -13,6 +13,13 @@
 </form>
 <p class="hint">Counted from each record's own time, in UTC. A record older than this is not loaded, is not shown by any search, and is deleted by the next run. Shortening it takes effect on what is shown at once.</p>
 
+<h2>First load</h2>
+<form method="post" asp-page-handler="FirstLoad" class="inline">
+    <label>Start a source's first load <input type="number" name="days" value="@Model.FirstLoadDays" min="0" max="180" required /> days back</label>
+    <button type="submit">Save</button>
+</form>
+<p class="hint">For a source that has never been loaded, including one added later. 0 starts at the retention boundary. With 30, the first load reads the last 30 days, and records then build up day by day until they reach the retention above. A source already loaded is not changed: it carries on from where its data ends.</p>
+
 <h2>Time zone shown</h2>
 <form method="post" asp-page-handler="Zone" class="inline">
     <label>Show times in <input name="zone" value="@Model.ZoneName" maxlength="64" required /></label>

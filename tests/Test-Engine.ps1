@@ -121,6 +121,16 @@ Assert-That ($r.Start -eq [datetime]::new(2026, 12, 15, 8, 0, 0, [DateTimeKind]:
 $r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 16, 14, 0, 0)) -NowUtc $nowUtc -RetentionCutoffUtc $cut -LookbackHours 24
 Assert-That ($null -eq $r) 'nothing to load inside the hour already loaded'
 
+$cutFull = [datetime]::new(2026, 6, 19, 14, 37, 12, [DateTimeKind]::Utc)
+$r = Resolve-LoadRange -BaseEndUtc $null -NowUtc $nowUtc -RetentionCutoffUtc $cutFull -LookbackHours 24 -FirstLoadDays 30
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 16, 14, 0, 0, [DateTimeKind]::Utc) -and $r.End -eq [datetime]::new(2026, 12, 16, 14, 0, 0, [DateTimeKind]::Utc)) 'FirstLoadDays 30: a first load starts 30 days before the current hour, not at the 180-day boundary'
+
+$r = Resolve-LoadRange -BaseEndUtc $null -NowUtc $nowUtc -RetentionCutoffUtc $cut -LookbackHours 24 -FirstLoadDays 90
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 16, 14, 0, 0, [DateTimeKind]::Utc)) 'FirstLoadDays past the retention boundary: the first load still starts at the boundary'
+
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 16, 8, 0, 0)) -NowUtc $nowUtc -RetentionCutoffUtc $cutFull -LookbackHours 24 -FirstLoadDays 1
+Assert-That ($r.Start -eq [datetime]::new(2026, 12, 15, 8, 0, 0, [DateTimeKind]::Utc)) 'FirstLoadDays does not touch a source already loaded'
+
 $r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 10, 1, 0, 0, 0)) -NowUtc $nowUtc -RetentionCutoffUtc $cut -LookbackHours 24
 Assert-That ($r.Start -eq [datetime]::new(2026, 11, 16, 14, 0, 0, [DateTimeKind]::Utc)) 'a source off for longer than retention starts at the boundary, not where it stopped'
 
