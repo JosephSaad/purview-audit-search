@@ -106,13 +106,17 @@ function Test-FinalSet {
 
     $loaded = @($windows | Where-Object Status -eq 'Loaded' | Sort-Object StartUtc)
     $failed = @($windows | Where-Object Status -eq 'Failed')
+    # Each lane (a record type searched on its own, or the one lane) tiles the range by itself.
     $gaps = 0
-    $cursor = $Start
-    foreach ($w in $loaded) {
-        if ($w.StartUtc -ne $cursor) { $gaps++ }
-        $cursor = $w.EndUtc
+    foreach ($lane in @($loaded | Group-Object { [string] $_.Lane })) {
+        $cursor = $Start
+        foreach ($w in @($lane.Group | Sort-Object StartUtc)) {
+            if ($w.StartUtc -ne $cursor) { $gaps++ }
+            $cursor = $w.EndUtc
+        }
+        if ($cursor -ne $End) { $gaps++ }
     }
-    if ($cursor -ne $End) { $gaps++ }
+    if ($loaded.Count -eq 0) { $gaps++ }
 
     $final = [System.Collections.Generic.HashSet[string]]::new()
     $finalRows = 0

@@ -57,20 +57,30 @@ param(
     [string]   $CertificateThumbprint,
 
     [ValidateRange(0, 168)]        [int]    $LookbackHours          = 24,
-    [ValidateRange(1, 32)]         [int]    $MaxDownloadStreams     = 8,
-    [ValidateRange(1, 32)]         [int]    $InitialDownloadStreams = 4,
-    [ValidateRange(1, 40)]         [int]    $MaxQueriesInFlight     = 8,
+    # Each search's records come down one page after another, so the streams are what make a big load fast.
+    # Graph's throttling is followed (429, Retry-After): streams drop and rise again by themselves.
+    [ValidateRange(1, 32)]         [int]    $MaxDownloadStreams     = 16,
+    [ValidateRange(1, 32)]         [int]    $InitialDownloadStreams = 8,
+    # Microsoft allows at least 50 searches queued or running in a tenant; 12 leaves the rest to other tools.
+    [ValidateRange(1, 40)]         [int]    $MaxQueriesInFlight     = 12,
     # Tenant-wide, and shared with every other tool that searches the audit log (copilot-audit-backfill among
     # them): Microsoft allows about 200 submissions in any 24 hours. 100 leaves the rest to them.
     [ValidateRange(1, 200)]        [int]    $MaxSubmissionsPer24h   = 100,
     [ValidateRange(30, 1440)]      [int]    $QueryTimeoutMinutes    = 240,
-    [ValidateRange(10000, 5000000)][long]   $TargetRecordsPerWindow = 600000,
+    # Records one audit search is sized for. Each search downloads on one stream, so smaller searches download side by
+    # side, but each is one of the day's searches: 500,000 is a source of 4 million records in 8 searches, on 8 streams.
+    [ValidateRange(10000, 5000000)][long]   $TargetRecordsPerWindow = 500000,
     # A load is one merge. Past this many records a long range is loaded as several loads, oldest first, each
     # sized from what the source's last load held: a 180-day first load of a busy source is never one transaction.
     [ValidateRange(100000, 100000000)][long] $TargetRecordsPerLoad  = 5000000,
     # Stop starting new loads after this long (0: no limit). The load in hand is finished; the next run carries on.
     [ValidateRange(0, 168)]        [double] $MaxRunHours            = 0,
-    [ValidateRange(0.25, 168)]     [double] $InitialWindowHours     = 6,
+    # The first search of a source never loaded, which measures it before the rest are sized: short, so a busy
+    # source (300,000 records an hour) does not open over the record cap.
+    [ValidateRange(0.25, 168)]     [double] $InitialWindowHours     = 2,
+    # A big load of a source that lists record types searches each type on its own, with windows sized for its own
+    # volume (Auto). Off: one search covers every type, as before.
+    [ValidateSet('Auto', 'Off')]   [string] $WindowPerRecordType    = 'Auto',
     [ValidateRange(1, 16)]         [int]    $SqlWriters             = 4,
     [ValidateRange(100, 50000)]    [int]    $BatchRows              = 2000,
     [ValidateRange(10, 1000)]      [int]    $PageSize               = 1000,
@@ -178,7 +188,7 @@ function Invoke-Sql {
 
 function Invoke-SqlScript {
     <# Runs a script file with GO batch separators, split the way sqlcmd does: GO alone on a line (CRLF or LF). #>
-    param([Parameter(Mandatory)][string] $Path, [int] $TimeoutSeconds = 600)
+    param([Parameter(Mandatory)][string] $Path, [int] $TimeoutSeconds = 3600)
     $text = Get-Content -LiteralPath $Path -Raw
     foreach ($batch in [regex]::Split($text, '(?im)^[ \t]*GO[ \t]*(?:--[^\r\n]*)?\r?$')) {
         if (-not [string]::IsNullOrWhiteSpace($batch)) { Invoke-Sql -Sql $batch -TimeoutSeconds $TimeoutSeconds }
@@ -193,7 +203,9 @@ function Initialize-AuditSearchDatabase {
         throw "Could not connect to SQL Server: $m"
     }
     # Run at every start, so the loader works against a database the installer has not touched since an upgrade.
-    Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchSchema.sql')
+    # No time limit for the schema: on an upgraded database it builds the search columnstore once, which takes
+    # minutes on a large table (the installer does it first when run as the upgrade steps say).
+    Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchSchema.sql') -TimeoutSeconds 0
     Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchLoadProcedure.sql')
 }
 
@@ -246,22 +258,46 @@ function Get-SourceFilterText {
 function Get-LoadSpan {
     <#
         How many hours the next load of a source may cover, from what its last merged load held: enough hours to
-        hold about TargetRecords, never more than four times the last load's, between MinHours and MaxHours, in
-        whole hours. A source never loaded starts with FirstHours; one whose last load was empty grows fourfold,
-        so a quiet source crosses 180 days in a handful of loads and a busy one in loads of a day or two.
-        Pure, for the tests.
+        hold about TargetRecords, between MinHours and MaxHours, in whole hours. A source never loaded starts with
+        FirstHours. A last load of ReliableRecords or more measured the source's volume well enough to size the next
+        load from it straight away; a smaller one (a quiet source, an empty load) lets it grow sixteenfold. Each load
+        waits for its own audit searches, so fewer, fuller loads finish a first load hours sooner: a source of 4
+        million records over 180 days is two loads, not six. Pure, for the tests.
     #>
     param(
         [Nullable[double]] $LastHours,
         [Nullable[long]] $LastRecords,
         [long] $TargetRecords = 5000000,
-        [double] $FirstHours = 24, [double] $MinHours = 6, [double] $MaxHours = 720
+        [double] $FirstHours = 24, [double] $MinHours = 6, [double] $MaxHours = 4320, [long] $ReliableRecords = 10000
     )
     if ($null -eq $LastHours -or $LastHours -le 0) { return $FirstHours }
-    $grow = [double] $LastHours * 4
+    $grow = [double] $LastHours * 16
     $records = if ($null -eq $LastRecords) { 0 } else { [long] $LastRecords }
-    $hours = if ($records -le 0) { $grow } else { [Math]::Min($grow, [double] $TargetRecords / ([double] $records / [double] $LastHours)) }
+    $sized = if ($records -gt 0) { [double] $TargetRecords / ([double] $records / [double] $LastHours) } else { $grow }
+    $hours = if ($records -ge $ReliableRecords) { $sized } else { [Math]::Min($grow, $sized) }
     return [Math]::Floor([Math]::Max($MinHours, [Math]::Min($MaxHours, $hours)))
+}
+
+function Get-LoadLane {
+    <#
+        The record types a load searches each on its own, or none (one search covers every type). Pure.
+        Auto: when the source lists two or more record types and the load is expected to need more than two searches
+        (ExpectedRecords at least twice TargetRecords), or nothing is known of it yet. A small load stays one search,
+        so an hourly run spends one search a source, not one a type. A source that lists no record types (one that
+        filters by service) is never split: Purview has no "every type but these" filter, so a type left off the
+        list would go unsearched.
+    #>
+    param([string[]] $RecordTypes, [Nullable[double]] $ExpectedRecords, [long] $TargetRecords = 500000, [string] $Mode = 'Auto',
+          [double] $SpanHours = 0, [double] $MaxWindowHours = 168, [int] $Budget = 100)
+    $types = @($RecordTypes | Where-Object { $_ } | Select-Object -Unique)
+    if ($Mode -eq 'Off' -or $types.Count -lt 2) { return ,[string[]] @() }
+    if ($null -ne $ExpectedRecords -and $ExpectedRecords -lt 2 * $TargetRecords) { return ,[string[]] @() }
+    # Each type needs a search for each longest window of the span, and one to measure it, however quiet. When that
+    # would take more than half the day's searches, the load stays one search a window: a load of many quiet types
+    # over months would otherwise wait a day for its budget, with every other source behind it.
+    $least = $types.Count * ([Math]::Ceiling($SpanHours / [Math]::Max(1, $MaxWindowHours)) + 1)
+    if ($least -gt $Budget / 2) { return ,[string[]] @() }
+    return ,[string[]] $types
 }
 
 function Get-FirstWindowSpan {
@@ -271,7 +307,7 @@ function Get-FirstWindowSpan {
         has to be split and asked again. A source with no history, or an empty last load, takes Default.
         Pure, for the tests.
     #>
-    param([Nullable[double]] $LastHours, [Nullable[long]] $LastRecords, [long] $TargetRecords = 600000, [double] $Default = 6)
+    param([Nullable[double]] $LastHours, [Nullable[long]] $LastRecords, [long] $TargetRecords = 500000, [double] $Default = 2)
     if ($null -eq $LastHours -or $LastHours -le 0 -or $null -eq $LastRecords -or $LastRecords -le 0) { return $Default }
     $hours = [Math]::Max([double] 0.25, [Math]::Min([double] 168, [double] $TargetRecords / ([double] $LastRecords / [double] $LastHours)))
     if ($hours -ge 1) { return [Math]::Floor($hours) }
@@ -469,19 +505,49 @@ function Format-Duration {
     return '{0}m{1:D2}s' -f $Span.Minutes, $Span.Seconds
 }
 
+function Format-LoadProgress {
+    <#
+        One progress line, in words: how much of the load is done, what it is waiting for (Purview still searching,
+        and for how long, or the download), and the time left to download what the finished searches found, from the
+        rate since the first row arrived. Pure, for the tests: the status and the times are given.
+    #>
+    param([Parameter(Mandatory)] $EngineStatus, [Parameter(Mandatory)][datetime] $NowUtc, [double] $RecentRate = 0,
+          [Nullable[datetime]] $FirstRowUtc, [string] $Label = '')
+    $s = $EngineStatus
+    $cov = if ($s.HoursTotal -gt 0) { $s.HoursLoaded / $s.HoursTotal } else { 0 }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add(('{0}{1:P0} of the range loaded' -f $(if ($Label) { "$Label " } else { '' }), $cov))
+    if ($s.QueriesInFlight -gt 0) {
+        $wait = if ($s.OldestSearchSubmittedUtc) { ', the longest for ' + (Format-Duration ($NowUtc - [datetime] $s.OldestSearchSubmittedUtc)) } else { '' }
+        $parts.Add(('Purview is running {0} search(es){1}' -f $s.QueriesInFlight, $wait))
+    }
+    if ($null -ne $s.CursorUtc -and $s.CursorUtc -gt $s.RangeStartUtc) {
+        $lanes = if ($s.PSObject.Properties['Lanes'] -and $s.Lanes -gt 1) { [int] $s.Lanes } else { 1 }
+        $parts.Add(('{0:N0} h not searched yet{1}' -f ([datetime] $s.CursorUtc - [datetime] $s.RangeStartUtc).TotalHours,
+                    $(if ($lanes -gt 1) { " in the record type furthest behind (of $lanes searched each on its own)" } else { '' })))
+    }
+    $found = [long] $s.RowsExpected
+    $left = [Math]::Max([long] 0, $found - [long] $s.RowsWritten)
+    $avg = if ($FirstRowUtc -and ($NowUtc - [datetime] $FirstRowUtc).TotalSeconds -ge 1) { $s.RowsWritten / ($NowUtc - [datetime] $FirstRowUtc).TotalSeconds } else { 0 }
+    $dl = '{0:N0} of ~{1:N0} records found so far written ({2:N0}/s now)' -f $s.RowsWritten, [Math]::Max($found, [long] $s.RowsWritten), $RecentRate
+    if ($left -gt 0 -and $avg -gt 0) { $dl += ', ~' + (Format-Duration ([timespan]::FromSeconds($left / $avg))) + ' to download them' }
+    $parts.Add($dl)
+    $parts.Add(('{0} search(es) done, {1} downloading on {2} stream(s)' -f $s.SearchesDone, ($s.ReadyToDownload + $s.Downloading), $s.DownloadStreams))
+    $parts.Add(('{0} of the day''s searches used' -f $s.SubmissionsLast24h))
+    $throttled = $s.PageThrottles + $s.SubmitThrottles
+    if ($throttled -gt 0) { $parts.Add("$throttled throttled request(s)") }
+    if ($s.PausedUntilUtc -gt $NowUtc) { $parts.Add(('throttled, resuming in {0:N0}s' -f ($s.PausedUntilUtc - $NowUtc).TotalSeconds)) }
+    if ($s.SubmitBlockedUntilUtc -gt $NowUtc) { $parts.Add(('daily search budget reached, next search at {0:HH:mm}Z' -f $s.SubmitBlockedUntilUtc)) }
+    return ($parts -join ' | ')
+}
+
 function Write-LoadProgress {
     param([Parameter(Mandatory)] $EngineStatus, [Parameter(Mandatory)] [hashtable] $Tracker)
     $now = [datetime]::UtcNow
-    $cov = if ($EngineStatus.HoursTotal -gt 0) { $EngineStatus.HoursLoaded / $EngineStatus.HoursTotal } else { 0 }
     $dt = ($now - $Tracker.Time).TotalSeconds
     $rate = if ($dt -gt 0) { ($EngineStatus.RowsWritten - $Tracker.Rows) / $dt } else { 0 }
-    $note = ''
-    if ($EngineStatus.PausedUntilUtc -gt $now) { $note += (' | throttled, resuming in {0:N0}s' -f ($EngineStatus.PausedUntilUtc - $now).TotalSeconds) }
-    if ($EngineStatus.SubmitBlockedUntilUtc -gt $now) { $note += (' | submissions paused until {0:HH:mm}Z' -f $EngineStatus.SubmitBlockedUntilUtc) }
-    Write-Log ('{0,4:P0} covered | windows {1} loaded, {2} searching, {3} downloading | {4} streams | {5,7:N0} rows/s | {6:N0} rows in SQL | searches in 24 h {7} | 429s {8}{9}' -f `
-        $cov, $EngineStatus.WindowsLoaded, $EngineStatus.QueriesInFlight, ($EngineStatus.ReadyToDownload + $EngineStatus.Downloading),
-        $EngineStatus.DownloadStreams, $rate, $EngineStatus.RowsWritten, $EngineStatus.SubmissionsLast24h,
-        ($EngineStatus.PageThrottles + $EngineStatus.SubmitThrottles), $note)
+    if (-not $Tracker.FirstRow -and $EngineStatus.RowsWritten -gt 0) { $Tracker.FirstRow = $Tracker.Time }
+    Write-Log (Format-LoadProgress -EngineStatus $EngineStatus -NowUtc $now -RecentRate $rate -FirstRowUtc $Tracker.FirstRow -Label $Tracker.Label)
     $Tracker.Time = $now
     $Tracker.Rows = $EngineStatus.RowsWritten
 }
@@ -492,11 +558,12 @@ function Wait-LoadEngine {
         [Parameter(Mandatory)] $Engine,
         [Parameter(Mandatory)] [scriptblock] $GetToken,
         [scriptblock] $Reauthenticate,
-        [int] $ProgressSeconds = 30,
+        [int] $ProgressSeconds = 15,
+        [string] $Label = '',
         [int] $PollMilliseconds = 500
     )
     $task = $Engine.Start()
-    $tracker = @{ Time = [datetime]::UtcNow; Rows = 0 }
+    $tracker = @{ Time = [datetime]::UtcNow; Rows = 0; FirstRow = $null; Label = $Label }
     $lastProgress = [datetime]::UtcNow
     $lastTokenAttempt = [datetime]::MinValue
     $staleWhileRequested = 0
@@ -554,7 +621,7 @@ function Wait-LoadEngine {
 # ===========================================================================
 
 function Invoke-SourceDownload {
-    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $Start, [Parameter(Mandatory)][datetime] $End)
+    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $Start, [Parameter(Mandatory)][datetime] $End, [string[]] $Lanes)
     $o = [AuditSearch.EngineOptions]::new()
     if ($GraphBaseUrl) { $o.GraphBaseUrl = $GraphBaseUrl }
     $o.RangeStartUtc          = $Start
@@ -563,6 +630,7 @@ function Invoke-SourceDownload {
     $o.RecordTypes            = [string[]] (ConvertTo-FilterList $SourceRow.RecordTypes)
     $o.Operations             = [string[]] (ConvertTo-FilterList $SourceRow.Operations)
     $o.SearchNamePrefix       = 'AuditSearch ' + $SourceRow.SourceKey
+    if ($Lanes -and $Lanes.Count -gt 0) { $o.LaneRecordTypes = [string[]] $Lanes }
     $prev = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
 SELECT TOP (1) DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS Hours, RowsStaged
 FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEndUtc DESC;
@@ -570,6 +638,7 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     $first = $InitialWindowHours
     if ($prev.Rows.Count -gt 0 -and $prev.Rows[0].RowsStaged -isnot [DBNull]) {
         $first = Get-FirstWindowSpan -LastHours ([double] $prev.Rows[0].Hours) -LastRecords ([long] $prev.Rows[0].RowsStaged) -TargetRecords $TargetRecordsPerWindow -Default $InitialWindowHours
+        if ([double] $prev.Rows[0].Hours -gt 0) { $o.SeedRecordsPerHour = [double] $prev.Rows[0].RowsStaged / [double] $prev.Rows[0].Hours }
     }
     $o.InitialWindowHours     = $first
     $o.TargetRecordsPerWindow = $TargetRecordsPerWindow
@@ -591,7 +660,7 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     $engine.SetAccessToken($script:CurrentGraphToken)
 
     $started = [datetime]::UtcNow
-    try { $final = Wait-LoadEngine -Engine $engine -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } }
+    try { $final = Wait-LoadEngine -Engine $engine -Label ($SourceRow.SourceKey + ':') -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } }
     finally { $engine.Dispose() }
 
     $elapsed = [datetime]::UtcNow - $started
@@ -608,17 +677,44 @@ function Complete-Load {
     param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)] $Load)
     if (-not $Load.Downloaded) {
         Initialize-GraphSession
-        $final = Invoke-SourceDownload -SourceRow $SourceRow -Start $Load.Start -End $Load.End
+        $final = Invoke-SourceDownload -SourceRow $SourceRow -Start $Load.Start -End $Load.End -Lanes $Load.Lanes
         if ($final.WindowsFailed -gt 0) {
             throw "$($final.WindowsFailed) window(s) of load $($Load.LoadId) ($($SourceRow.SourceKey)) failed after retries. The next run resumes this load and retries them."
         }
         Invoke-Sql -Sql 'UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE LoadId = @id' -Parameters @{ '@id' = $Load.LoadId }
     }
-    [void] (Invoke-Sql -As Table -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' -TimeoutSeconds 0)
+    Invoke-MergeWithProgress
+}
+
+function Invoke-MergeWithProgress {
+    <#
+        The merge, with its steps logged as it reaches them and a line every HeartbeatSeconds while one runs, so a
+        merge of millions of records never looks like a hung run. Its errors are thrown as Invoke-Sql throws them.
+    #>
+    param([int] $HeartbeatSeconds = 30)
+    Write-Log 'Merging the load into the record table...'
+    $run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, 'EXEC audit.usp_MergeAuditSearchLoad;', 0)
+    $step = 'starting'
+    $last = [datetime]::UtcNow
+    # Polled, not waited on: Task.Wait throws on a fault, which would skip the last messages and wrap the error.
+    while (-not $run.Task.IsCompleted) {
+        Start-Sleep -Milliseconds 1000
+        foreach ($m in $run.Drain()) { Write-Log ('SQL: ' + $m); $step = $m }
+        if (([datetime]::UtcNow - $last).TotalSeconds -ge $HeartbeatSeconds) {
+            Write-Log ('Merge running for {0}; at: {1}' -f (Format-Duration ([datetime]::UtcNow - $run.StartedUtc)), $step)
+            $last = [datetime]::UtcNow
+        }
+    }
+    foreach ($m in $run.Drain()) { Write-Log ('SQL: ' + $m) }
+    if ($run.Task.IsFaulted) {
+        $ex = $run.Task.Exception.GetBaseException()
+        throw $ex
+    }
+    Write-Log ('Merge finished in {0}.' -f (Format-Duration ([datetime]::UtcNow - $run.StartedUtc)))
 }
 
 function Get-PendingLoad {
-    $pending = Invoke-Sql -As Table -Sql 'SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, DownloadedUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId'
+    $pending = Invoke-Sql -As Table -Sql 'SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, DownloadedUtc, Lanes FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId'
     if ($pending.Rows.Count -eq 0) { return $null }
     $p = $pending.Rows[0]
     return [pscustomobject]@{
@@ -626,6 +722,7 @@ function Get-PendingLoad {
         Start = [datetime]::SpecifyKind($p.RangeStartUtc, [DateTimeKind]::Utc)
         End = [datetime]::SpecifyKind($p.RangeEndUtc, [DateTimeKind]::Utc)
         Downloaded = $p.DownloadedUtc -isnot [DBNull]
+        Lanes = if ($p.Lanes -is [DBNull]) { [string[]] @() } else { [string[]] @(ConvertTo-FilterList $p.Lanes) }   # resumed with the types it started with
     }
 }
 
@@ -650,17 +747,52 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
         Write-Log ('{0}: nothing more to load, the data reaches {1:yyyy-MM-dd HH:mm}Z.' -f $SourceRow.SourceKey, $base)
         return $null
     }
+    # Each record type on its own for a big load: expected from the last load's records an hour, unknown on a first.
+    $hours = ($range.End - $range.Start).TotalHours
+    $expected = if ($lastHours -gt 0) { [double] $lastRecords / $lastHours * $hours } else { $null }
+    $types = [string[]] @(ConvertTo-FilterList $SourceRow.RecordTypes)
+    $lanes = Get-LoadLane -RecordTypes $types -ExpectedRecords $expected -TargetRecords $TargetRecordsPerWindow -Mode $WindowPerRecordType -SpanHours $hours -Budget $MaxSubmissionsPer24h
+    if ($lanes.Count -eq 0 -and $types.Count -eq 0 -and $WindowPerRecordType -eq 'Auto' -and ($null -eq $expected -or $expected -ge 2 * $TargetRecordsPerWindow)) {
+        Write-SourceTypeHint -SourceRow $SourceRow
+    }
     # Leftovers from a load whose merge committed but whose clean-up did not.
     Invoke-Sql -Sql 'TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow;'
-    $id = Invoke-Sql -As Scalar -Parameters @{ '@k' = $SourceRow.SourceKey; '@s' = $range.Start; '@e' = $range.End; '@f' = (Get-SourceFilterText $SourceRow) } -Sql @'
-INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter) OUTPUT INSERTED.LoadId VALUES (@k, @s, @e, @f);
+    $laneText = if ($lanes.Count -gt 0) { $lanes -join ',' } else { [DBNull]::Value }
+    $id = Invoke-Sql -As Scalar -Parameters @{ '@k' = $SourceRow.SourceKey; '@s' = $range.Start; '@e' = $range.End; '@f' = (Get-SourceFilterText $SourceRow); '@l' = $laneText } -Sql @'
+INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter, Lanes) OUTPUT INSERTED.LoadId VALUES (@k, @s, @e, @f, @l);
 '@
     $behind = ($NowUtc - $range.End).TotalHours
+    if ($null -eq $base -and $behind -ge 1) {
+        Write-Log ('{0}: first load, in pieces sized from what each piece finds; the first is {1:N0} h, to measure the source.' -f $SourceRow.SourceKey, ($range.End - $range.Start).TotalHours)
+    }
     $note = if ($null -eq $base) { if ($firstDays -gt 0) { ", the first load, from $firstDays day(s) back at most (FirstLoadDays)" } else { ', the first load' } } elseif ($range.Start -lt $base) { ', the first {0:N0} h a lookback over data already loaded' -f ($base - $range.Start).TotalHours } else { '' }
     if ($behind -ge 1) { $note += ', {0:N0} h more behind it' -f $behind }
     Write-Log ('{0}: new load {1}: {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z ({4:N0} h{5}).' -f $SourceRow.SourceKey, $id, $range.Start, $range.End,
                ($range.End - $range.Start).TotalHours, $note)
-    return [pscustomobject]@{ LoadId = [int] $id; SourceKey = [string] $SourceRow.SourceKey; Start = $range.Start; End = $range.End; Downloaded = $false }
+    if ($lanes.Count -gt 0) { Write-Log ('{0}: {1} record types, each searched on its own with windows sized for its own volume.' -f $SourceRow.SourceKey, $lanes.Count) }
+    return [pscustomobject]@{ LoadId = [int] $id; SourceKey = [string] $SourceRow.SourceKey; Start = $range.Start; End = $range.End; Downloaded = $false; Lanes = $lanes }
+}
+
+function Write-SourceTypeHint {
+    <#
+        A big load of a source that filters by service only is one search for all its record types. It can be split
+        by type once the source lists them: said here once a run, with the types its records of the last 90 days hold
+        and the command that lists them. Not done for it, because a type the list leaves out would not be searched.
+    #>
+    param([Parameter(Mandatory)] $SourceRow)
+    if (-not (Get-Variable -Name TypeHinted -Scope Script -ErrorAction SilentlyContinue)) { $script:TypeHinted = @{} }
+    if ($script:TypeHinted[$SourceRow.SourceKey]) { return }
+    $script:TypeHinted[$SourceRow.SourceKey] = $true
+    $seen = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
+SELECT RecordType, COUNT_BIG(*) AS N FROM audit.AuditRecord
+WHERE SourceKey = @s AND CreatedUtc >= DATEADD(DAY, -90, SYSUTCDATETIME()) AND RecordType IS NOT NULL
+GROUP BY RecordType ORDER BY N DESC;
+'@
+    if ($seen.Rows.Count -lt 2) { return }
+    $list = @($seen.Rows | ForEach-Object { [string] $_.RecordType }) -join ','
+    Write-Log (('{0}: filters by service only, so a big load is one search for every record type. To search each type on its own, ' +
+               'list the types (these are the ones its records of the last 90 days hold; a type not listed is no longer loaded): ' +
+               'tools\Set-AuditSearchSource.ps1 -SqlServer <server> -SourceKey {0} -RecordTypes "{1}"') -f $SourceRow.SourceKey, $list)
 }
 
 # ===========================================================================

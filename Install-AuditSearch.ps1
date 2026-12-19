@@ -69,7 +69,7 @@ function New-InstallConnectionString {
 }
 
 function Invoke-InstallSql {
-    param([Parameter(Mandatory)][string] $Sql, [string] $Catalog = $Database, [hashtable] $Parameters = @{}, [switch] $Scalar, [int] $TimeoutSeconds = 600)
+    param([Parameter(Mandatory)][string] $Sql, [string] $Catalog = $Database, [hashtable] $Parameters = @{}, [switch] $Scalar, [int] $TimeoutSeconds = 0)
     $c = [System.Data.SqlClient.SqlConnection]::new((New-InstallConnectionString -Catalog $Catalog))
     $c.add_InfoMessage({ param($source, $e) foreach ($m in $e.Errors) { Write-Host ('          ' + $m.Message) } })
     try {
@@ -142,6 +142,40 @@ function Grant-DatabaseAccess {
     Write-Step "$Account is in $Role."
 }
 
+function Enable-RowVersioning {
+    <#
+        Read-committed snapshot: a reader sees the last committed rows instead of waiting for a writer. Without it a
+        merge of millions of records holds the record table for minutes, and every search, record page and Admin >
+        Health waits behind it, then times out. Turning it on needs the database to itself for a moment, so other
+        sessions (the site's) are disconnected; they reconnect by themselves. Not while a load runs: it would be cut.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    $on = [int] (Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE name = @d' -Parameters @{ '@d' = $Database })
+    if ($on -eq 1) { Write-Step 'Read-committed snapshot is on: searches never wait for a load.'; return }
+    # The change is made on the connection that holds the run lock, so no load can start between the check and the
+    # change and be cut off by it: the session making the change is the one it keeps.
+    $db = ConvertTo-SqlName $Database
+    $probe = [System.Data.SqlClient.SqlConnection]::new((New-InstallConnectionString -Catalog $Database -Unpooled))
+    try {
+        $probe.Open()
+        $cmd = $probe.CreateCommand()
+        $cmd.CommandText = "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = N'AuditSearch.Run', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @r;"
+        $free = [int] $cmd.ExecuteScalar() -ge 0
+        if (-not $free) {
+            Write-Step "Read-committed snapshot is off and a load is running, so it was left off. Run this again when the load has finished, or run: ALTER DATABASE $db SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;"
+            return
+        }
+        if ($PSCmdlet.ShouldProcess($Database, 'Turn on read-committed snapshot (disconnects other sessions for a moment)')) {
+            $cmd.CommandText = "ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;"
+            $cmd.CommandTimeout = 0
+            [void] $cmd.ExecuteNonQuery()
+            Write-Step 'Read-committed snapshot turned on: searches and Admin > Health no longer wait for a load. Other sessions were disconnected for a moment.'
+        }
+    }
+    finally { $probe.Dispose() }
+}
+
 function Invoke-Main {
     [CmdletBinding(SupportsShouldProcess)]
     param()
@@ -194,6 +228,8 @@ function Invoke-Main {
         if ($WebAppAccount)  { Grant-DatabaseAccess -Account $WebAppAccount -Role 'AuditSearchWebApp' }
     }
     finally { $lock.Dispose() }
+
+    Enable-RowVersioning
 
     Write-Step 'Done. Next: tools\Install-AuditSearchJobServer.ps1 on the job server, then web\Install-AuditSearchSite.ps1 on the web server.'
 }

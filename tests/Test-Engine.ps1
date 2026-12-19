@@ -8,6 +8,9 @@
       C. A run stopped part-way resumes from its window table and finishes with no record lost or doubled.
       D. Searches submitted by earlier loads count toward the 24-hour budget.
       E. The loader's own rules: load ranges, filter lists, the filters it refuses.
+      F. Each record type on its own: a lane each, sized for its own volume, every record once.
+      G. A search that downloads far fewer records than it reported is searched again as two halves, once.
+      H. A source never measured: one search first, the rest sized from it.
 
     Exit code 1 when any assertion fails.
 #>
@@ -107,6 +110,62 @@ try {
 finally { Stop-MockGraph $mock }
 
 # ---------------------------------------------------------------------------
+Write-Host "`nF. Each record type searched on its own" -ForegroundColor Cyan
+$mock = Start-MockGraph ($mockConfig.Clone() | ForEach-Object { $_.fail_first_query_covering = '2020-01-01T00:00:00Z'; $_ + @{ record_types = @('sharePointListOperation', 'sharePointFileOperation', 'sharePointSearch'); record_type_weights = @(16, 3, 1) } })
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides $overrides
+    $o.Services = [string[]] @('SharePoint')
+    $o.RecordTypes = [string[]] @('sharePointListOperation', 'sharePointFileOperation', 'sharePointSearch')
+    $o.LaneRecordTypes = $o.RecordTypes
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    Assert-That (-not $run.Task.IsFaulted) 'the run finished without a fault'
+    [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $end -Label 'F')
+    $f = @((Get-MockStatistic $mock).filters)
+    Assert-That (@($f | Where-Object { @($_.recordTypeFilters).Count -ne 1 }).Count -eq 0) "every search asked for one record type ($($f.Count) searches)"
+    $loadedW = @($store.Snapshot() | Where-Object Status -eq 'Loaded')
+    $byLane = @{}; foreach ($g in ($loadedW | Group-Object Lane)) { $byLane[$g.Name] = $g.Count }
+    Assert-That ($byLane.Count -eq 3) "each of the 3 record types has windows of its own ($(($byLane.Keys | Sort-Object) -join ', '))"
+    Assert-That ($byLane['sharePointListOperation'] -gt $byLane['sharePointSearch']) "the busy type gets more, shorter windows than the quiet one ($($byLane['sharePointListOperation']) against $($byLane['sharePointSearch']))"
+    Assert-That (@($f | Where-Object { $_.displayName -notmatch ' sharePoint(List|File)Operation$| sharePointSearch$' }).Count -eq 0) 'each search is named with its record type'
+    Assert-That ($run.Status.Lanes -eq 3 -and $run.Status.HoursTotal -eq 3 * ($end - $start).TotalHours) 'the status counts the range once for each record type'
+}
+finally { Stop-MockGraph $mock }
+
+# ---------------------------------------------------------------------------
+Write-Host "`nG. Fewer records downloaded than reported: searched again in halves, once" -ForegroundColor Cyan
+$mock = Start-MockGraph (@{ days = 2; first_day_count = 120000; last_day_count = 120000; cap = 100000; fail_first_query_covering = '2020-01-01T00:00:00Z'; inflate_first_count = 1.5 })
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(2) -Overrides @{ InitialWindowHours = 12; TargetRecordsPerWindow = 40000; AssumedRecordCap = 100000; MinWindowHours = 0.5 }
+    $o.Services = [string[]] @('SharePoint')
+    $o.RecordTypes = [string[]] @('sharePointFileOperation')
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    Assert-That (-not $run.Task.IsFaulted) 'the run finished without a fault'
+    [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(2) -Label 'G')
+    $splits = @($store.Snapshot() | Where-Object { $_.Status -eq 'Split' -and $_.LastError -like 'fewer records downloaded*' })
+    Assert-That ($splits.Count -eq 1) "the one short download was searched again as two halves ($($splits.Count))"
+    Assert-That (@($log | Where-Object { $_ -like '*records downloaded of ~*searching these hours again*' }).Count -eq 1) 'and the log says so, with both numbers'
+}
+finally { Stop-MockGraph $mock }
+
+# ---------------------------------------------------------------------------
+Write-Host "`nH. A source never measured: one search first" -ForegroundColor Cyan
+$mock = Start-MockGraph (@{ days = 6; first_day_count = 1; last_day_count = 1; cap = 20000; fail_first_query_covering = '2020-01-01T00:00:00Z' })
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides @{ InitialWindowHours = 2; TargetRecordsPerWindow = 12000; AssumedRecordCap = 20000; MaxWindowHours = 720 }
+    $o.Services = [string[]] @('SharePoint')
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    $n = @((Get-MockStatistic $mock).filters).Count
+    Assert-That ($n -eq 3) "an empty source of 6 days takes 3 searches: one of 2 hours to measure it, then 16 and the rest ($n; planned blind it took one per window in flight)"
+}
+finally { Stop-MockGraph $mock }
+
+# ---------------------------------------------------------------------------
 Write-Host "`nE. The loader's rules" -ForegroundColor Cyan
 . (Join-Path $root 'Invoke-AuditSearchLoad.ps1')
 $nowUtc = [datetime]::new(2026, 12, 16, 14, 37, 12, [DateTimeKind]::Utc)
@@ -159,10 +218,29 @@ Assert-That ($r.Start -eq (& $U 2026 12 15 6)) 'a part hour of lookback is taken
 Assert-That ((Get-LoadSpan -LastHours $null -LastRecords $null) -eq 24) 'a source never loaded starts with one day'
 Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 3000000 -TargetRecords 5000000) -eq 40) 'a busy source: 3 million a day gives loads of 40 hours for 5 million records'
 Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 60000000 -TargetRecords 5000000) -eq 6) 'a very busy source is cut to the 6-hour minimum'
-Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 1000 -TargetRecords 5000000) -eq 96) 'a quiet source grows fourfold a load'
-Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 0) -eq 96 -and (Get-LoadSpan -LastHours 400 -LastRecords 0) -eq 720) 'an empty load grows too, up to 30 days'
+Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 1000 -TargetRecords 5000000) -eq 384) 'a quiet source (too few records to measure it) grows sixteenfold a load'
+Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 0) -eq 384 -and (Get-LoadSpan -LastHours 400 -LastRecords 0) -eq 4320) 'an empty load grows too, up to 180 days'
+Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 20000 -TargetRecords 5000000) -eq 4320) 'a last load of 20,000 records measured the source: the next is sized from it at once, with no growth limit (4 million in 180 days is two loads)'
+Assert-That ((Get-LoadSpan -LastHours 24 -LastRecords 533333 -TargetRecords 5000000) -eq 225) '533,333 records in the first day: the next loads are sized for 5 million each (225 hours) at once, not grown to it'
 
-Assert-That ((Get-FirstWindowSpan -LastHours $null -LastRecords $null) -eq 6) 'with no history the first search covers 6 hours'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords $null -TargetRecords 500000).Count -eq 2) 'a first load of a source listing 2 record types searches each on its own'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords 2000000 -TargetRecords 500000).Count -eq 2) 'so does a big load'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords 900000 -TargetRecords 500000).Count -eq 0) 'a load of under two searches stays one search: an hourly run spends one search a source, not one a type'
+Assert-That ((Get-LoadLane -RecordTypes @('A') -ExpectedRecords $null).Count -eq 0 -and (Get-LoadLane -RecordTypes @() -ExpectedRecords $null).Count -eq 0) 'one record type, or none (a source filtered by service), is never split'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords $null -Mode Off).Count -eq 0) '-WindowPerRecordType Off keeps one search'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B', 'C', 'D') -ExpectedRecords 5000000 -SpanHours 4320 -Budget 100).Count -eq 0) 'four types over 180 days would take over half the day''s searches (4 x 27): one search a window instead'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B', 'C', 'D') -ExpectedRecords 5000000 -SpanHours 225 -Budget 100).Count -eq 4) 'the same four over 225 hours split (4 x 3 searches at least)'
+
+
+$st = [pscustomobject]@{ HoursLoaded = 30; HoursTotal = 120; QueriesInFlight = 2; OldestSearchSubmittedUtc = $nowUtc.AddMinutes(-42); CursorUtc = $nowUtc.AddHours(-10); RangeStartUtc = $nowUtc.AddHours(-40)
+         RowsExpected = 900000; RowsWritten = 300000; SearchesDone = 3; ReadyToDownload = 1; Downloading = 2; DownloadStreams = 8; SubmissionsLast24h = 14; PageThrottles = 0; SubmitThrottles = 0
+         PausedUntilUtc = [datetime]::MinValue; SubmitBlockedUntilUtc = [datetime]::MinValue; Lanes = 3 }
+$line = Format-LoadProgress -EngineStatus $st -NowUtc $nowUtc -RecentRate 1500 -FirstRowUtc $nowUtc.AddSeconds(-200) -Label 'SharePoint:'
+Assert-That ($line -like 'SharePoint: 25% of the range loaded | Purview is running 2 search(es), the longest for 42*') "the progress line leads with what is done and what Purview is still doing ($line)"
+Assert-That ($line -like '*30 h not searched yet in the record type furthest behind (of 3 searched each on its own)*' -and $line -like '*300,000 of ~900,000 records found so far written (1,500/s now), ~6m*') 'and says what is left and how long the download of it takes'
+
+
+Assert-That ((Get-FirstWindowSpan -LastHours $null -LastRecords $null) -eq 2) 'with no history the first search covers 2 hours, to measure the source before the rest are sized'
 Assert-That ((Get-FirstWindowSpan -LastHours 40 -LastRecords 5000000 -TargetRecords 600000) -eq 4) 'a busy source opens with a search sized for its volume (125,000 an hour: 4 hours)'
 Assert-That ((Get-FirstWindowSpan -LastHours 6 -LastRecords 12000000 -TargetRecords 600000) -eq 0.25) 'a source too busy for an hour opens with quarter hours'
 Assert-That ((Get-FirstWindowSpan -LastHours 720 -LastRecords 7200 -TargetRecords 600000) -eq 168) 'a quiet source opens with a week'

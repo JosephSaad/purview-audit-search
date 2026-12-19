@@ -8,6 +8,8 @@
       app.usp_SearchAuditRecords  the one search: the results page and the CSV export both call it
       app.usp_GetAuditRecord      one record, with its raw JSON
       app.usp_PurgeAccessLog      the access log's own retention (AccessLogRetentionDays, 365)
+      app.ExportJob               exports run in the background: the search, its state, and the file, kept a day
+      app.DataProtectionKey       the keys that sign the site's forms, shared by every web server and kept across restarts
       AuditSearchWebApp           the database role the site's application pool account holds
 
     Design decisions:
@@ -62,6 +64,57 @@ IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'app.AccessLog
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'app.AccessLog') AND name = N'IX_AccessLog_At')
     CREATE INDEX IX_AccessLog_At ON app.AccessLog (AtUtc) INCLUDE (UserName, Action);
+GO
+
+/*  Exports run in the background: a search too big for a page's time limit, or a file of a million rows, is asked
+    for, run by the site without the limit, and downloaded when it is ready by the person who asked, and only them.
+    The file is the CSV, gzip-compressed, in FileGz: in the database rather than a folder, so any web server can hand
+    it over and no folder needs rights. It is kept ExportKeepHours (24) after it is made, then emptied; the row is
+    kept 30 days. The search is the same procedure as every other, so it applies the same retention and limits. */
+IF OBJECT_ID(N'app.ExportJob', N'U') IS NULL
+    CREATE TABLE app.ExportJob
+    (
+        JobId         INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ExportJob PRIMARY KEY,
+        OwnerSid      VARCHAR(184)    NOT NULL,
+        OwnerName     NVARCHAR(256)   NOT NULL,
+        Criteria      NVARCHAR(MAX)   NOT NULL,   -- the search, as JSON
+        Summary       NVARCHAR(2000)  NOT NULL,   -- the search in words, as the page said it
+        FromUtc       DATETIME2(0)    NOT NULL,
+        ToUtc         DATETIME2(0)    NOT NULL,
+        IncludeRaw    BIT             NOT NULL,
+        MaxRows       INT             NOT NULL,
+        Status        VARCHAR(16)     NOT NULL CONSTRAINT DF_ExportJob_Status DEFAULT ('Queued')
+                      CONSTRAINT CK_ExportJob_Status CHECK (Status IN ('Queued', 'Running', 'Ready', 'Failed', 'Cancelled', 'Expired')),
+        RequestedUtc  DATETIME2(0)    NOT NULL CONSTRAINT DF_ExportJob_Requested DEFAULT (SYSUTCDATETIME()),
+        StartedUtc    DATETIME2(0)    NULL,
+        HeartbeatUtc  DATETIME2(0)    NULL,
+        FinishedUtc   DATETIME2(0)    NULL,
+        Attempts      INT             NOT NULL CONSTRAINT DF_ExportJob_Attempts DEFAULT (0),
+        ClaimToken    UNIQUEIDENTIFIER NULL,      -- the run that holds it: only that run says it is alive, finishes or fails it
+        RowsWritten   INT             NULL,
+        Matches       INT             NULL,
+        Note          NVARCHAR(400)   NULL,       -- why it failed, in words; or that it stopped at its limit
+        FileName      NVARCHAR(200)   NULL,
+        FileBytes     BIGINT          NULL,
+        FileGz        VARBINARY(MAX)  NULL
+    );
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'app.ExportJob') AND name = N'IX_ExportJob_Owner')
+    CREATE INDEX IX_ExportJob_Owner ON app.ExportJob (OwnerSid, RequestedUtc) INCLUDE (Status);
+GO
+/* The keys behind the site's anti-forgery tokens (ASP.NET Core data protection). In memory only they were lost at
+   each app pool recycle, and a page opened before it failed when its form was sent. Only the site reads them. */
+IF OBJECT_ID(N'app.DataProtectionKey', N'U') IS NULL
+    CREATE TABLE app.DataProtectionKey
+    (
+        KeyId        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_DataProtectionKey PRIMARY KEY,
+        FriendlyName NVARCHAR(200)  NULL,
+        Xml          NVARCHAR(MAX)  NOT NULL,
+        AddedUtc     DATETIME2(0)   NOT NULL CONSTRAINT DF_DataProtectionKey_Added DEFAULT (SYSUTCDATETIME())
+    );
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'app.ExportJob') AND name = N'IX_ExportJob_Status')
+    CREATE INDEX IX_ExportJob_Status ON app.ExportJob (Status, JobId);
 GO
 
 /*
@@ -279,7 +332,8 @@ FROM audit.AuditRecord AS a
 WHERE ' + @where + N'
 ORDER BY a.CreatedUtc DESC, a.RecordId DESC
 OFFSET (@Page - 1) * @PageSize ROWS FETCH NEXT @PageSize ROWS ONLY
-OPTION (RECOMPILE);
+OPTION (RECOMPILE, IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX);   -- the newest rows first: read back from the end of the table and stop, not scanned
+                                                            -- whole (on 4 million records, "contains": 0.35 s, against 21 s through the columnstore)
 
 SELECT COUNT(*) AS Matches, @CountCap AS CountCap, @FromUtc AS FromUtc, @ToUtc AS ToUtc
 FROM (SELECT TOP (@CountCap + 1) 1 AS One FROM audit.AuditRecord AS a WHERE ' + @where + N') AS c
@@ -288,7 +342,7 @@ OPTION (RECOMPILE);'
 
 SELECT TOP (@FacetCap) a.SourceKey, a.Operation, a.UserId, a.Location
 INTO #facet
-FROM audit.AuditRecord AS a
+FROM audit.AuditRecord AS a' + CASE WHEN @pObject IS NOT NULL OR EXISTS (SELECT 1 FROM @flt) THEN N' WITH (INDEX (CS_AuditRecord_Search))' ELSE N'' END + N'
 WHERE ' + @where + N'
 ORDER BY a.CreatedUtc DESC
 OPTION (RECOMPILE);
@@ -353,15 +407,20 @@ BEGIN
 END;
 GO
 
-/* Records held by source and day (UTC), for Admin > Health. */
+/*  Records held by source, for Admin > Health. The count is the daily counts the merge and the purge keep
+    (audit.OperationDaily), the oldest and newest two seeks of IX_AuditRecord_Source: counting millions of records
+    on every view of the page made it slow, and during a merge it waited for the merge to finish. */
 CREATE OR ALTER PROCEDURE app.usp_RecordCounts
 WITH EXECUTE AS OWNER
 AS
 BEGIN
     SET NOCOUNT ON;
-    SELECT a.SourceKey, COUNT_BIG(*) AS Records, MIN(a.CreatedUtc) AS OldestUtc, MAX(a.CreatedUtc) AS NewestUtc
-    FROM audit.AuditRecord AS a
-    GROUP BY a.SourceKey;
+    SELECT k.SourceKey, ISNULL(d.Records, 0) AS Records, o.OldestUtc, n.NewestUtc
+    FROM (SELECT SourceKey FROM audit.Source UNION SELECT DISTINCT SourceKey FROM audit.OperationDaily) AS k
+    OUTER APPLY (SELECT SUM(x.Records) AS Records FROM audit.OperationDaily AS x WHERE x.SourceKey = k.SourceKey) AS d
+    OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS OldestUtc FROM audit.AuditRecord AS a WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc) AS o
+    OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS NewestUtc FROM audit.AuditRecord AS a WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc DESC) AS n
+    WHERE d.Records IS NOT NULL OR o.OldestUtc IS NOT NULL;
 END;
 GO
 
@@ -408,7 +467,9 @@ GRANT SELECT, UPDATE ON app.Interaction TO AuditSearchWebApp;            -- Admi
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.InteractionFilter TO AuditSearchWebApp;
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.FieldLabel TO AuditSearchWebApp;
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.ValueLabel TO AuditSearchWebApp;
-GRANT SELECT, INSERT, DELETE ON app.SavedSearch TO AuditSearchWebApp;     -- the site shows and deletes only the viewer's own
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.SavedSearch TO AuditSearchWebApp;   -- the site shows, saves over and deletes only the viewer's own (MERGE needs UPDATE)
 GRANT SELECT ON audit.ShredTable TO AuditSearchWebApp;           -- the list of shredded tables
 GRANT SELECT ON audit.ShredField TO AuditSearchWebApp;           -- the list of elements; the shredded tables themselves are not granted
+GRANT SELECT, INSERT ON app.DataProtectionKey TO AuditSearchWebApp;
+GRANT SELECT, INSERT, UPDATE, DELETE ON app.ExportJob TO AuditSearchWebApp;   -- the site runs the jobs; a person sees and downloads only their own
 GO

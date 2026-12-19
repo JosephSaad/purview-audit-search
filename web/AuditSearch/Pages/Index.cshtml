@@ -227,6 +227,13 @@ else
 @if (Model.Error is not null)
 {
     <p class="error" role="alert">@Model.Error</p>
+    @if (Model.TimedOut)
+    {
+        <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
+            <button type="submit">Export it in the background</button>
+            <span class="hint">It runs without the page's time limit; My exports has the file when it is done.</span>
+        </form>
+    }
 }
 
 @if (Model.Result is { } res)
@@ -243,6 +250,9 @@ else
                 <a asp-page="/Index" asp-page-handler="Export" asp-all-route-data="Model.Route(raw: true)">with raw JSON</a>
                 <span class="hint">(up to @Model.MaxExport.ToString("N0") rows; @Model.MaxExportRaw.ToString("N0") with raw JSON)</span>
             </span>
+            <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
+                <button type="submit" class="quiet">Export in the background</button>
+            </form>
         }
     </div>
     <form method="post" asp-page-handler="Save" class="inline save">

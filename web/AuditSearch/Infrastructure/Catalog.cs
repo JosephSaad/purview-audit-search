@@ -444,18 +444,49 @@ public static partial class Plain
     public static string Count(long n) => n.ToString("N0", CultureInfo.InvariantCulture);
 }
 
-/// <summary>The catalog for this request, read once from app.Interaction, app.InteractionFilter, app.FieldLabel and app.ValueLabel.</summary>
-public sealed class CatalogService(Db db)
+/// <summary>
+/// The catalog kept between requests for a minute: every search page read its four tables on every request. A change
+/// made on this server's Admin pages drops it at once; one made on another web server shows within the minute.
+/// </summary>
+public sealed class CatalogCache
+{
+    public static readonly TimeSpan Life = TimeSpan.FromSeconds(60);
+    readonly object _gate = new();
+    (Catalog Catalog, DateTime At, long Version)? _entry;
+    long _version;
+
+    public Catalog? Get(DateTime nowUtc)
+    {
+        lock (_gate) return _entry is { } e && e.Version == _version && nowUtc - e.At < Life ? e.Catalog : null;
+    }
+
+    /// <summary>The version to hand back to <see cref="Put"/>: a catalog read while a change was made is not kept.</summary>
+    public long Version { get { lock (_gate) return _version; } }
+
+    public void Put(Catalog catalog, long version, DateTime nowUtc)
+    {
+        lock (_gate) if (version == _version) _entry = (catalog, nowUtc, version);
+    }
+
+    public void Invalidate() { lock (_gate) { _version++; _entry = null; } }
+}
+
+/// <summary>The catalog for this request, from the cache or read from app.Interaction, app.InteractionFilter, app.FieldLabel and app.ValueLabel.</summary>
+public sealed class CatalogService(Db db, CatalogCache cache)
 {
     Catalog? _catalog;
 
     public async Task<Catalog> GetAsync()
     {
         if (_catalog is not null) return _catalog;
+        if (cache.Get(DateTime.UtcNow) is { } kept) return _catalog = kept;
+        var version = cache.Version;
         var interactions = await db.QueryAsync<InteractionRow>("SELECT SourceKey, Operation, Category, Name, Sentence, Confirmed, Edited FROM app.Interaction");
         var filters = await db.QueryAsync<FilterRow>("SELECT FilterId, SourceKey, Category, Label, Element, Match, SortOrder, Confirmed, Edited FROM app.InteractionFilter WHERE Hidden = 0");
         var labels = await db.QueryAsync<LabelRow>("SELECT SourceKey, Element, Label, Edited FROM app.FieldLabel");
         var values = await db.QueryAsync<ValueLabelRow>("SELECT SourceKey, Element, Value, Label, Edited FROM app.ValueLabel");
-        return _catalog = new Catalog(interactions, filters, labels, values);
+        _catalog = new Catalog(interactions, filters, labels, values);
+        cache.Put(_catalog, version, DateTime.UtcNow);
+        return _catalog;
     }
 }

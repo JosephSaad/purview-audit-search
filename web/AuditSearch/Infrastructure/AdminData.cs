@@ -37,8 +37,17 @@ public sealed record OperationHeld(string SourceKey, string Operation, long Reco
 public sealed record FilterAdminRow(int FilterId, string SourceKey, string Category, string Label, string Element, string Match, int SortOrder, bool Confirmed, bool Edited, bool Hidden);
 public sealed record PendingLoad(int LoadId, string SourceKey, DateTime RangeStartUtc, DateTime RangeEndUtc, DateTime StartedUtc, DateTime? DownloadedUtc);
 
+/// <summary>
+/// The load in progress, from its windows: how many searches Purview is still running and since when, what the
+/// finished ones found, and what has been written. Read under row versioning, so a running load never holds it up.
+/// </summary>
+public sealed record LoadProgress(int Windows, int Searching, int Done, long RecordsFound, long RowsWritten, decimal HoursLoaded, decimal HoursTotal, DateTime? OldestSearchUtc, DateTime? LastChangeUtc)
+{
+    public double Covered => HoursTotal > 0 ? Math.Min(1, (double)(HoursLoaded / HoursTotal)) : 0;
+}
+
 /// <summary>What the Admin pages read and change. Every change is written to the access log by the page that makes it.</summary>
-public sealed class AdminData(Db db)
+public sealed class AdminData(Db db, CatalogCache catalogCache)
 {
     public async Task<string> SettingAsync(string name, string fallback) =>
         await db.ScalarAsync<string?>("SELECT Value FROM audit.PipelineSetting WHERE Name = @name", new { name }) ?? fallback;
@@ -144,6 +153,19 @@ public sealed class AdminData(Db db)
     public Task<PendingLoad?> PendingLoadAsync() =>
         Single<PendingLoad>("SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, StartedUtc, DownloadedUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId", null);
 
+    public Task<LoadProgress?> LoadProgressAsync(DateTime rangeStartUtc, DateTime rangeEndUtc) => Single<LoadProgress>("""
+        SELECT COUNT(CASE WHEN Status <> 'Split' THEN 1 END) AS Windows,
+               COUNT(CASE WHEN Status = 'Submitted' THEN 1 END) AS Searching,
+               COUNT(CASE WHEN Status IN ('Ready', 'Downloading', 'Loaded') THEN 1 END) AS Done,
+               ISNULL(SUM(CASE WHEN Status IN ('Ready', 'Downloading', 'Loaded') THEN ISNULL(ApproxRecords, RowsLoaded) END), 0) AS RecordsFound,
+               ISNULL(SUM(CASE WHEN Status = 'Loaded' THEN RowsLoaded END), 0) AS RowsWritten,
+               CAST(ISNULL(SUM(CASE WHEN Status = 'Loaded' THEN DATEDIFF(MINUTE, StartUtc, EndUtc) END), 0) / 60.0 AS DECIMAL(18, 2)) AS HoursLoaded,
+               CAST(DATEDIFF(MINUTE, @s, @e) / 60.0 * (SELECT CASE WHEN COUNT(DISTINCT ISNULL(Lane, '')) > 0 THEN COUNT(DISTINCT ISNULL(Lane, '')) ELSE 1 END FROM audit.LoadWindow) AS DECIMAL(18, 2)) AS HoursTotal,   -- once for each record type searched on its own
+               MIN(CASE WHEN Status = 'Submitted' THEN SubmittedUtc END) AS OldestSearchUtc,
+               MAX(UpdatedUtc) AS LastChangeUtc
+        FROM audit.LoadWindow
+        """, new { s = rangeStartUtc, e = rangeEndUtc });
+
     public Task<int> SearchesLast24hAsync() =>
         db.ScalarAsync<int>("SELECT (SELECT COUNT(*) FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())) + (SELECT ISNULL(SUM(Submissions), 0) FROM audit.LoadWindow WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME()))");
 
@@ -185,44 +207,51 @@ public sealed class AdminData(Db db)
         "SELECT FilterId, SourceKey, Category, Label, Element, Match, SortOrder, Confirmed, Edited, Hidden FROM app.InteractionFilter ORDER BY SourceKey, Category, SortOrder, Label");
 
     /// <summary>Names an operation, or renames it: its kind, its name, its sentence.</summary>
-    public Task SetInteractionAsync(string source, string operation, string category, string name, string? sentence, string by) => db.ExecuteAsync("""
+    public Task SetInteractionAsync(string source, string operation, string category, string name, string? sentence, string by) => CatalogChange(db.ExecuteAsync("""
         MERGE app.Interaction WITH (HOLDLOCK) AS t
         USING (SELECT @source AS SourceKey, @operation AS Operation) AS s ON t.SourceKey = s.SourceKey AND t.Operation = s.Operation
         WHEN MATCHED THEN UPDATE SET Category = @category, Name = @name, Sentence = @sentence, Confirmed = 1, Edited = 1,
                                      UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by
         WHEN NOT MATCHED THEN INSERT (SourceKey, Operation, Category, Name, Sentence, Confirmed, Edited, UpdatedBy)
                               VALUES (@source, @operation, @category, @name, @sentence, 1, 1, @by);
-        """, new { source, operation, category, name, sentence, by });
+        """, new { source, operation, category, name, sentence, by }));
 
     /// <summary>Adds a filter to a kind's list, or changes the one with that label.</summary>
-    public Task AddFilterAsync(string source, string category, string label, string element, string match, int sortOrder) => db.ExecuteAsync("""
+    public Task AddFilterAsync(string source, string category, string label, string element, string match, int sortOrder) => CatalogChange(db.ExecuteAsync("""
         IF NOT EXISTS (SELECT 1 FROM app.InteractionFilter WITH (UPDLOCK, HOLDLOCK) WHERE SourceKey = @source AND Category = @category AND Label = @label)
             INSERT INTO app.InteractionFilter (SourceKey, Category, Label, Element, Match, SortOrder, Confirmed, Edited)
             VALUES (@source, @category, @label, @element, @match, @sortOrder, 1, 1);
         ELSE
             UPDATE app.InteractionFilter SET Element = @element, Match = @match, SortOrder = @sortOrder, Edited = 1, Hidden = 0, Confirmed = 1
             WHERE SourceKey = @source AND Category = @category AND Label = @label;
-        """, new { source, category, label, element, match, sortOrder });
+        """, new { source, category, label, element, match, sortOrder }));
 
     /// <summary>Takes a filter off the form, or puts it back. Kept as a row, so a re-run of the installer does not restore it.</summary>
     public Task SetFilterHiddenAsync(int id, bool hidden) =>
-        db.ExecuteAsync("UPDATE app.InteractionFilter SET Hidden = @hidden, Edited = 1 WHERE FilterId = @id", new { id, hidden });
+        CatalogChange(db.ExecuteAsync("UPDATE app.InteractionFilter SET Hidden = @hidden, Edited = 1 WHERE FilterId = @id", new { id, hidden }));
 
-    public Task SetLabelAsync(string source, string element, string label) => db.ExecuteAsync("""
+    public Task SetLabelAsync(string source, string element, string label) => CatalogChange(db.ExecuteAsync("""
         MERGE app.FieldLabel WITH (HOLDLOCK) AS t
         USING (SELECT @source AS SourceKey, CAST(HASHBYTES('SHA2_256', CAST(@element AS NVARCHAR(1200)) COLLATE Latin1_General_100_BIN2) AS BINARY(32)) AS ElementHash) AS s
             ON t.SourceKey = s.SourceKey AND t.ElementHash = s.ElementHash
         WHEN MATCHED THEN UPDATE SET Label = @label, Edited = 1
         WHEN NOT MATCHED THEN INSERT (SourceKey, Element, Label, Edited) VALUES (@source, @element, @label, 1);
-        """, new { source, element, label });
+        """, new { source, element, label }));
 
-    public Task SetValueLabelAsync(string source, string element, string value, string label) => db.ExecuteAsync("""
+    public Task SetValueLabelAsync(string source, string element, string value, string label) => CatalogChange(db.ExecuteAsync("""
         MERGE app.ValueLabel WITH (HOLDLOCK) AS t
         USING (SELECT @source AS SourceKey, CAST(HASHBYTES('SHA2_256', CAST(@element AS NVARCHAR(1200)) COLLATE Latin1_General_100_BIN2) AS BINARY(32)) AS ElementHash, @value AS Value) AS s
             ON t.SourceKey = s.SourceKey AND t.ElementHash = s.ElementHash AND t.Value = s.Value COLLATE Latin1_General_100_BIN2
         WHEN MATCHED THEN UPDATE SET Label = @label, Edited = 1
         WHEN NOT MATCHED THEN INSERT (SourceKey, Element, Value, Label, Edited) VALUES (@source, @element, @value, @label, 1);
-        """, new { source, element, value, label });
+        """, new { source, element, value, label }));
+
+    /// <summary>A change to the catalog: the kept copy is dropped once it is made, so the next page reads it again.</summary>
+    async Task CatalogChange(Task change)
+    {
+        try { await change; }
+        finally { catalogCache.Invalidate(); }
+    }
 
     async Task<T?> Single<T>(string sql, object? args) => (await db.QueryAsync<T>(sql, args)).FirstOrDefault();
 

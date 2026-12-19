@@ -50,6 +50,9 @@ CFG = {
     "fail_every_query": False,     # True: every search ends failed, as Microsoft's did from November 2026
     "failed_with_records": False,  # True: a failed search still reports its records and serves them
     "failed_download_refused": False,  # True: ...reports them, but refuses to serve them (400)
+    "record_types": [],             # e.g. ["sharePointListOperation", "sharePointFileOperation"]: each record has one,
+    "record_type_weights": [],      # ...in these proportions (e.g. [9, 1]), and recordTypeFilters selects by them
+    "inflate_first_count": 0,       # >0: the first succeeded search reports this many times its records, once
 }
 if len(sys.argv) > 2:
     CFG.update(json.loads(sys.argv[2]))
@@ -122,6 +125,30 @@ def count_in(start, end):
     return len(records_in(start, end))
 
 
+def type_of(rid):
+    """The record's type, when record_types is set: by its number, in the proportions of record_type_weights."""
+    types = CFG["record_types"]
+    if not types:
+        return "sharePointFileOperation"
+    weights = CFG["record_type_weights"] or [1] * len(types)
+    k = seq(rid) % sum(weights)
+    for name, w in zip(types, weights):
+        if k < w:
+            return name
+        k -= w
+    return types[-1]
+
+
+def query_records(q):
+    """The records a search finds: its range, and its record types when it named any and the mock has them."""
+    recs = records_in(q["start"], q["end"])
+    want = q.get("types")
+    if want and CFG["record_types"]:
+        want = {t.lower() for t in want}
+        recs = [(rid, t) for rid, t in recs if type_of(rid).lower() in want]
+    return recs
+
+
 def seq(rid):
     """Record number within its day. Deterministic, unlike hash() on a str,
     whose seed is randomized per process - the flatten assertions count on it."""
@@ -151,7 +178,7 @@ def record_json(rid, t):
     }
     return {
         "@odata.type": "#microsoft.graph.security.auditLogRecord",
-        "id": rid, "createdDateTime": ts, "auditLogRecordType": "sharePointFileOperation",
+        "id": rid, "createdDateTime": ts, "auditLogRecordType": type_of(rid),
         "operation": op, "organizationId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
         "userType": "regular", "userId": user, "userPrincipalName": user,
         "service": service, "objectId": audit["ObjectId"], "clientIp": "203.0.113.7",
@@ -280,7 +307,7 @@ class Handler(BaseHTTPRequestHandler):
                 if fail:
                     state["failed_once"] = True
                 state["queries"][qid] = {"start": s, "end": e, "polls": 0, "fail": fail,
-                                         "status": "notStarted", "records": None}
+                                         "status": "notStarted", "records": None, "types": body.get("recordTypeFilters")}
             return self.send_json(201, {"id": qid, "status": "notStarted"})
 
         if path == "/v1.0/$batch":
@@ -444,7 +471,12 @@ class Handler(BaseHTTPRequestHandler):
                "filterStartDateTime": q["start"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                "filterEndDateTime": q["end"].strftime("%Y-%m-%dT%H:%M:%SZ")}
         if ver == "beta" and (status == "succeeded" or (status == "failed" and CFG["failed_with_records"])):
-            n = count_in(q["start"], q["end"])
+            n = len(query_records(q))
+            with lock:
+                if CFG["inflate_first_count"] and status == "succeeded" and not state.get("inflated") and n > 0:
+                    state["inflated"] = qid
+                if state.get("inflated") == qid:
+                    n = int(n * CFG["inflate_first_count"])
             obj["recordCountLimit"] = CFG["cap"]
             obj["isRecordCountLimitExceeded"] = n > CFG["cap"]
             if CFG["report_approx_count"]:
@@ -476,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
 
             with lock:
                 if q["records"] is None:
-                    q["records"] = records_in(q["start"], q["end"])[: CFG["cap"]]
+                    q["records"] = query_records(q)[: CFG["cap"]]
                 recs = q["records"]
 
             time.sleep(CFG["page_latency_ms"] / 1000.0)

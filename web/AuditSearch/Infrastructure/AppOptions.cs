@@ -18,4 +18,10 @@ public sealed class AppOptions
 
     /// <summary>The most rows one CSV export holds. The export says so when it stops there.</summary>
     public int MaxExportRows { get; set; } = 50000;
+
+    /// <summary>How long one background export may run (My exports). The page's own limit does not apply to it.</summary>
+    public int BackgroundExportTimeoutSeconds { get; set; } = 3600;
+
+    /// <summary>How many hours a background export's file is kept for its owner to download.</summary>
+    public int ExportKeepHours { get; set; } = 24;
 }

@@ -52,6 +52,11 @@ namespace AuditSearch
         // Any may be empty; all empty asks for every record in the tenant, which the loader refuses.
         public string[] Operations              { get; set; }
         public string[] RecordTypes             { get; set; }
+        // One lane per record type: each searched on its own, with windows sized for its own volume and its own place
+        // in the range. A busy type (SharePoint list operations: hundreds of thousands an hour) then gets short windows
+        // while a quiet one is covered by a single search, instead of every window being sized for the busy one.
+        // Null or empty: one lane, filtered by RecordTypes as set above.
+        public string[] LaneRecordTypes         { get; set; }
         public string[] Services                { get; set; }
         public string   SearchNamePrefix        { get; set; } = "AuditSearch";
 
@@ -66,14 +71,19 @@ namespace AuditSearch
         // 1,000,000 records; past it the query still "succeeds" but stops
         // generating records. Target well under it.
         public double   InitialWindowHours      { get; set; } = 24;
+        // Records an hour the source's last load held, when the caller knows it (-1: not known). Known, the first
+        // searches are planned from it at once; unknown, one search measures the source before any other is sent.
+        public double   SeedRecordsPerHour      { get; set; } = -1;
         public double   MinWindowHours          { get; set; } = 0.25;
         public double   MaxWindowHours          { get; set; } = 168;
-        public long     TargetRecordsPerWindow  { get; set; } = 600000;
+        // A window's pages can only be read one after another, so one big window is one stream however many are free:
+        // smaller windows download side by side. Each window is also one search of the day's budget, so not too small.
+        public long     TargetRecordsPerWindow  { get; set; } = 500000;
         public long     AssumedRecordCap        { get; set; } = 1000000;
 
         // Service limits (documented floors: 200 submissions per rolling 24h and
         // 50 queued/running queries, both tenant-wide; the portal allows 10 per user).
-        public int      MaxQueriesInFlight      { get; set; } = 8;
+        public int      MaxQueriesInFlight      { get; set; } = 12;
         public int      MaxSubmissionsPer24h    { get; set; } = 150;
         public int      StatusPollSeconds       { get; set; } = 15;
         public int      QueryTimeoutMinutes     { get; set; } = 240;
@@ -83,8 +93,8 @@ namespace AuditSearch
 
         // Download streams (adaptive).
         public int      PageSize                { get; set; } = 1000;
-        public int      InitialDownloadStreams  { get; set; } = 4;
-        public int      MaxDownloadStreams      { get; set; } = 8;
+        public int      InitialDownloadStreams  { get; set; } = 8;
+        public int      MaxDownloadStreams      { get; set; } = 16;
         public int      IncreaseAfterCleanPages { get; set; } = 40;
         public double   PageTimeoutMinutes      { get; set; } = 5;    // one page, its body read through
 
@@ -124,6 +134,7 @@ namespace AuditSearch
         public DateTime? SubmittedUtc   { get; set; }
         public DateTime? CompletedUtc   { get; set; }
         public string    LastError      { get; set; }
+        public string    Lane           { get; set; }   // the record type this window searches; null when the load has one lane
 
         // runtime only
         internal bool?   CapExceeded;
@@ -133,8 +144,12 @@ namespace AuditSearch
         public double Hours => (EndUtc - StartUtc).TotalHours;
 
         public override string ToString() =>
-            string.Format(CultureInfo.InvariantCulture, "#{0} {1:yyyy-MM-dd HH:mm}->{2:yyyy-MM-dd HH:mm}",
-                          WindowId, StartUtc, EndUtc);
+            string.Format(CultureInfo.InvariantCulture, "#{0} {1:yyyy-MM-dd HH:mm}->{2:yyyy-MM-dd HH:mm}{3}",
+                          WindowId, StartUtc, EndUtc, Lane == null ? "" : " " + Lane);
+
+        // A half of this window, of the same lane.
+        internal AuditWindow Part(DateTime start, DateTime end) =>
+            new AuditWindow { ParentWindowId = WindowId, StartUtc = start, EndUtc = end, Lane = Lane };
     }
 
     // One download attempt of one window. Batches point at this, not at the
@@ -324,6 +339,47 @@ namespace AuditSearch
     // SQL implementations
     // ------------------------------------------------------------------------
 
+    /// <summary>
+    /// A long statement (the merge) run on its own thread, its PRINT and RAISERROR messages kept as they arrive, so
+    /// the caller can show each step and how long it has run instead of going quiet for the whole merge. PowerShell
+    /// cannot take the messages itself: they arrive on a thread with no runspace.
+    /// </summary>
+    public sealed class SqlProgressRun
+    {
+        public readonly ConcurrentQueue<string> Messages = new ConcurrentQueue<string>();
+        public Task Task { get; private set; }
+        public DataTable Result { get; private set; }
+        public DateTime StartedUtc { get; } = DateTime.UtcNow;
+
+        public static SqlProgressRun Start(string connectionString, string sql, int timeoutSeconds)
+        {
+            var run = new SqlProgressRun();
+            run.Task = Task.Run(() =>
+            {
+                using (var conn = new SqlConnection(connectionString))
+                {
+                    conn.InfoMessage += (s, e) => { foreach (SqlError m in e.Errors) run.Messages.Enqueue(m.Message); };
+                    conn.Open();
+                    using (var cmd = new SqlCommand(sql, conn) { CommandTimeout = timeoutSeconds })
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        var dt = new DataTable();
+                        dt.Load(reader);
+                        run.Result = dt;
+                    }
+                }
+            });
+            return run;
+        }
+
+        public string[] Drain()
+        {
+            var list = new List<string>();
+            while (Messages.TryDequeue(out var m)) list.Add(m);
+            return list.ToArray();
+        }
+    }
+
     public static class SqlTransient
     {
         static readonly HashSet<int> Numbers = new HashSet<int>
@@ -438,6 +494,7 @@ namespace AuditSearch
             var err = w.LastError;
             if (err != null && err.Length > 2000) err = err.Substring(0, 2000);
             cmd.Parameters.Add("@LastError", SqlDbType.NVarChar, 2000).Value = Db(err);
+            cmd.Parameters.Add("@Lane", SqlDbType.VarChar, 128).Value = Db(w.Lane);
         }
 
         public Task<List<AuditWindow>> LoadAllAsync(CancellationToken ct) => WithRetry(async conn =>
@@ -445,7 +502,7 @@ namespace AuditSearch
             var list = new List<AuditWindow>();
             using (var cmd = new SqlCommand(
                 "SELECT WindowId, ParentWindowId, StartUtc, EndUtc, Status, QueryId, Attempts, Submissions, " +
-                "ApproxRecords, RowsLoaded, SubmittedUtc, CompletedUtc, LastError FROM " + _table, conn))
+                "ApproxRecords, RowsLoaded, SubmittedUtc, CompletedUtc, LastError, Lane FROM " + _table, conn))
             using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
             {
                 while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -465,6 +522,7 @@ namespace AuditSearch
                         SubmittedUtc   = r.IsDBNull(10) ? (DateTime?)null : DateTime.SpecifyKind(r.GetDateTime(10), DateTimeKind.Utc),
                         CompletedUtc   = r.IsDBNull(11) ? (DateTime?)null : DateTime.SpecifyKind(r.GetDateTime(11), DateTimeKind.Utc),
                         LastError      = r.IsDBNull(12) ? null : r.GetString(12),
+                        Lane           = r.IsDBNull(13) ? null : r.GetString(13),
                     });
                 }
             }
@@ -475,9 +533,9 @@ namespace AuditSearch
         {
             var cmd = new SqlCommand(
                 "INSERT INTO " + _table + " (ParentWindowId, StartUtc, EndUtc, Status, QueryId, Attempts, Submissions, " +
-                "ApproxRecords, RowsLoaded, SubmittedUtc, CompletedUtc, LastError) OUTPUT INSERTED.WindowId VALUES " +
+                "ApproxRecords, RowsLoaded, SubmittedUtc, CompletedUtc, LastError, Lane) OUTPUT INSERTED.WindowId VALUES " +
                 "(@ParentWindowId, @StartUtc, @EndUtc, @Status, @QueryId, @Attempts, @Submissions, @ApproxRecords, " +
-                "@RowsLoaded, @SubmittedUtc, @CompletedUtc, @LastError)", conn, tx);
+                "@RowsLoaded, @SubmittedUtc, @CompletedUtc, @LastError, @Lane)", conn, tx);
             AddParams(cmd, w);
             return cmd;
         }
@@ -676,6 +734,15 @@ namespace AuditSearch
         public DateTime  SubmitBlockedUntilUtc { get; set; }
         public long      AuditBytesRaw { get; set; }        // UTF-16 JSON before compression
         public long      AuditBytesCompressed { get; set; } // what actually went to SQL
+        // What the searches finished so far said they found (their approximate counts), for progress and an estimate
+        // of the time left; and when the longest-running search still in flight was submitted.
+        public long      RowsExpected { get; set; }
+        public int       SearchesDone { get; set; }
+        public DateTime? OldestSearchSubmittedUtc { get; set; }
+        public DateTime? CursorUtc { get; set; }
+        public int Lanes { get; set; } = 1;   // record types searched each on its own; HoursTotal counts the range once for each
+        public DateTime  RangeStartUtc { get; set; }
+        public DateTime  RangeEndUtc { get; set; }
     }
 
     // ------------------------------------------------------------------------
@@ -694,6 +761,10 @@ namespace AuditSearch
         readonly Channel<RowBatch> _batches;
         readonly ConcurrentQueue<string> _log = new ConcurrentQueue<string>();
         readonly ConcurrentQueue<AuditWindow> _resplit = new ConcurrentQueue<AuditWindow>();
+        readonly ConcurrentQueue<AuditWindow> _resplitShort = new ConcurrentQueue<AuditWindow>();
+        // Windows split because they came back short: their halves are not split again for that, so a count that
+        // always runs high costs one more search per window, not a cascade down to the smallest size.
+        readonly ConcurrentDictionary<long, bool> _shortSplit = new ConcurrentDictionary<long, bool>();
         // Windows handed back by downloaders to be searched again: a search Microsoft marked failed whose records it
         // then refused to serve.
         readonly ConcurrentQueue<AuditWindow> _resubmit = new ConcurrentQueue<AuditWindow>();
@@ -711,10 +782,18 @@ namespace AuditSearch
         int _tokenRefreshRequested;
         long _tokenExpiresTicks;
 
-        // planner state
-        DateTime _cursor;
-        double _density = -1;          // records/hour, most recent observation
-        double _lastPlannedHours;
+        // planner state: one lane per record type searched on its own, or one lane for the whole source
+        sealed class LaneState
+        {
+            public string Name;            // the record type; null for the single lane
+            public string[] RecordTypes;   // what its searches filter on
+            public DateTime Cursor;        // planning goes backwards from the range's end; below this nothing is planned yet
+            public double Density = -1;    // records/hour, most recent observation; -1 not known yet
+            public double LastPlannedHours;
+            public int InFlight;           // its searches Purview is running
+        }
+        readonly List<LaneState> _lanes = new List<LaneState>();
+        LaneState LaneOf(AuditWindow w) => _lanes.FirstOrDefault(l => l.Name == w.Lane) ?? _lanes[0];
         bool _useTop = true;
         bool _useBeta;
         int _queriesInFlight;
@@ -825,13 +904,22 @@ namespace AuditSearch
                 TruncatedValues  = Interlocked.Read(ref _truncated),
                 SkippedRecords   = Interlocked.Read(ref _skipped),
                 HoursLoaded      = all.Where(w => w.Status == WindowStatus.Loaded).Sum(w => w.Hours),
-                HoursTotal       = (_o.RangeEndUtc - _o.RangeStartUtc).TotalHours,
+                HoursTotal       = (_o.RangeEndUtc - _o.RangeStartUtc).TotalHours * Math.Max(1, _lanes.Count),
                 OldestRecordUtc  = oldest == long.MaxValue ? (DateTime?)null : new DateTime(oldest, DateTimeKind.Utc),
                 NewestRecordUtc  = newest == long.MinValue ? (DateTime?)null : new DateTime(newest, DateTimeKind.Utc),
                 PausedUntilUtc   = _limiter.PausedUntilUtc,
                 SubmitBlockedUntilUtc = new DateTime(Interlocked.Read(ref _submitBlockedUntilTicks), DateTimeKind.Utc),
                 AuditBytesRaw    = Interlocked.Read(ref _auditBytesRaw),
                 AuditBytesCompressed = Interlocked.Read(ref _auditBytesPacked),
+                RowsExpected     = all.Where(w => w.Status == WindowStatus.Ready || w.Status == WindowStatus.Downloading || w.Status == WindowStatus.Loaded)
+                                      .Sum(w => w.ApproxRecords ?? w.RowsLoaded ?? 0),
+                SearchesDone     = all.Count(w => w.Status == WindowStatus.Ready || w.Status == WindowStatus.Downloading || w.Status == WindowStatus.Loaded),
+                OldestSearchSubmittedUtc = all.Where(w => w.Status == WindowStatus.Submitted && w.SubmittedUtc.HasValue)
+                                              .Select(w => (DateTime?)DateTime.SpecifyKind(w.SubmittedUtc.Value, DateTimeKind.Utc)).Min(),
+                CursorUtc        = _lanes.Count == 0 ? (DateTime?)null : _lanes.Max(l => l.Cursor),   // the lane furthest behind
+                Lanes            = Math.Max(1, _lanes.Count),
+                RangeStartUtc    = _o.RangeStartUtc,
+                RangeEndUtc      = _o.RangeEndUtc,
             };
         }
 
@@ -935,11 +1023,21 @@ namespace AuditSearch
             }
             if (_o.PriorSubmissionsUtc != null)
                 lock (_submitLock) foreach (var t in _o.PriorSubmissionsUtc) _submitTimes.Enqueue(DateTime.SpecifyKind(t, DateTimeKind.Utc));
-            _cursor = _o.RangeEndUtc;
+            if (_o.LaneRecordTypes != null && _o.LaneRecordTypes.Length > 0)
+                foreach (var t in _o.LaneRecordTypes.Distinct(StringComparer.OrdinalIgnoreCase))
+                    _lanes.Add(new LaneState { Name = t, RecordTypes = new[] { t }, Cursor = _o.RangeEndUtc, LastPlannedHours = _o.InitialWindowHours });
+            else
+                _lanes.Add(new LaneState { Name = null, RecordTypes = _o.RecordTypes, Cursor = _o.RangeEndUtc, LastPlannedHours = _o.InitialWindowHours });
+            var strays = existing.Where(w => !_lanes.Any(l => l.Name == w.Lane)).ToList();
+            if (strays.Count > 0)
+                throw new InvalidOperationException(string.Format(CultureInfo.InvariantCulture,
+                    "{0} window(s) on record belong to lane(s) this run does not have ({1}): the load was started with other record types. Run again with the load's own record types.",
+                    strays.Count, string.Join(", ", strays.Select(w => w.Lane ?? "(one lane)").Distinct())));
             foreach (var w in existing.OrderByDescending(x => x.StartUtc))
             {
                 _windows[w.WindowId] = w;
-                if (w.StartUtc < _cursor) _cursor = w.StartUtc;
+                var lane = LaneOf(w);
+                if (w.StartUtc < lane.Cursor) lane.Cursor = w.StartUtc;
                 if (w.SubmittedUtc.HasValue) lock (_submitLock) _submitTimes.Enqueue(w.SubmittedUtc.Value);
 
                 switch (w.Status)
@@ -967,19 +1065,27 @@ namespace AuditSearch
                 foreach (var t in sorted) _submitTimes.Enqueue(t);
             }
 
-            // Seed density from the most recent completed windows, if resuming.
-            var lastLoaded = existing.Where(w => w.Status == WindowStatus.Loaded && (w.ApproxRecords ?? w.RowsLoaded) != null)
-                                     .OrderBy(w => w.StartUtc).FirstOrDefault();
-            if (lastLoaded != null && lastLoaded.Hours > 0)
-                _density = (double)(lastLoaded.ApproxRecords ?? lastLoaded.RowsLoaded ?? 0) / lastLoaded.Hours;
-            _lastPlannedHours = _o.InitialWindowHours;
+            // Seed each lane's density from its most recent completed window, if resuming; a single lane may be seeded
+            // by the caller from the source's last load.
+            foreach (var lane in _lanes)
+            {
+                var lastLoaded = existing.Where(w => w.Lane == lane.Name && w.Status == WindowStatus.Loaded && (w.ApproxRecords ?? w.RowsLoaded) != null)
+                                         .OrderBy(w => w.StartUtc).FirstOrDefault();
+                if (lastLoaded != null && lastLoaded.Hours > 0)
+                    lane.Density = (double)(lastLoaded.ApproxRecords ?? lastLoaded.RowsLoaded ?? 0) / lastLoaded.Hours;
+                if (lane.Density < 0 && lane.Name == null && _o.SeedRecordsPerHour >= 0) lane.Density = _o.SeedRecordsPerHour;
+            }
+            foreach (var w in inFlight) LaneOf(w).InFlight++;
+            if (_lanes.Count > 1)
+                Log("INFO", string.Format(CultureInfo.InvariantCulture, "Each record type is searched on its own, with windows sized for its own volume: {0}.",
+                    string.Join(", ", _lanes.Select(l => l.Name))));
             Volatile.Write(ref _queriesInFlight, inFlight.Count);
 
             if (existing.Count > 0)
             {
                 Log("INFO", string.Format(CultureInfo.InvariantCulture,
                     "Resuming: {0} windows on record ({1} loaded), {2} to re-poll, {3} to (re)submit; planning continues below {4:yyyy-MM-dd HH:mm}.",
-                    existing.Count, existing.Count(w => w.Status == WindowStatus.Loaded), inFlight.Count, pending.Count, _cursor));
+                    existing.Count, existing.Count(w => w.Status == WindowStatus.Loaded), inFlight.Count, pending.Count, _lanes.Max(l => l.Cursor)));
             }
 
             _phase = "Running";
@@ -991,6 +1097,8 @@ namespace AuditSearch
                 //    and the service did not say whether it truncated).
                 while (_resplit.TryDequeue(out var r))
                     await SplitAsync(r, pending, "download returned ~cap rows; re-querying as two halves", ct).ConfigureAwait(false);
+                while (_resplitShort.TryDequeue(out var r))
+                    { _shortSplit[r.WindowId] = true; await SplitAsync(r, pending, ShortSplitReason + "; searching again as two halves", ct).ConfigureAwait(false); }
                 while (_resubmit.TryDequeue(out var r))
                     await RetryOrSplitAsync(r, pending, ct).ConfigureAwait(false);
 
@@ -1008,7 +1116,7 @@ namespace AuditSearch
 
                     if (st.NotFound)
                     {
-                        inFlight.Remove(w);
+                        if (inFlight.Remove(w)) LaneOf(w).InFlight--;
                         Log("WARN", w + ": query " + w.QueryId + " no longer exists - resubmitting.");
                         w.QueryId = null; w.Status = WindowStatus.Pending;
                         await _store.UpdateAsync(w, ct).ConfigureAwait(false);
@@ -1029,7 +1137,7 @@ namespace AuditSearch
                     }
                     if (status == "succeeded")
                     {
-                        inFlight.Remove(w);
+                        if (inFlight.Remove(w)) LaneOf(w).InFlight--;
                         w.FromFailedSearch = fromFailed;
                         w.ApproxRecords = st.ApproxRecords;
                         w.CapExceeded = st.CapExceeded;
@@ -1038,7 +1146,7 @@ namespace AuditSearch
                         if (st.CapExceeded == true)
                         {
                             long cap = w.RecordCap > 0 ? w.RecordCap : _o.AssumedRecordCap;
-                            ObserveDensity(Math.Max(cap, st.ApproxRecords ?? 0), w.Hours);
+                            ObserveDensity(w, Math.Max(cap, st.ApproxRecords ?? 0));
                             if (w.Hours > _o.MinWindowHours * 2)
                             {
                                 await SplitAsync(w, pending, string.Format(CultureInfo.InvariantCulture,
@@ -1049,7 +1157,7 @@ namespace AuditSearch
                         }
                         else if (st.ApproxRecords.HasValue)
                         {
-                            ObserveDensity(st.ApproxRecords.Value, w.Hours);
+                            ObserveDensity(w, st.ApproxRecords.Value);
                         }
 
                         w.Status = WindowStatus.Ready;
@@ -1061,7 +1169,7 @@ namespace AuditSearch
                     }
                     else if (status == "failed" || status == "cancelled")
                     {
-                        inFlight.Remove(w);
+                        if (inFlight.Remove(w)) LaneOf(w).InFlight--;
                         var raw = st.Raw ?? "";
                         w.LastError = "audit search " + status + (raw.Length == 0 ? "" : ": " + raw.Substring(0, Math.Min(1500, raw.Length)));
                         Log("WARN", w + ": " + w.LastError);
@@ -1069,7 +1177,7 @@ namespace AuditSearch
                     }
                     else if (w.SubmittedUtc.HasValue && DateTime.UtcNow - w.SubmittedUtc.Value > TimeSpan.FromMinutes(_o.QueryTimeoutMinutes))
                     {
-                        inFlight.Remove(w);
+                        if (inFlight.Remove(w)) LaneOf(w).InFlight--;
                         w.LastError = "audit search still '" + status + "' after " + _o.QueryTimeoutMinutes + " minutes";
                         await RetryOrSplitAsync(w, pending, ct).ConfigureAwait(false);
                     }
@@ -1102,9 +1210,13 @@ namespace AuditSearch
 
                     AuditWindow next = null;
                     if (pending.First != null) { next = pending.First.Value; pending.RemoveFirst(); }
-                    else if (_cursor > _o.RangeStartUtc)
+                    // A lane with nothing known yet of how busy it is: one search first, and the rest sized from what
+                    // it finds. Planned blind, a busy source (a SharePoint tenant of 300,000 records an hour) sent a
+                    // dozen searches each over the record cap, every one split and searched again: hours and the
+                    // day's budget.
+                    else if (NextLane() is LaneState lane)
                     {
-                        next = PlanNext();
+                        next = PlanNext(lane);
                         await _store.InsertAsync(next, ct).ConfigureAwait(false);
                         _windows[next.WindowId] = next;
                     }
@@ -1116,6 +1228,7 @@ namespace AuditSearch
                     if (outcome == SubmitOutcome.Submitted)
                     {
                         inFlight.Add(next);
+                        LaneOf(next).InFlight++;
                     }
                     else if (outcome == SubmitOutcome.Throttled)
                     {
@@ -1131,8 +1244,8 @@ namespace AuditSearch
                 Volatile.Write(ref _queriesInFlight, inFlight.Count);
 
                 // d) Done when nothing is left anywhere upstream of the writers.
-                if (pending.Count == 0 && inFlight.Count == 0 && _cursor <= _o.RangeStartUtc &&
-                    Volatile.Read(ref _windowsInDownload) == 0 && _resplit.IsEmpty && _resubmit.IsEmpty)
+                if (pending.Count == 0 && inFlight.Count == 0 && _lanes.All(l => l.Cursor <= _o.RangeStartUtc) &&
+                    Volatile.Read(ref _windowsInDownload) == 0 && _resplit.IsEmpty && _resplitShort.IsEmpty && _resubmit.IsEmpty)
                 {
                     break;
                 }
@@ -1152,31 +1265,61 @@ namespace AuditSearch
 
         // Called from the planner and from the SQL writers (TryFinishAsync), so the
         // write is volatile and PlanNext reads it once.
-        void ObserveDensity(long records, double hours)
+        void ObserveDensity(AuditWindow w, long records)
         {
-            if (hours <= 0) return;
-            Volatile.Write(ref _density, records / hours);
+            if (w.Hours <= 0) return;
+            var lane = LaneOf(w);
+            Volatile.Write(ref lane.Density, records / w.Hours);
         }
 
-        AuditWindow PlanNext()
+        // The lane to plan a window for next, or null when none has anything left to plan or may plan now. A lane
+        // never measured goes first, with one search at a time until it is; then the lane with the most records
+        // still to search, so the busiest type is never left until last.
+        LaneState NextLane()
+        {
+            LaneState best = null;
+            double bestLeft = -1;
+            foreach (var l in _lanes)
+            {
+                if (l.Cursor <= _o.RangeStartUtc) continue;
+                double density = Volatile.Read(ref l.Density);
+                if (density < 0)
+                {
+                    // Still measuring while its first window is searched or downloaded: Graph does not always
+                    // report a count, and then the window's rows, once written, are the measure.
+                    if (l.InFlight > 0 || Measuring(l)) continue;
+                    return l;
+                }
+                double left = (l.Cursor - _o.RangeStartUtc).TotalHours * Math.Max(density, 1);
+                if (left > bestLeft) { best = l; bestLeft = left; }
+            }
+            return best;
+        }
+
+        bool Measuring(LaneState l) =>
+            _windows.Values.Any(w => w.Lane == l.Name && w.Status != WindowStatus.Loaded && w.Status != WindowStatus.Split && w.Status != WindowStatus.Failed);
+
+        AuditWindow PlanNext(LaneState lane)
         {
             // density < 0: nothing observed yet. 0: the last window was empty, which
             // must widen the next one (sparse tenants, days past retention) rather
             // than fall back to the initial size and exhaust the submission budget.
-            double density = Volatile.Read(ref _density);
+            double density = Volatile.Read(ref lane.Density);
             double hours = density < 0 ? _o.InitialWindowHours
                          : density == 0 ? _o.MaxWindowHours
                          : _o.TargetRecordsPerWindow / density;
-            if (density >= 0) hours = Math.Min(hours, _lastPlannedHours * 2);   // grow cautiously
+            // Grow cautiously: twofold a window, eightfold after an empty one (a quiet type then crosses 180 days in a
+            // few searches, not a dozen, and one busy day after quiet ones is split, not missed).
+            if (density >= 0) hours = Math.Min(hours, lane.LastPlannedHours * (density == 0 ? 8 : 2));
             hours = Math.Max(_o.MinWindowHours, Math.Min(_o.MaxWindowHours, hours));
             if (hours >= 1) hours = Math.Floor(hours);                           // whole hours when possible
 
-            var start = _cursor.AddMinutes(-Math.Round(hours * 60));
+            var start = lane.Cursor.AddMinutes(-Math.Round(hours * 60));
             if (start < _o.RangeStartUtc) start = _o.RangeStartUtc;
 
-            var w = new AuditWindow { StartUtc = start, EndUtc = _cursor, Status = WindowStatus.Pending };
-            _cursor = start;
-            _lastPlannedHours = hours;
+            var w = new AuditWindow { StartUtc = start, EndUtc = lane.Cursor, Status = WindowStatus.Pending, Lane = lane.Name };
+            lane.Cursor = start;
+            lane.LastPlannedHours = hours;
             return w;
         }
 
@@ -1195,8 +1338,8 @@ namespace AuditSearch
 
             w.Status = WindowStatus.Split;
             w.LastError = reason;
-            var older = new AuditWindow { ParentWindowId = w.WindowId, StartUtc = w.StartUtc, EndUtc = mid };
-            var newer = new AuditWindow { ParentWindowId = w.WindowId, StartUtc = mid, EndUtc = w.EndUtc };
+            var older = w.Part(w.StartUtc, mid);
+            var newer = w.Part(mid, w.EndUtc);
             await _store.SplitAsync(w, older, newer, ct).ConfigureAwait(false);
             _windows[older.WindowId] = older;
             _windows[newer.WindowId] = newer;
@@ -1216,19 +1359,19 @@ namespace AuditSearch
                 var mid = parent.StartUtc.AddMinutes(Math.Floor((parent.EndUtc - parent.StartUtc).TotalMinutes / 2));
                 if (mid > parent.StartUtc && mid < parent.EndUtc)
                 {
-                    missing.Add(new AuditWindow { ParentWindowId = parent.WindowId, StartUtc = parent.StartUtc, EndUtc = mid });
-                    missing.Add(new AuditWindow { ParentWindowId = parent.WindowId, StartUtc = mid, EndUtc = parent.EndUtc });
+                    missing.Add(parent.Part(parent.StartUtc, mid));
+                    missing.Add(parent.Part(mid, parent.EndUtc));
                 }
-                else missing.Add(new AuditWindow { ParentWindowId = parent.WindowId, StartUtc = parent.StartUtc, EndUtc = parent.EndUtc });
+                else missing.Add(parent.Part(parent.StartUtc, parent.EndUtc));
                 return missing;
             }
             var at = parent.StartUtc;
             foreach (var h in halves)
             {
-                if (h.StartUtc > at) missing.Add(new AuditWindow { ParentWindowId = parent.WindowId, StartUtc = at, EndUtc = h.StartUtc });
+                if (h.StartUtc > at) missing.Add(parent.Part(at, h.StartUtc));
                 if (h.EndUtc > at) at = h.EndUtc;
             }
-            if (at < parent.EndUtc) missing.Add(new AuditWindow { ParentWindowId = parent.WindowId, StartUtc = at, EndUtc = parent.EndUtc });
+            if (at < parent.EndUtc) missing.Add(parent.Part(at, parent.EndUtc));
             return missing;
         }
 
@@ -1267,18 +1410,19 @@ namespace AuditSearch
             var body = new Dictionary<string, object>
             {
                 ["@odata.type"] = "#microsoft.graph.security.auditLogQuery",
-                ["displayName"] = string.Format(CultureInfo.InvariantCulture, "{2} {0:yyyyMMdd-HHmm}-{1:yyyyMMdd-HHmm}", w.StartUtc, w.EndUtc, _o.SearchNamePrefix),
+                ["displayName"] = string.Format(CultureInfo.InvariantCulture, "{2} {0:yyyyMMdd-HHmm}-{1:yyyyMMdd-HHmm}{3}", w.StartUtc, w.EndUtc, _o.SearchNamePrefix, w.Lane == null ? "" : " " + w.Lane),
                 ["filterStartDateTime"] = w.StartUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
                 ["filterEndDateTime"] = w.EndUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
             };
             if (_o.Operations != null && _o.Operations.Length > 0) body["operationFilters"] = _o.Operations;
-            if (_o.RecordTypes != null && _o.RecordTypes.Length > 0) body["recordTypeFilters"] = _o.RecordTypes;
+            var recordTypes = LaneOf(w).RecordTypes;
+            if (recordTypes != null && recordTypes.Length > 0) body["recordTypeFilters"] = recordTypes;
 
             /* A search by record type goes to beta: v1.0's list of record types lacks the newer ones and may refuse
                them. The service filter is named differently in each: v1.0 takes a list (serviceFilters), beta one
                service (serviceFilter). A source that names record types and more than one service is refused by the
                loader, so nothing is dropped here without a word. */
-            bool byType = _o.RecordTypes != null && _o.RecordTypes.Length > 0;
+            bool byType = recordTypes != null && recordTypes.Length > 0;
             var submitVersion = byType ? "/beta" : "/v1.0";
             if (_o.Services != null && _o.Services.Length > 0)
             {
@@ -1570,11 +1714,38 @@ namespace AuditSearch
                 return;
             }
 
+            // Far fewer records than the search reported (a live SharePoint search: about 1.5 million downloaded of 1.9
+            // million reported): the search is run again as two halves, which come back smaller and are checked the
+            // same way. Microsoft's count is approximate, so only a large gap does this, only above the minimum window,
+            // and records already downloaded are not lost: the halves bring them back and the merge keeps one of each.
+            if (IsShortDownload(w, st.Rows) && w.Hours > _o.MinWindowHours * 2 && !HalfOfShortSplit(w))
+            {
+                Log("WARN", string.Format(CultureInfo.InvariantCulture,
+                    "{0}: {1:N0} records downloaded of ~{2:N0} the search reported ({3:N0}%) - searching these hours again as two halves.",
+                    w, st.Rows, w.ApproxRecords, 100.0 * st.Rows / w.ApproxRecords.Value));
+                _resplitShort.Enqueue(w);                     // enqueue before decrement (planner termination check)
+                Interlocked.Decrement(ref _windowsInDownload);
+                return;
+            }
+
             Interlocked.Exchange(ref st.DownloadDone, 1);
             if (Interlocked.CompareExchange(ref st.Outstanding, 0, 0) == 0)
                 await TryFinishAsync(st, ct).ConfigureAwait(false);
             Interlocked.Decrement(ref _windowsInDownload);
         }
+
+        // A half of a window split because it came back short, known from this run or, after a restart, from the
+        // reason its parent's row keeps.
+        bool HalfOfShortSplit(AuditWindow w) =>
+            w.ParentWindowId.HasValue &&
+            (_shortSplit.ContainsKey(w.ParentWindowId.Value) ||
+             (_windows.TryGetValue(w.ParentWindowId.Value, out var p) && p.LastError != null && p.LastError.StartsWith(ShortSplitReason, StringComparison.Ordinal)));
+
+        const string ShortSplitReason = "fewer records downloaded than the search reported";
+
+        /// <summary>Downloaded under 85% of a reported count of at least 50,000, from a search Microsoft did not mark failed.</summary>
+        internal static bool IsShortDownload(AuditWindow w, long rows) =>
+            !w.FromFailedSearch && w.ApproxRecords.HasValue && w.ApproxRecords.Value >= 50000 && rows < w.ApproxRecords.Value * 0.85;
 
         static RowBatch NewBatch(AttemptState st) => new RowBatch { State = st, Rows = new List<object[]>() };
 
@@ -1825,7 +1996,16 @@ namespace AuditSearch
             // search, Copilot and Entra alike. Without this, a fresh run plans every
             // window at InitialWindowHours and only a restart (which reads the last
             // loaded window) lets them grow.
-            if (!w.ApproxRecords.HasValue) ObserveDensity(st.Rows, w.Hours);
+            if (!w.ApproxRecords.HasValue) ObserveDensity(w, st.Rows);
+            // Far fewer rows than the search reported: Microsoft's count is approximate, but a download that stopped
+            // early looks the same. Said in the log and kept in the window's row, with both numbers, to be checked.
+            // Short even at the smallest window, or again after one search in halves: loaded, with both numbers kept in the window's row and said in the log.
+            else if (IsShortDownload(w, st.Rows))
+            {
+                w.LastError = string.Format(CultureInfo.InvariantCulture, "~{0:N0} records reported, {1:N0} downloaded", w.ApproxRecords.Value, st.Rows);
+                Log("WARN", w + ": " + w.LastError + " (" + (100.0 * st.Rows / w.ApproxRecords.Value).ToString("N0", CultureInfo.InvariantCulture) +
+                    "%)" + (HalfOfShortSplit(w) ? ", after searching again in halves" : ", at the smallest window") + ". Microsoft's count is approximate and can run high; check these hours if the gap matters.");
+            }
             await _store.UpdateAsync(w, ct).ConfigureAwait(false);
             Log("INFO", string.Format(CultureInfo.InvariantCulture, "{0}: loaded {1:N0} rows.", w, st.Rows));
         }

@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.DataProtection;
 using AuditSearch.Infrastructure;
 using Microsoft.AspNetCore.Authentication.Negotiate;
 using Microsoft.AspNetCore.Authorization;
@@ -18,6 +19,15 @@ builder.Services.AddScoped<AccessLog>();
 builder.Services.AddScoped<SearchService>();
 builder.Services.AddScoped<AdminData>();
 builder.Services.AddScoped<CatalogService>();
+builder.Services.AddSingleton<CatalogCache>();
+builder.Services.AddScoped<ExportJobs>();
+/* Background exports (My exports): one at a time on each web server. */
+builder.Services.AddHostedService<ExportWorker>();
+/* The keys behind the anti-forgery tokens are kept in the database, so a recycle or a second web server does not
+   make every open page's form fail. */
+builder.Services.AddDataProtection().SetApplicationName("PurviewAuditSearch");
+builder.Services.AddOptions<Microsoft.AspNetCore.DataProtection.KeyManagement.KeyManagementOptions>()
+    .Configure<IServiceProvider>((o, sp) => o.XmlRepository = new SqlKeyStore(sp.GetRequiredService<Db>()));
 /* Every form post is checked for its anti-forgery token. */
 builder.Services.AddRazorPages(o => o.Conventions.ConfigureFilter(new Microsoft.AspNetCore.Mvc.AutoValidateAntiforgeryTokenAttribute()));
 

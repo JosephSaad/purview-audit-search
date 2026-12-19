@@ -25,7 +25,7 @@ namespace AuditSearch.Tests
             WindowId = w.WindowId, ParentWindowId = w.ParentWindowId, StartUtc = w.StartUtc, EndUtc = w.EndUtc,
             Status = w.Status, QueryId = w.QueryId, Attempts = w.Attempts, Submissions = w.Submissions,
             ApproxRecords = w.ApproxRecords, RowsLoaded = w.RowsLoaded, SubmittedUtc = w.SubmittedUtc,
-            CompletedUtc = w.CompletedUtc, LastError = w.LastError
+            CompletedUtc = w.CompletedUtc, LastError = w.LastError, Lane = w.Lane
         };
 
         public Task<List<AuditWindow>> LoadAllAsync(CancellationToken ct)
