@@ -707,25 +707,34 @@ function Complete-Load {
         }
         Invoke-Sql -Sql 'UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE LoadId = @id' -Parameters @{ '@id' = $Load.LoadId }
     }
-    Invoke-MergeWithProgress
+    Invoke-MergeWithProgress -LoadId $Load.LoadId
 }
 
 function Invoke-MergeWithProgress {
     <#
         The merge, with its steps logged as it reaches them and a line every HeartbeatSeconds while one runs, so a
-        merge of millions of records never looks like a hung run. Its errors are thrown as Invoke-Sql throws them.
+        merge of millions of records never looks like a hung run. Each step is also written to the load's row for
+        Admin > Health. Its errors are thrown as Invoke-Sql throws them.
     #>
-    param([int] $HeartbeatSeconds = 30)
+    param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15)
     Write-Log 'Merging the load into the record table...'
     $run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, 'EXEC audit.usp_MergeAuditSearchLoad;', 0)
     $step = 'starting'
+    $stepAt = $run.StartedUtc
+    if ($LoadId) { Set-MergeStep -LoadId $LoadId -Step $step -Started }
     $last = [datetime]::UtcNow
     # Polled, not waited on: Task.Wait throws on a fault, which would skip the last messages and wrap the error.
     while (-not $run.Task.IsCompleted) {
         Start-Sleep -Milliseconds 1000
-        foreach ($m in $run.Drain()) { Write-Log ('SQL: ' + $m); $step = $m }
+        foreach ($m in $run.Drain()) {
+            Write-Log ('SQL: ' + $m)
+            if ($m -like 'Merge step*' -or $m -like 'Merge waiting*') {
+                $step = $m; $stepAt = [datetime]::UtcNow
+                if ($LoadId) { Set-MergeStep -LoadId $LoadId -Step $m }
+            }
+        }
         if (([datetime]::UtcNow - $last).TotalSeconds -ge $HeartbeatSeconds) {
-            Write-Log ('Merge running for {0}; at: {1}' -f (Format-Duration ([datetime]::UtcNow - $run.StartedUtc)), $step)
+            Write-Log (Format-MergeHeartbeat -Elapsed ([datetime]::UtcNow - $run.StartedUtc) -InStep ([datetime]::UtcNow - $stepAt) -Step $step)
             $last = [datetime]::UtcNow
         }
     }
@@ -735,6 +744,31 @@ function Invoke-MergeWithProgress {
         throw $ex
     }
     Write-Log ('Merge finished in {0}.' -f (Format-Duration ([datetime]::UtcNow - $run.StartedUtc)))
+}
+
+function Format-MergeHeartbeat {
+    <# The merge's line every few seconds: how long it has run, and how long it has been on the step it is on. Pure. #>
+    param([Parameter(Mandatory)][timespan] $Elapsed, [Parameter(Mandatory)][timespan] $InStep, [string] $Step)
+    $at = if ($Step -match '^Merge (step \d+ of \d+)') { $Matches[1] } elseif ($Step -like 'Merge waiting*') { 'waiting for another merge' } else { 'starting' }
+    $what = if ($Step -match '^Merge step \d+ of \d+: (.+?)(?: \(\d+ s so far\))?\.?$') { ' (' + $Matches[1] + ')' } else { '' }
+    return 'Merge running for {0} | {1}{2} for {3} | each step prints its counts when it ends' -f (Format-Duration $Elapsed), $at, $what, (Format-Duration $InStep)
+}
+
+function Set-MergeStep {
+    <#
+        The merge's step on the load's row, for Admin > Health, on a connection of its own (the merge's writes are not
+        seen until it commits). Never stops the merge: a row the merge has locked at its end is left as it was.
+    #>
+    param([Parameter(Mandatory)][int] $LoadId, [Parameter(Mandatory)][string] $Step, [switch] $Started)
+    try {
+        Invoke-Sql -TimeoutSeconds 10 -Sql @'
+SET LOCK_TIMEOUT 2000;
+UPDATE audit.Load SET MergeStep = LEFT(@step, 400), MergeStepUtc = SYSUTCDATETIME(),
+                      MergeStartedUtc = CASE WHEN @started = 1 THEN SYSUTCDATETIME() ELSE MergeStartedUtc END
+WHERE LoadId = @id AND MergedUtc IS NULL;
+'@ -Parameters @{ '@step' = $Step; '@id' = $LoadId; '@started' = [int] [bool] $Started }
+    }
+    catch { Write-Log ('Health was not told the merge''s step: ' + $_.Exception.Message) -Level WARN }
 }
 
 function Get-PendingLoad {

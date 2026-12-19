@@ -240,6 +240,14 @@ Assert-That ((Get-SourceLookback -LookbackHours 4 -LastHours 24 -LastRecords 900
 Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyRecordsPerDay 0 -LastHours 24 -LastRecords 9000000) -eq 24) 'BusyRecordsPerDay 0 turns it off'
 Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyLookbackHours 12 -LastHours 24 -LastRecords 9000000) -eq 12) 'BusyLookbackHours sets how far a busy source reads back'
 
+# The merge's line: the step it is on, in words, and for how long.
+$hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(95)) -InStep ([timespan]::FromSeconds(80)) -Step 'Merge step 1 of 5: looking for new fields in 1,599,850 downloaded record(s).'
+Assert-That ($hb -like 'Merge running for 1m35s | step 1 of 5 (looking for new fields in 1,599,850 downloaded record(s)) for 1m20s*') "the merge's line names its step and how long it has been on it ($hb)"
+$hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(400)) -InStep ([timespan]::FromSeconds(200)) -Step 'Merge step 5 of 5: making every field of the new records searchable (210 s so far).'
+Assert-That ($hb -like '*step 5 of 5 (making every field of the new records searchable) for 3m20s*') "and leaves out the step's own seconds ($hb)"
+Assert-That ((Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(30)) -InStep ([timespan]::FromSeconds(30)) -Step 'starting') -like '*| starting for 0m30s*') 'before its first step it says starting'
+Assert-That ((Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(30)) -InStep ([timespan]::FromSeconds(10)) -Step 'Merge waiting: another merge holds the lock') -like '*| waiting for another merge for 0m10s*') 'and says when it waits for another merge'
+
 
 $st = [pscustomobject]@{ HoursLoaded = 30; HoursTotal = 120; QueriesInFlight = 2; OldestSearchSubmittedUtc = $nowUtc.AddMinutes(-42); CursorUtc = $nowUtc.AddHours(-10); RangeStartUtc = $nowUtc.AddHours(-40)
          RowsExpected = 900000; RowsWritten = 300000; SearchesDone = 3; ReadyToDownload = 1; Downloading = 2; DownloadStreams = 8; SubmissionsLast24h = 14; PageThrottles = 0; SubmitThrottles = 0

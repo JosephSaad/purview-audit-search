@@ -262,7 +262,15 @@ EXEC (@s);
     Check ($hit.Count -eq 0) 'a record past retention is not shown, before any purge'
     Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch;' | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 3) 'the purge deletes nothing unless told to (@WhatIf = 1)'
+    # Counts for the day the boundary falls in, from hours already gone (as a merge leaves them).
+    Invoke-TestSql -Sql "INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records) VALUES (CAST(audit.RetentionCutoffUtc() AS DATE), 'SharePoint', 'GoneBeforeTheBoundary', 1491287);" | Out-Null
     Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.OperationDaily WHERE Operation = 'GoneBeforeTheBoundary'") -eq 0) 'the purge counts the boundary day again from its records'
+    Check ([long] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(Records), 0) FROM audit.OperationDaily WHERE Day = CAST(audit.RetentionCutoffUtc() AS DATE)") -eq [long] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE CreatedUtc >= audit.RetentionCutoffUtc() AND CreatedUtc < DATEADD(DAY, 1, CAST(CAST(audit.RetentionCutoffUtc() AS DATE) AS DATETIME2(0)))")) 'so that day counts only the records it still holds'
+    Invoke-TestSql -Sql "INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records) VALUES (DATEADD(DAY, -1, CAST(audit.RetentionCutoffUtc() AS DATE)), 'Gone', 'X', 5);" | Out-Null
+    $counts = @(Invoke-TestSql -Sql 'EXEC app.usp_RecordCounts;')
+    Check (@($counts | Where-Object { $_.SourceKey -eq 'Gone' }).Count -eq 0) 'Health counts no day before the boundary, nor a source with no record'
+    Invoke-TestSql -Sql "DELETE FROM audit.OperationDaily WHERE SourceKey = 'Gone';" | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'r1'") -eq 0) 'the purge deleted the record past retention'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId = 'r1'") -eq 0) 'and its shredded row'
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__ExtendedProperties WHERE RecordId = 'r1'") + [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Matrix_2 WHERE RecordId = 'r1'") + [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Tags WHERE RecordId = 'r1'") -eq 0) 'and the rows of its lists'

@@ -409,15 +409,17 @@ GO
 
 /*  Records held by source, for Admin > Health. The count is the daily counts the merge and the purge keep
     (audit.OperationDaily), the oldest and newest two seeks of IX_AuditRecord_Source: counting millions of records
-    on every view of the page made it slow, and during a merge it waited for the merge to finish. */
+    on every view of the page made it slow, and during a merge it waited for the merge to finish. Days before the
+    retention boundary are not counted, and a source with no record left counts none. */
 CREATE OR ALTER PROCEDURE app.usp_RecordCounts
 WITH EXECUTE AS OWNER
 AS
 BEGIN
     SET NOCOUNT ON;
-    SELECT k.SourceKey, ISNULL(d.Records, 0) AS Records, o.OldestUtc, n.NewestUtc
+    SELECT k.SourceKey, CASE WHEN o.OldestUtc IS NULL THEN 0 ELSE ISNULL(d.Records, 0) END AS Records, o.OldestUtc, n.NewestUtc
     FROM (SELECT SourceKey FROM audit.Source UNION SELECT DISTINCT SourceKey FROM audit.OperationDaily) AS k
-    OUTER APPLY (SELECT SUM(x.Records) AS Records FROM audit.OperationDaily AS x WHERE x.SourceKey = k.SourceKey) AS d
+    OUTER APPLY (SELECT SUM(x.Records) AS Records FROM audit.OperationDaily AS x
+                 WHERE x.SourceKey = k.SourceKey AND x.Day >= CAST(audit.RetentionCutoffUtc() AS DATE)) AS d
     OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS OldestUtc FROM audit.AuditRecord AS a WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc) AS o
     OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS NewestUtc FROM audit.AuditRecord AS a WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc DESC) AS n
     WHERE d.Records IS NOT NULL OR o.OldestUtc IS NOT NULL;
