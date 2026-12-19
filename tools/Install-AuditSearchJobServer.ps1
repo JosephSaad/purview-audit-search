@@ -124,7 +124,7 @@ if ($rsa -is [System.Security.Cryptography.RSACng]) {
     if ((Test-Path -LiteralPath $keyPath) -and $PSCmdlet.ShouldProcess($keyPath, "Let $account read the private key")) {
         $acl = Get-Acl -LiteralPath $keyPath
         $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($account, 'Read', 'Allow'))
-        Set-Acl -LiteralPath $keyPath -AclObject $acl
+        Set-Acl -LiteralPath $keyPath -AclObject $acl -ErrorAction Stop
         Write-Host "$account can read the certificate's private key."
     }
 }
@@ -143,7 +143,23 @@ $isGmsa = $account.EndsWith('$')
 $principal = if ($isGmsa) { New-ScheduledTaskPrincipal -UserId $account -LogonType Password -RunLevel Limited }
              else { New-ScheduledTaskPrincipal -UserId $account -LogonType S4U -RunLevel Limited }
 if ($PSCmdlet.ShouldProcess($TaskName, 'Register the scheduled task')) {
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+    # -ErrorAction Stop, and the task read back after: a refused registration went on, in one PowerShell 7 install,
+    # to say the task was registered, and an older task of the same name could pass for this one.
+    try {
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
+    }
+    catch {
+        $owner = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        $why = if ($owner) { "A task named '$TaskName' already exists and this account may not replace it (it runs as $($owner.Principal.UserId)): delete it in Task Scheduler, or run this as its owner, then run this again." }
+               else { "Check that $account is a valid account that may run tasks on this server (Log on as a batch job)." }
+        throw "The scheduled task was not registered: $($_.Exception.Message) $why The settings above are stored; running this again is safe."
+    }
+    $got = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $runsAs = if ($got) { [string] $got.Principal.UserId } else { '' }
+    if (-not $got -or $runsAs.Split('\')[-1] -ne $account.Split('\')[-1] -or @($got.Actions | Where-Object { $_.Arguments -eq $arguments }).Count -ne 1) {
+        $there = if ($got) { " (the task there runs as '$runsAs')" } else { '' }
+        throw "The scheduled task '$TaskName' was not registered as asked$there. If a task of that name belongs to another account, delete it in Task Scheduler first. The settings above are stored; running this again is safe."
+    }
     Write-Host "Task '$TaskName' runs every $EveryHours hour(s) as $account."
     if (-not $isGmsa) { Write-Warning "$account is not a gMSA. The task is registered to run without a stored password (S4U), which cannot reach SQL Server on another machine: open the task and set the account's password, or use a gMSA." }
 }

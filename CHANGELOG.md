@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.6 - 2026-12-19
+
+The job server installer no longer says the scheduled task is registered when it is not.
+
+**Install over 1.1.5:** copy the files, then run `tools/Install-AuditSearchJobServer.ps1` again if its last run printed "Access is denied". **Over 1.1.2 to 1.1.4:** the upgrade guide has the steps.
+
+### Fixed
+
+- **A refused task registration was reported as done.** When `Register-ScheduledTask` was refused ("Access is denied"), the installer printed the refusal and then "Task 'Purview Audit Search load' runs every 6 hour(s)", so the load looked scheduled and never ran. It now stops with the reason: if a task of that name already exists under another account (a task left from an older install, say), it names that account and says to delete the task first. It then reads the task back and stops unless it runs this script as the account given, so an older task of the same name can no longer pass for the new one. Setting the account's right to the certificate's key stops the same way when refused.
+- **Tests:** the site installer tests check that the registration stops the installer when refused, and that the task is read back.
+
+### Known limits
+
+- **The 1.1.5 known limits still stand.**
+
 ## 1.1.5 - 2026-12-19
 
 A busy source re-reads 6 hours for late records at each run, not 24.

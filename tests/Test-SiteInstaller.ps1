@@ -42,5 +42,14 @@ Check (-not (Test-BootstrapAdmin 'avery@contoso.com')) 'a UPN is refused'
 Check (-not (Test-BootstrapAdmin 'avery')) 'a bare name is refused'
 Check (-not (Test-BootstrapAdmin '')) 'an empty value is refused'
 
+# The job server installer: a refused task registration stops it (module cmdlets ignore the script's
+# ErrorActionPreference in every PowerShell 7), and the task is read back.
+$job = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..' 'tools' 'Install-AuditSearchJobServer.ps1'), [ref] $null, [ref] $null)
+$calls = $job.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+$reg = @($calls | Where-Object { $_.GetCommandName() -eq 'Register-ScheduledTask' })
+Check ($reg.Count -eq 1 -and $reg[0].Extent.Text -match '-ErrorAction Stop') 'the task registration stops the installer when it is refused'
+$text = $job.Extent.Text
+Check ($text.Contains('$got = Get-ScheduledTask -TaskName $TaskName') -and $text.Contains('$_.Arguments -eq $arguments')) 'the task is read back and must run this script as the account given'
+
 if ($failed) { Write-Host "$failed check(s) failed." -ForegroundColor Red; exit 1 }
 Write-Host 'ALL PASSED'
