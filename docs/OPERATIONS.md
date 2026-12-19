@@ -68,7 +68,7 @@ are deleted after 30 days.
 | Put a word on a coded value | Admin > Activities and labels > Labels: the value's path, the coded value (`2`) and the words (`Admin`) |
 | Stop loading a source | Admin > Sources > turn it off. Its records stay until they age out. |
 | Leave an account's records out | Admin > Sources > add an exclusion rule. It applies to records loaded from then on; records already stored stay until they age out. |
-| Change the load's schedule or limits | Run `tools\Install-AuditSearchJobServer.ps1` again with `-EveryHours`, `-LookbackHours`, `-MaxSubmissionsPer24h` or `-MaxRunHours` |
+| Change the load's schedule or limits | Run `tools\Install-AuditSearchJobServer.ps1` again with `-EveryHours`, `-LookbackHours`, `-BusyLookbackHours`, `-BusyRecordsPerDay`, `-MaxSubmissionsPer24h` or `-MaxRunHours` |
 | See how far the first load has reached | Admin > Health: each source's "Data ends" moves forward from 180 days ago (or `FirstLoadDays` ago) to now |
 | Renew the certificate | Create the new one, upload its public key to the app registration, then run `tools\Install-AuditSearchJobServer.ps1 -SqlServer sql01 -CertificateThumbprint <new>` |
 | Change the first administrators | `web\Install-AuditSearchSite.ps1 -BootstrapAdmins 'CONTOSO\name'` |

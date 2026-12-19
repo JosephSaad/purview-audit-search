@@ -35,6 +35,10 @@ param(
     [string] $ServiceAccount,
     [ValidateRange(1, 24)]  [int] $EveryHours = 6,
     [ValidateRange(0, 168)] [int] $LookbackHours,
+    # A busy source (BusyRecordsPerDay or more in its last load, 1,000,000 unless set; 0 turns it off) reads back
+    # this many hours instead, when shorter. 6 unless set.
+    [ValidateRange(0, 168)] [int] $BusyLookbackHours,
+    [ValidateRange(0, 1000000000)] [long] $BusyRecordsPerDay,
     [ValidateRange(1, 200)] [int] $MaxSubmissionsPer24h,
     [ValidateRange(0, 168)] [double] $MaxRunHours,
     [string] $TaskName = 'Purview Audit Search load'
@@ -99,6 +103,8 @@ $tenant = Set-JobSetting -Name 'TenantId' -Given $TenantId
 $client = Set-JobSetting -Name 'ClientId' -Given $ClientId
 $thumb  = Set-JobSetting -Name 'CertificateThumbprint' -Given $CertificateThumbprint
 [void] (Set-JobSetting -Name 'LookbackHours' -Given $(if ($PSBoundParameters.ContainsKey('LookbackHours')) { $LookbackHours }) -Default '24')
+[void] (Set-JobSetting -Name 'BusyLookbackHours' -Given $(if ($PSBoundParameters.ContainsKey('BusyLookbackHours')) { $BusyLookbackHours }) -Default '6')
+[void] (Set-JobSetting -Name 'BusyRecordsPerDay' -Given $(if ($PSBoundParameters.ContainsKey('BusyRecordsPerDay')) { $BusyRecordsPerDay }) -Default '1000000')
 [void] (Set-JobSetting -Name 'MaxSubmissionsPer24h' -Given $(if ($PSBoundParameters.ContainsKey('MaxSubmissionsPer24h')) { $MaxSubmissionsPer24h }) -Default '100')
 [void] (Set-JobSetting -Name 'MaxRunHours' -Given $(if ($PSBoundParameters.ContainsKey('MaxRunHours')) { $MaxRunHours }) -Default '5')
 $account = Set-JobSetting -Name 'ServiceAccount' -Given $ServiceAccount
