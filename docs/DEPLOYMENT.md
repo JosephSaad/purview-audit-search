@@ -24,14 +24,21 @@ of the load (Admin > Health shows the records held by each source) before you fi
 |---|---|---|---|
 | A day, over 180 days | 0.6 million | 1.7 million | 2.8 million |
 | Data file, at about 2 KB a record: the record, its six indexes and its shredded row | 200 GB | 600 GB | 1,000 GB |
-| Audit searches for the first load, at about 600,000 records each | 170 | 500 | 850 |
-| First load at 100 searches a day (the default) | 2 days | 5 days | 9 days |
-| First load at 180 searches a day | 1 day | 3 days | 5 days |
+| Audit searches for the first load, at about 500,000 records each | 200 | 600 | 1,000 |
+| First load at 100 searches a day (the default) | 2 days | 6 days | 10 days |
+| First load at 180 searches a day | 1-2 days | 4 days | 6 days |
 
 - **Disk.** Create the data file at its full size on fast storage, and give the log 20 GB: each load is one
   transaction of about 5 million records. `tempdb` needs about the same.
 - **Memory.** A search by user, item, operation, IP or record id reads an index and stays fast at any size. A
-  search for text anywhere in the object reads every record in its time range: keep those to a day or two.
+  search for text anywhere in the object, and the counts beside the results, read a columnstore index of the
+  searchable columns (`CS_AuditRecord_Search`), a fraction of the table's size: give SQL Server memory for it.
+- **The installer's first run over existing data builds that index**, once: about a minute for each 5 million
+  records, with searches waiting meanwhile. Stop the load first (the installer waits for it anyway).
+- **Read-committed snapshot.** The installer turns it on (`READ_COMMITTED_SNAPSHOT`), so searches and the Health
+  page read the last committed data while a load merges, instead of waiting for it. It needs a moment with no
+  other session in the database; when a load holds it, the installer prints the command to run later. `tempdb`
+  holds the row versions: give it room.
 - **The first load's time is set by Microsoft's allowance, not by your hardware.** One audit search returns at
   most about 1 million records, and the tenant may submit about 200 searches in any 24 hours, shared with the
   Purview portal and copilot-audit-backfill. To finish sooner, raise this load's share for the first load and
@@ -108,7 +115,14 @@ The first load of each source starts 180 days back and takes days on a large ten
 not need to watch it:
 
 - It is cut into loads of about 5 million records, oldest first, one a source in turn. Each load is merged and
-  searchable as it finishes, and Admin > Health shows how far each source has reached.
+  searchable as it finishes, and Admin > Health shows how far each source has reached, and, while a load runs, how
+  much of it Purview has searched and how much is written.
+- The log says every 15 seconds what the load is doing: how much of its range is loaded, how many searches
+  Purview is still running and for how long, how many records the finished searches found and how long their
+  download will take, and, during the merge, which of its four steps it is on.
+- A source that lists record types (Power Platform, Power BI) searches each type on its own in a big load, with
+  windows sized for that type's volume. A source that filters by service only (SharePoint) is one search for all
+  its types; the log prints the command that lists its types, to split it the same way (see SOURCES.md).
 - When the day's allowance of audit searches is used, the load waits, logging "Submission budget reached" and
   the time of the next search, and carries on by itself.
 - A scheduled run stops starting new loads after 5 hours (`MaxRunHours`), runs the purge, and ends. The next run,

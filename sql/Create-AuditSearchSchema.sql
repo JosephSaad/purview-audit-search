@@ -25,8 +25,12 @@
         no path can store a record twice: the merge skips what is there, and the
         index refuses what a defect would add.
       * Rowstore, clustered on (CreatedUtc, RecordId). Searches seek a date range
-        and the purge deletes from the old end of the same key. A columnstore
-        (as copilot-audit-backfill uses) does neither.
+        and the purge deletes from the old end of the same key. Beside it, a
+        nonclustered columnstore of the searched columns (not the JSON): a search
+        that has to read every record in its range ("contains", a kind of
+        activity, the counts and facets) reads a few columns, compressed, in
+        batch mode, instead of every row whole. At millions of records that is
+        the difference between seconds and a timeout.
       * Retention is by the record's own time (CreatedUtc), in UTC. One function,
         audit.RetentionCutoffUtc(), gives the boundary to the merge, the purge
         and the search, so a record past it is never loaded, kept or shown.
@@ -196,6 +200,10 @@ IF OBJECT_ID(N'audit.Load', N'U') IS NULL
         CONSTRAINT CK_Load_Range CHECK (RangeEndUtc > RangeStartUtc)
     );
 GO
+/* The record types a load searches each on its own (its lanes), comma-separated; NULL: one search covers them all. */
+IF COL_LENGTH(N'audit.Load', N'Lanes') IS NULL
+    ALTER TABLE audit.Load ADD Lanes NVARCHAR(4000) NULL;
+GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.Load') AND name = N'IX_Load_Source')
     CREATE INDEX IX_Load_Source ON audit.Load (SourceKey, RangeEndUtc) INCLUDE (MergedUtc);
 GO
@@ -221,6 +229,10 @@ IF OBJECT_ID(N'audit.LoadWindow', N'U') IS NULL
         UpdatedUtc      DATETIME2(0)    NOT NULL CONSTRAINT DF_LoadWindow_Updated DEFAULT (SYSUTCDATETIME()),
         CONSTRAINT CK_LoadWindow_Range CHECK (EndUtc > StartUtc)
     );
+GO
+/* The record type the window searches, when its load searches each type on its own (audit.Load.Lanes). */
+IF COL_LENGTH(N'audit.LoadWindow', N'Lane') IS NULL
+    ALTER TABLE audit.LoadWindow ADD Lane VARCHAR(128) NULL;
 GO
 
 /*  Landing table. A HEAP on purpose: SqlBulkCopy with TABLOCK takes
@@ -329,6 +341,17 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.Aud
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_ClientIp')
     CREATE INDEX IX_AuditRecord_ClientIp ON audit.AuditRecord (ClientIp, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
+GO
+/* The searched columns as a columnstore, for the searches that read a whole range: see the design notes above.
+   Built once; on a large table that takes minutes, and the script says so first. */
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'CS_AuditRecord_Search')
+BEGIN
+    DECLARE @rows BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1);
+    DECLARE @m NVARCHAR(300) = CONCAT(N'Building the search columnstore over ', FORMAT(ISNULL(@rows, 0), 'N0'), N' record(s); a large table takes a few minutes.');
+    RAISERROR(@m, 0, 1) WITH NOWAIT;
+    CREATE NONCLUSTERED COLUMNSTORE INDEX CS_AuditRecord_Search ON audit.AuditRecord
+        (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, UserType, UserId, ObjectId, ClientIp, ItemName, Location, ResultStatus, LoadId);
+END;
 GO
 
 /*  audit.fnShredAuditRecord - the searchable fields of one record's JSON.

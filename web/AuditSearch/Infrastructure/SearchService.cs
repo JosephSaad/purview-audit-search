@@ -263,9 +263,10 @@ public class SearchService(Db db, IOptions<AppOptions> options)
     /// memory. The count is taken up to <paramref name="maxRows"/>: Matches above it means more records match than
     /// the file holds.
     /// </summary>
-    public virtual async Task<ExportResult> ExportAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write)
+    /// <param name="timeoutSeconds">For the background export: its own limit, not the page's.</param>
+    public virtual async Task<ExportResult> ExportAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write, int? timeoutSeconds = null)
     {
-        var timeout = Timeout(maxRows);
+        var timeout = timeoutSeconds ?? Timeout(maxRows);
         var args = Args(criteria, fromUtc, toUtc, 1, maxRows, includeRaw, withFacets: false);
         args.Add("CountCap", maxRows);
         try

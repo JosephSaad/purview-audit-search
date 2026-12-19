@@ -199,4 +199,52 @@ public class PageTests : IClassFixture<PreviewFactory>
         await Get("/Admin/Health");
         Assert.Contains("Search", await Get("/Admin/Log"));
     }
+
+    [Fact]
+    public async Task Background_exports_are_offered_listed_and_refused_from_another_site()
+    {
+        var results = await Get("/?run=1&Range=7d");
+        Assert.Contains("Export in the background", results);
+        Assert.Contains("My exports", results);                       // the menu
+        var mine = await Get("/Exports");
+        Assert.Contains("No exports in the last 7 days", mine);
+        var m = new HttpRequestMessage(HttpMethod.Get, "/Exports?handler=Download&id=1");
+        m.Headers.Add("Sec-Fetch-Site", "cross-site"); m.Headers.Add("Sec-Fetch-Mode", "navigate"); m.Headers.Add("Sec-Fetch-Dest", "document");
+        Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(m)).StatusCode);   // a download is an export: never from another site
+    }
+
+    [Fact]
+    public void The_sites_database_role_may_save_over_a_saved_search_and_keep_its_form_keys()
+    {
+        // Saving a search is a MERGE, which needs UPDATE even for a new name: without it every Save failed (500).
+        var sql = File.ReadAllText(Path.Combine(Repo(), "sql", "Create-AuditSearchAppSchema.sql"));
+        Assert.Contains("GRANT SELECT, INSERT, UPDATE, DELETE ON app.SavedSearch TO AuditSearchWebApp;", sql);
+        Assert.Contains("GRANT SELECT, INSERT ON app.DataProtectionKey TO AuditSearchWebApp;", sql);
+        Assert.Contains("GRANT SELECT, INSERT, UPDATE, DELETE ON app.ExportJob TO AuditSearchWebApp;", sql);
+        // Every statement that touches a person's job names them; every one the worker sends names its claim.
+        var jobs = File.ReadAllText(Path.Combine(Repo(), "web", "AuditSearch", "Infrastructure", "ExportJobs.cs"));
+        Assert.Equal(5, System.Text.RegularExpressions.Regex.Matches(jobs, @"OwnerSid = @sid").Count);
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(jobs, @"AND ClaimToken = @token").Count);
+    }
+
+    static string Repo()
+    {
+        var dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "sql", "Create-AuditSearchAppSchema.sql"))) dir = Path.GetDirectoryName(dir);
+        return dir ?? throw new InvalidOperationException("Run the tests from inside the repository.");
+    }
+
+    [Fact]
+    public void The_catalog_cache_drops_a_catalog_read_while_a_change_was_made()
+    {
+        var cache = new CatalogCache();
+        var now = DateTime.UtcNow;
+        var v = cache.Version;
+        cache.Invalidate();                                  // a change lands while the catalog is read
+        cache.Put(Catalog.Empty, v, now);
+        Assert.Null(cache.Get(now));
+        cache.Put(Catalog.Empty, cache.Version, now);
+        Assert.NotNull(cache.Get(now));
+        Assert.Null(cache.Get(now + CatalogCache.Life));     // a minute at most
+    }
 }

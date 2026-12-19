@@ -18,6 +18,7 @@
             @if (viewer?.CanSearch == true)
             {
                 <a class="@On("/", true)" asp-page="/Index">Search</a>
+                <a class="@On("/Exports")" asp-page="/Exports">My exports</a>
             }
             @if (viewer?.IsAdmin == true)
             {

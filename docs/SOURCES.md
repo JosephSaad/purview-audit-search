@@ -141,6 +141,24 @@ Give the whole list, old and new: the value replaces what the source has.
 ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey CopilotStudio -Operations 'BotCreate,BotDelete,BotDeleteCleanup,BotUpdateOperation-BotPublish,BotUpdateOperation-BotShare,BotUpdateOperation-BotNameUpdate,BotUpdateOperation-BotAuthUpdate,BotUpdateOperation-BotIconUpdate,BotAppInsightsUpdate,BotComponentCreate,BotComponentUpdate,BotComponentDelete,BotComponentCollectionCreate,BotComponentCollectionDelete,BotSessionStart'
 ```
 
+### Search each record type on its own (a busy SharePoint)
+
+A big load of a source that lists two or more record types searches each type on its own, with windows sized for
+that type's volume: in a busy tenant SharePoint list operations can be ten times file operations, and one window
+sized for all of them is mostly the busy type. A small load (an hourly run) stays one search, so a run spends one
+search a source, not one a type. `Invoke-AuditSearchLoad.ps1 -WindowPerRecordType Off` keeps one search always.
+
+SharePoint as shipped filters by service only, so it is one search for all its types: Purview has no filter for
+"every type but these", and a type left off a list would not be searched. To split it, list its types. A big load
+prints the list its records of the last 90 days hold, ready to paste, for example:
+
+```powershell
+./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -RecordTypes 'SharePointListOperation,SharePointFileOperation,SharePoint,SharePointSharingOperation,SharePointFieldOperation,ComplianceDLPSharePoint,SharePointSearch,SharePointContentSecurityPolicy,SharePointCommentOperation'
+```
+
+A type not on the list is no longer loaded, so take the list from your own data and check Admin > Fields and the
+Health page after the next loads. A type Microsoft adds later has to be added to the list.
+
 ### Narrow a source
 
 Operations on a source that has a service keep only those operations of that service:

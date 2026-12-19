@@ -368,7 +368,7 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
     }
 
     /// <summary>Like the procedure: the first maxRows rows, and the count taken to one past maxRows.</summary>
-    public override async Task<ExportResult> ExportAsync(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write)
+    public override async Task<ExportResult> ExportAsync(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write, int? timeoutSeconds = null)
     {
         var m = Matching(c, ref fromUtc, toUtc);
         var written = 0;

@@ -20,10 +20,11 @@ for most services and up to 24 hours for some.
 
 | Page | Who | What |
 |---|---|---|
-| Search | Searcher, Admin | When, What happened (service, kind of activity, the activities to tick), Who and where, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by kind, activity, person and place beside them that narrow the search. Save a search under a name. Export to CSV. |
+| Search | Searcher, Admin | When, What happened (service, kind of activity, the activities to tick), Who and where, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by kind, activity, person and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
+| My exports | Searcher, Admin | The viewer's own background exports: waiting, running, ready to download (kept 24 hours), or why one did not finish. Download, cancel or delete. |
 | Record | Searcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
 | Admin > Activities and labels | Admin | What each activity is called, its kind and its sentence; the refine rows each kind offers; the label of each value and coded value. Lists operations held but not named. Changes are kept when the installer runs again |
-| Admin > Health | Admin | Each source's last load and position, rows per source, what was left out and why, the last runs and purges |
+| Admin > Health | Admin | Each source's last load and position, rows per source, what was left out and why, the last runs and purges; while a load runs, how far its searches and download have reached |
 | Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; how far back a first load starts; the reporting time zone |
 | Admin > Fields | Admin | Every value found in each source's JSON at any depth, by table: its path, its column, and when it was first seen |
 | Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group |
@@ -38,6 +39,14 @@ pool; the raw JSON export stays at 10,000. The rows are written to a temporary f
 they arrive, the export is logged, and the file is sent and then deleted, so a large export needs free disk space there
 (a million rows is a few hundred MB), not memory. An export may run five times `SearchTimeoutSeconds` (300 seconds by
 default); raise that for exports that time out.
+
+**Background exports.** "Export in the background" (beside the export links, and offered when a search runs out of
+time) runs the same search and the same CSV on the server, without the page's time limit: up to
+`BackgroundExportTimeoutSeconds` (3,600). Its time range is fixed when it is asked for. The file is kept, compressed,
+in the database (`app.ExportJob`) for `ExportKeepHours` (24) and downloaded from My exports by the person who asked,
+and only them; asking, downloading and cancelling are each logged. A person may have 3 waiting or running at once.
+Each web server runs one at a time; a job whose server stops is run again (up to 3 tries). Rows of `app.ExportJob`
+are deleted after 30 days.
 
 ## Routine tasks
 

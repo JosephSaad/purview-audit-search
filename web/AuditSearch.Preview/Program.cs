@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.DataProtection;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
 using AuditSearch.Infrastructure;
@@ -47,6 +48,11 @@ namespace AuditSearch.Preview
                 services.AddSingleton(data);
                 services.AddSingleton<Db>(sp => new PreviewDb(data, sp.GetRequiredService<IOptions<AppOptions>>()));
                 services.AddScoped<SearchService>(sp => new PreviewSearch(data, sp.GetRequiredService<Db>(), sp.GetRequiredService<IOptions<AppOptions>>()));
+                /* No database for the form keys: kept in memory for the preview's life. */
+                services.AddDataProtection().UseEphemeralDataProtectionProvider();
+                /* No database for background exports either: the worker is not run. */
+                var worker = services.FirstOrDefault(d => d.ImplementationType == typeof(ExportWorker));
+                if (worker is not null) services.Remove(worker);
                 /* Signed in as one sample administrator, in place of Windows sign-in. */
                 services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, PreviewAuth>(PreviewAuth.SchemeName, _ => { });
                 /* Windows sign-in needs Kestrel or IIS; the in-memory test server has neither, so its handler is left out of every request. */

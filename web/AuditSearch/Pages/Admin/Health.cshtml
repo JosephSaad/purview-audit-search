@@ -10,6 +10,13 @@
 @if (Model.Pending is { } p)
 {
     <p class="notice">Load @p.LoadId (@p.SourceKey) is in progress or waiting to resume: @T(p.RangeStartUtc) to @T(p.RangeEndUtc), started @T(p.StartedUtc)@(p.DownloadedUtc is null ? "" : ", downloaded, waiting to merge"). The next run finishes it before any other source loads.</p>
+    @if (Model.Progress is { Windows: > 0 } g)
+    {
+        <p>Progress: <strong>@g.Covered.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)</strong> of the range loaded.
+            @(g.Searching > 0 ? $"Purview is running {g.Searching} search(es)" + (g.OldestSearchUtc is { } o ? $", the longest since {T(o)}" : "") + ". " : "")
+            @g.Done of @g.Windows search(es) finished, finding about @Plain.Count(g.RecordsFound) record(s); @Plain.Count(g.RowsWritten) written so far.
+            @(g.LastChangeUtc is { } c ? $"Last change {T(c)}." : "") Reload the page to update it.</p>
+    }
 }
 <p>Audit searches submitted in the last 24 hours: <strong>@Model.Searches</strong> of the @Model.Budget this site allows itself. Microsoft allows about 200 for the whole tenant, shared with every other tool that searches the audit log.</p>
 

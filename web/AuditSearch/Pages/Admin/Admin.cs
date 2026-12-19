@@ -18,6 +18,7 @@ public sealed class HealthModel(AdminData admin) : AdminPage
     public List<RunRow> Runs { get; private set; } = [];
     public List<PurgeRow> Purges { get; private set; } = [];
     public PendingLoad? Pending { get; private set; }
+    public LoadProgress? Progress { get; private set; }
     public int Searches { get; private set; }
     public string Budget { get; private set; } = "100";
     public int RetentionDays { get; private set; }
@@ -30,6 +31,7 @@ public sealed class HealthModel(AdminData admin) : AdminPage
         Runs = await admin.RunsAsync();
         Purges = await admin.PurgesAsync();
         Pending = await admin.PendingLoadAsync();
+        if (Pending is { DownloadedUtc: null } p) Progress = await admin.LoadProgressAsync(p.RangeStartUtc, p.RangeEndUtc);
         Searches = await admin.SearchesLast24hAsync();
         Budget = await admin.SettingAsync("MaxSubmissionsPer24h", "100");
         RetentionDays = await admin.RetentionDaysAsync();

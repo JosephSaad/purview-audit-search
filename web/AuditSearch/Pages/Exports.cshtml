@@ -1,0 +1,51 @@
+@page
+@model ExportsModel
+@using AuditSearch.Infrastructure
+@{
+    ViewData["Title"] = "My exports";
+}
+<h1>My exports</h1>
+<p class="lede">Exports run in the background, for searches too big to answer while a page waits. Each runs on the server without the page's time limit, and its file waits here for a day. Only you see and download yours; each download is logged. Times are @Model.Zone.Name. Reload the page to see the latest.</p>
+@if (Model.Message is not null)
+{
+    <p class="notice" role="status">@Model.Message</p>
+}
+@if (Model.Jobs.Count == 0)
+{
+    <p class="empty">No exports in the last 7 days. On the search page, run a search, then choose "Export in the background".</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col" class="num">Export</th><th scope="col">Search</th><th scope="col">Asked for</th><th scope="col">State</th><th scope="col" class="num">Rows</th><th scope="col">File</th><th scope="col"></th></tr></thead>
+        <tbody>
+        @foreach (var j in Model.Jobs)
+        {
+            <tr>
+                <td class="num">@j.JobId</td>
+                <td class="wrap">@j.Summary@(j.IncludeRaw ? " With raw JSON." : "")</td>
+                <td class="nowrap">@Model.Zone.Show(j.RequestedUtc)</td>
+                <td>@ExportsModel.StatusText(j)@(j.Status == "Running" && j.StartedUtc is { } s ? $", since {Model.Zone.Show(s)}" : "")@(j.Note is null ? "" : ". " + j.Note)</td>
+                <td class="num">@(j.RowsWritten is { } r ? Plain.Count(r) : "")</td>
+                <td>
+                    @if (j.Status == "Ready")
+                    {
+                        <a asp-page="/Exports" asp-page-handler="Download" asp-route-id="@j.JobId">Download CSV</a>
+                        <span class="hint">(@(((j.FileBytes ?? 0) / 1048576.0).ToString("N1", System.Globalization.CultureInfo.InvariantCulture)) MB compressed; ready @Model.Zone.Show(j.FinishedUtc ?? j.RequestedUtc))</span>
+                    }
+                </td>
+                <td>
+                    @if (j.Status is "Queued" or "Running" or "Ready")
+                    {
+                        <form method="post" asp-page-handler="Cancel" asp-route-id="@j.JobId" class="inline-form">
+                            <button type="submit" class="quiet">@(j.Status == "Ready" ? "Delete" : "Cancel")</button>
+                        </form>
+                    }
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+}

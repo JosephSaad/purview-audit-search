@@ -1,5 +1,70 @@
 # Changelog
 
+## 1.1.4 - 2026-12-19
+
+Faster first loads, a log that says what the load is doing every 15 seconds, searches and Health that no longer wait for a load, and exports that run in the background. Then the fixes from an adversarial review of the change.
+
+**Install over 1.1.2 or 1.1.3:** stop the scheduled load, run `Install-AuditSearch.ps1` again (it builds the search columnstore once, about a minute for each 5 million records, and turns on read-committed snapshot), build the site and run `web/Install-AuditSearchSite.ps1` again in an elevated Windows PowerShell 5.1, then start the load again. The upgrade guide has the steps.
+
+### Added
+
+- **Each record type can have its own windows.** A big load of a source that lists two or more record types (Power Platform, Power BI, or SharePoint once its types are listed) searches each type on its own, with windows sized for its own volume, so a type with ten times the records of another no longer sets the size for both. A small load (an hourly run) stays one search a window. A load that would need more than half the day's searches this way stays one search a window. `Invoke-AuditSearchLoad.ps1 -WindowPerRecordType Off` turns it off. SharePoint filters by service, so it is split only once its record types are listed: a big load prints the list its records hold and the command that sets it (SOURCES.md, "Search each record type on its own").
+- **Background exports and a My exports page.** "Export in the background", beside the export links and offered when a search runs out of time, runs the same search and the same CSV on the server without the page's time limit (`BackgroundExportTimeoutSeconds`, 3,600). The file is kept compressed in the database for `ExportKeepHours` (24) and downloaded by the person who asked, and only them. Asking, downloading and cancelling are logged. Up to 3 waiting or running a person; each web server runs one at a time; a job whose server stops is run again (3 tries). The site installer now keeps the app pool running (no idle timeout, AlwaysRunning, and preload when IIS's Application Initialization is installed), so queued exports run with nobody browsing.
+- **A progress line every 15 seconds** (was 60): how much of the range is loaded, how many searches Purview is still running and for how long, the hours not searched yet, the records the finished searches found and how long their download will take, the download streams, and the day's searches used.
+- **The merge says where it is.** Each of its four steps is logged as it starts, with its counts, and a line every 30 seconds names the step running, so a merge of millions of records never looks hung.
+- **Admin > Health shows a running load's progress:** how much is searched and written, the searches Purview is running and since when.
+
+### Changed
+
+- **Fewer, fuller loads.** A load is sized from the last one when it held at least 10,000 records, with no growth limit (it grew fourfold a load); a quiet source grows sixteenfold, up to 180 days. A source of 4 million records over 180 days is now two loads, not about six, each of which waited for its own searches.
+- **Smaller windows, more at once.** A window is sized for 500,000 records (600,000), 12 searches run at once (was 6), and downloads use 8 to 16 streams (4 to 8). A window's pages are read one after another, so smaller windows download side by side.
+- **A source is measured before it is searched.** A source with nothing known of it sends one 2-hour search first and sizes the rest from what it finds. Planned blind, a busy SharePoint opened with a dozen searches over the record cap, each split and searched again; an empty source used one search for each window in flight (9 for 57 hours here; now 1 to 3). A later load starts from the last load's records an hour.
+- **A search that downloads far fewer records than it reported is searched again** as two halves, once (a live SharePoint search: about 1.5 million downloaded of 1.9 million reported). Short again, it is loaded with both numbers kept in its window row and in the log.
+- **Searches and Health no longer wait for a load.** The installer turns on read-committed snapshot, from the connection that holds the run lock, so no load is cut off; when a load is running it prints the command instead.
+- **Faster counts beside the results.** A columnstore index of the searchable columns (`CS_AuditRecord_Search`) answers the counts and the counts beside the results. The page of results keeps reading the table from its newest end.
+- **Admin > Health reads its counts from the daily summary**, not a count of every record.
+- **The site keeps the catalog for a minute** instead of reading four tables on every page; an Admin change drops it at once on its own server.
+
+### Fixed
+
+- **Saving a search failed with an error page.** The site's database role lacked UPDATE on `app.SavedSearch`, which saving needs, so every Save failed (500).
+- **A page left open across an app pool recycle failed when its form was sent.** The keys that sign the site's forms were kept in memory and lost at each recycle, and could not be shared by two web servers. They are now kept in the database (`app.DataProtectionKey`).
+- **Fixes from the adversarial review:**
+  - a big load of a service-only source stopped on a variable never set (strict mode);
+  - two web servers could run the same background export twice, and fail one still running: a run now holds a claim token, says it is alive every minute for the whole run, the upload included, and only its own run can finish it;
+  - a failed merge wrapped its error and lost its last messages;
+  - Graph giving no record count made a new record type's searches go one at a time, blind;
+  - a window searched again in halves could be split again after a restart;
+  - the loader's schema step could time out building the columnstore on a large table (no time limit now);
+  - Health showed a load of several record types as done when one was;
+  - a download held a database connection for as long as the browser took (it is copied to a temporary file first).
+- **Tests:** engine tests for windows by record type, a short download searched again in halves, measuring a source first, the lane budget, the new load sizes and the progress line; page tests for background exports, the grants and the catalog cache.
+
+### Measured
+
+On a copy of this computer's records, 4.18 million rows, SQL Server Developer on a laptop (best of two runs):
+
+| Search | 1.1.3 | 1.1.4 |
+|---|---|---|
+| Record counts (Admin > Health) | 0.40 s | 0.00 s |
+| All services, 180 days, with counts beside the results | 0.24 s | 0.23 s |
+| SharePoint, 7 days, with counts | 0.24 s | 0.25 s |
+| One activity or a person, 180 days | 0.01 s | 0.01-0.02 s |
+| Object contains a word, 180 days | 0.94 s | 3.27 s |
+| Object contains a word, 180 days, with counts | 33.75 s | 4.18 s |
+
+"Contains" with counts is eight times faster; alone it is slower on this copy (3.3 s against 0.9 s), and it is a known limit below. Read-committed snapshot means none of these wait for a running merge.
+
+### Known limits
+
+- **Not tested against a real tenant at scale.** The load changes were tested with the mock Graph server and a load of this tenant's few thousand records. The first big load will show how Purview's search time responds to smaller windows and more searches at once; `-TargetRecordsPerWindow`, `-MaxQueriesInFlight` and `-WindowPerRecordType Off` go back toward 1.1.3's behavior.
+- **SharePoint is split by type only once its types are listed,** and a type not on the list is no longer loaded.
+- **A background export can only be cancelled between rows:** a search slow to return its first row runs on until it does. A background export runs on the web server, not the job server.
+- **The form keys are stored unencrypted in the database,** readable by the site's role and the database's owners, as the records themselves are.
+- **Health's record count can run up to a day high per source** after a purge: the purge removes the cutoff day's records but keeps that day's row of the daily summary until the next day.
+- **A "contains" search without counts is slower than in 1.1.3** on the 4 million row copy (3.3 s against 0.9 s), while one with counts is eight times faster (4.2 s against 34 s).
+- **The 1.1.2 known limits still stand,** except "Searches wait while a load merges", which read-committed snapshot fixes.
+
 ## 1.1.3 - 2026-12-18
 
 A first load can start less far back than the retention, so a new install is searchable in hours, not days, and builds up to the full retention as the days pass.

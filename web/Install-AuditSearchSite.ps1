@@ -256,6 +256,10 @@ try {
     Set-ItemProperty $poolPath -Name managedRuntimeVersion -Value ''
     Set-ItemProperty $poolPath -Name managedPipelineMode -Value 'Integrated'
     Set-ItemProperty $poolPath -Name processModel.loadUserProfile -Value $true
+    # Kept running: background exports (My exports) run in the site, and an idle pool stopped after 20 minutes
+    # left a queued export waiting for the next visitor.
+    Set-ItemProperty $poolPath -Name processModel.idleTimeout -Value ([timespan]::Zero)
+    Set-ItemProperty $poolPath -Name startMode -Value 'AlwaysRunning'
     if ($site.KeepPoolIdentity) { $poolAccount = $AppPoolIdentity }   # left as it is, its stored password with it
     elseif ($AppPoolIdentity) {
         $pw = if ($AppPoolCredential) { $AppPoolCredential.GetNetworkCredential().Password } else { '' }
@@ -276,6 +280,10 @@ try {
         Set-ItemProperty "IIS:\Sites\$SiteName" -Name physicalPath -Value $PhysicalPath
         Set-ItemProperty "IIS:\Sites\$SiteName" -Name applicationPool -Value $poolName
     }
+    # Started with the pool, not at the first visit, so background exports run after a restart. Needs IIS's
+    # Application Initialization feature; without it the site starts at its first visit, as before.
+    try { Set-ItemProperty "IIS:\Sites\$SiteName" -Name applicationDefaults.preloadEnabled -Value $true -ErrorAction Stop }
+    catch { Write-Warning "Application Initialization is not installed: the site, and its background exports, start at its first visit after a restart. Install-WindowsFeature Web-AppInit (or Enable-WindowsOptionalFeature IIS-ApplicationInit) adds it." }
     if ($https) {
         $proto = 'https'
         if (-not (Get-WebBinding -Name $SiteName -Protocol https -Port $Port -HostHeader $HostName)) {

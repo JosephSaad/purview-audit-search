@@ -8,7 +8,7 @@ using Microsoft.Extensions.Options;
 namespace AuditSearch.Pages;
 
 /// <summary>The search form, its results as sentences, the counts that narrow it, saved searches, and the CSV export of the same search.</summary>
-public sealed class IndexModel(SearchService search, AdminData admin, CatalogService catalogs, IOptions<AppOptions> options) : AppPage
+public sealed class IndexModel(SearchService search, AdminData admin, CatalogService catalogs, ExportJobs jobs, IOptions<AppOptions> options) : AppPage
 {
     /// <summary>The filters, from the query string, so a search is a link that can be kept.</summary>
     [BindProperty(SupportsGet = true, Name = "")] public SearchCriteria Q { get; set; } = new();
@@ -25,6 +25,8 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     public List<(string SourceKey, string Element)> Fields { get; private set; } = [];
     public List<SavedSearchRow> Saved { get; private set; } = [];
     public string? Error { get; private set; }
+    /// <summary>The search hit the page's time limit: the page offers to run it in the background.</summary>
+    public bool TimedOut { get; private set; }
     [TempData] public string? Message { get; set; }
     public int RetentionDays { get; private set; } = 180;
     /// <summary>Most rows in one summary file. The rows stream to a temporary file, never all in memory, so a million fits.</summary>
@@ -285,26 +287,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             ExportResult? result;
             await using (var w = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), 1 << 16, leaveOpen: true))
             {
-                var line = new StringBuilder(2048);
-                string[] head = [$"Time ({Zone.Name})", "TimeUtc", "What happened", "Summary", "Kind", "RecordId", "Source", "RecordType", "Operation", "Service", "User", "UserType", "Item", "Location", "ObjectId", "ClientIp", "Result"];
-                Csv.Line(line, Raw ? [.. head, "AuditData"] : head);
-                await w.WriteAsync(line);
-                result = await TryExportAsync(range, max, Raw, async r =>
-                {
-                    line.Clear();
-                    var utc = r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
-                    string?[] cells = [Zone.Show(r.CreatedUtc), utc, Cat.NameOf(r.SourceKey, r.Operation), Cat.Sentence(r), Cat.CategoryOf(r.SourceKey, r.Operation),
-                        r.RecordId, r.SourceKey, r.RecordType, r.Operation, r.Service, r.UserId, r.UserType, r.ItemName, r.Location, r.ObjectId, r.ClientIp, r.ResultStatus];
-                    Csv.Line(line, Raw ? [.. cells, r.AuditData] : cells);
-                    await w.WriteAsync(line);
-                });
-                /* A file that stops at the limit says so in its last line, so nobody takes it for the whole answer. */
-                if (result is not null && StoppedAtLimit(result, max))
-                {
-                    line.Clear();
-                    Csv.Line(line, $"Stopped at {max:N0} rows: more records match. Narrow the search and export again.");
-                    await w.WriteAsync(line);
-                }
+                result = await CsvExport.WriteAsync(w, Cat, Zone, Raw, max, write => TryExportAsync(range, max, Raw, write));
             }
             if (result is null) { await file.DisposeAsync(); return Page(); }
             await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=Export", Q.Describe(result.FromUtc, result.ToUtc) + (Raw ? " +raw" : ""), result.Written);
@@ -319,7 +302,30 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     }
 
     /// <summary>The file holds as many rows as it may, and the count, taken to one past that, found more.</summary>
-    public static bool StoppedAtLimit(ExportResult result, int max) => result.Written >= max && result.Matches > max;
+    public static bool StoppedAtLimit(ExportResult result, int max) => CsvExport.StoppedAtLimit(result, max);
+
+    /// <summary>
+    /// The same export, run in the background without the page's time limit: for a search too big to answer while
+    /// the page waits. Its time range is fixed now ("last 7 days" means the seven days before it was asked for). The
+    /// file is on My exports when it is ready, for this person only.
+    /// </summary>
+    public async Task<IActionResult> OnPostQueueExportAsync()
+    {
+        await PrepareAsync();
+        if (Check() is not { } range) return Page();
+        var max = Raw ? MaxExportRaw : MaxExport;
+        var waiting = await jobs.OpenCountAsync(Viewer.Sid);
+        if (waiting >= ExportJobs.MaxOpenPerPerson)
+        {
+            Message = $"You have {waiting} exports waiting or running: wait for one to finish, or cancel one on My exports.";
+            return RedirectToPage("/Exports");
+        }
+        var detail = Q.Describe(range.FromUtc, range.ToUtc) + (Raw ? " +raw" : "") + " (background)";
+        await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=QueueExport", "queued: " + detail);
+        var id = await jobs.QueueAsync(Viewer, Q, Summary(), range.FromUtc, range.ToUtc, Raw, max);
+        Message = $"Export {id} is queued. It runs in the background; this page shows when it is ready to download.";
+        return RedirectToPage("/Exports");
+    }
 
     /// <summary>Keeps this search under a name, for this person only.</summary>
     public async Task<IActionResult> OnPostSaveAsync(string? name, string? query)
@@ -361,7 +367,8 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         try { return await run(); }
         catch (SearchTimeoutException ex)
         {
-            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a person, an interaction, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave.";
+            TimedOut = true;
+            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a person, an interaction, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave. Or export it in the background: it runs without this limit, and My exports has the file when it is done.";
         }
         catch (SearchRefusedException ex)
         {

@@ -44,7 +44,7 @@ BEGIN
     SET XACT_ABORT ON;
 
     DECLARE @msg NVARCHAR(800), @loadId INT, @source VARCHAR(32), @start DATETIME2(0), @end DATETIME2(0),
-            @downloaded DATETIME2(0), @lock INT, @required VARCHAR(128);
+            @downloaded DATETIME2(0), @lock INT, @required VARCHAR(128), @t0 DATETIME2(3) = SYSUTCDATETIME(), @step NVARCHAR(400);
 
     /* ---- 0. New JSON elements become columns, before the transaction ------- */
     /* One run at a time is the run lock's job (AuditSearch.Run), so the load found here is the load merged below.
@@ -95,18 +95,27 @@ BEGIN
         RETURN;
     END;
 
+    /* Each lane (a record type searched on its own, or the one lane of a load that has none) must cover the range
+       end to end with no gap or overlap, and every lane the load was started with must be there. */
     DECLARE @gaps INT;
     WITH w AS
     (
-        SELECT StartUtc, LAG(EndUtc) OVER (ORDER BY StartUtc) AS PrevEnd
+        SELECT StartUtc, LAG(EndUtc) OVER (PARTITION BY ISNULL(Lane, '') ORDER BY StartUtc) AS PrevEnd
         FROM audit.LoadWindow
         WHERE Status = 'Loaded'
     )
     SELECT @gaps = COUNT(*) FROM w WHERE PrevEnd IS NOT NULL AND PrevEnd <> StartUtc;
 
-    IF ISNULL((SELECT MIN(StartUtc) FROM audit.LoadWindow WHERE Status = 'Loaded'), '19000101') <> @start
-       OR ISNULL((SELECT MAX(EndUtc) FROM audit.LoadWindow WHERE Status = 'Loaded'), '19000101') <> @end
-        SET @gaps += 1;
+    DECLARE @lanes NVARCHAR(4000) = (SELECT Lanes FROM audit.Load WHERE LoadId = @loadId);
+    DECLARE @want TABLE (Lane VARCHAR(128) NOT NULL PRIMARY KEY);
+    IF @lanes IS NULL INSERT INTO @want (Lane) VALUES ('');
+    ELSE INSERT INTO @want (Lane) SELECT DISTINCT LTRIM(RTRIM(value)) FROM STRING_SPLIT(@lanes, N',') WHERE LTRIM(RTRIM(value)) <> N'';
+
+    SET @gaps += (SELECT COUNT(*) FROM @want AS want
+                  OUTER APPLY (SELECT MIN(StartUtc) AS S, MAX(EndUtc) AS E FROM audit.LoadWindow AS lw
+                               WHERE lw.Status = 'Loaded' AND ISNULL(lw.Lane, '') = want.Lane) AS c
+                  WHERE c.S IS NULL OR c.S <> @start OR c.E <> @end)
+               + (SELECT COUNT(*) FROM audit.LoadWindow AS lw WHERE NOT EXISTS (SELECT 1 FROM @want AS want WHERE want.Lane = ISNULL(lw.Lane, '')));
 
     IF @gaps > 0
     BEGIN
@@ -116,6 +125,11 @@ BEGIN
     END;
 
     /* ---- 2. The load's records: final attempt, one per RecordId ----------- */
+    /* Each step says so as it starts (WITH NOWAIT: the loader shows it at once), so a merge of millions of records
+       shows where it is, not one silent statement. */
+    DECLARE @inStage BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.LoadStage') AND p.index_id IN (0, 1));
+    SET @step = CONCAT(N'Merge step 1 of 4: reading the fields of ', FORMAT(ISNULL(@inStage, 0), 'N0'), N' downloaded record(s), one per RecordId.');
+    RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     DROP TABLE IF EXISTS #cand;
     CREATE TABLE #cand
@@ -149,7 +163,9 @@ BEGIN
           AND w.Status   = 'Loaded'
           AND w.Attempts = s.Attempt
     )
-    INSERT INTO #cand
+    /* TABLOCK on the temporary table lets the insert run in parallel: reading each record's JSON is the merge's
+       biggest cost, and one thread did it for millions of records. */
+    INSERT INTO #cand WITH (TABLOCK)
         (RecordId, CreatedDateTime, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
          ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
     SELECT f.RecordId, f.CreatedDateTime, f.RecordType, f.Operation, f.OrganizationId, f.UserType,
@@ -211,6 +227,10 @@ BEGIN
 
     DECLARE @excluded BIGINT = ISNULL((SELECT SUM(Records) FROM #out), 0);
 
+    SET @step = CONCAT(N'Merge step 2 of 4: ', FORMAT(@staged, 'N0'), N' record(s) read; ', FORMAT(@excluded + @expired, 'N0'),
+                       N' left out. Checking which are already held (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
+    RAISERROR(@step, 0, 1) WITH NOWAIT;
+
     /* ---- 4. Skip what is already there ------------------------------------ */
 
     DELETE c
@@ -218,6 +238,10 @@ BEGIN
     WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.RecordId = c.RecordId);
     DECLARE @already BIGINT = @@ROWCOUNT;
     DECLARE @added BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
+
+    SET @step = CONCAT(N'Merge step 3 of 4: adding ', FORMAT(@added, 'N0'), N' new record(s) (', FORMAT(@already, 'N0'),
+                       N' already held; ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
+    RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     /* ---- 5. Append, in the same transaction ------------------------------- */
 
@@ -228,6 +252,9 @@ BEGIN
            c.UserPrincipalName, c.ObjectId, c.ClientIp, c.AdministrativeUnits, c.ItemName, c.Location, c.ResultStatus,
            c.AuditDataGz, @loadId
     FROM #cand AS c;
+
+    SET @step = CONCAT(N'Merge step 4 of 4: making every field of the new records searchable (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
+    RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     /* The same records, every element a column. In this transaction: a record and its shredded row arrive together. */
     EXEC audit.usp_ShredCandidates @SourceKey = @source;

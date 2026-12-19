@@ -56,7 +56,7 @@ public abstract class AppPage : PageModel
     {
         var site = request.Headers["Sec-Fetch-Site"].ToString();
         if (site is not ("cross-site" or "same-site")) return false;
-        if (string.Equals(request.Query["handler"], "Export", StringComparison.OrdinalIgnoreCase)) return true;
+        if (request.Query["handler"].ToString() is { } h && (h.Equals("Export", StringComparison.OrdinalIgnoreCase) || h.Equals("Download", StringComparison.OrdinalIgnoreCase))) return true;
         return request.Headers["Sec-Fetch-Mode"].ToString() != "navigate" || request.Headers["Sec-Fetch-Dest"].ToString() is not ("document" or "");
     }
 }
