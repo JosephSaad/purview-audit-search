@@ -231,6 +231,15 @@ Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords $null -Mode
 Assert-That ((Get-LoadLane -RecordTypes @('A', 'B', 'C', 'D') -ExpectedRecords 5000000 -SpanHours 4320 -Budget 100).Count -eq 0) 'four types over 180 days would take over half the day''s searches (4 x 27): one search a window instead'
 Assert-That ((Get-LoadLane -RecordTypes @('A', 'B', 'C', 'D') -ExpectedRecords 5000000 -SpanHours 225 -Budget 100).Count -eq 4) 'the same four over 225 hours split (4 x 3 searches at least)'
 
+# The lookback: a busy source reads back less.
+Assert-That ((Get-SourceLookback -LookbackHours 24 -LastHours 30 -LastRecords 5000000) -eq 6) 'a source of 4 million records a day reads back 6 h, not 24'
+Assert-That ((Get-SourceLookback -LookbackHours 24 -LastHours 24 -LastRecords 999999) -eq 24) 'just under a million a day keeps 24 h'
+Assert-That ((Get-SourceLookback -LookbackHours 24 -LastHours 24 -LastRecords 1000000) -eq 6) 'a million a day is busy'
+Assert-That ((Get-SourceLookback -LookbackHours 24 -LastHours $null -LastRecords $null) -eq 24) 'a source never loaded keeps the full lookback'
+Assert-That ((Get-SourceLookback -LookbackHours 4 -LastHours 24 -LastRecords 9000000) -eq 4) 'a lookback already shorter than the busy one is kept'
+Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyRecordsPerDay 0 -LastHours 24 -LastRecords 9000000) -eq 24) 'BusyRecordsPerDay 0 turns it off'
+Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyLookbackHours 12 -LastHours 24 -LastRecords 9000000) -eq 12) 'BusyLookbackHours sets how far a busy source reads back'
+
 
 $st = [pscustomobject]@{ HoursLoaded = 30; HoursTotal = 120; QueriesInFlight = 2; OldestSearchSubmittedUtc = $nowUtc.AddMinutes(-42); CursorUtc = $nowUtc.AddHours(-10); RangeStartUtc = $nowUtc.AddHours(-40)
          RowsExpected = 900000; RowsWritten = 300000; SearchesDone = 3; ReadyToDownload = 1; Downloading = 2; DownloadStreams = 8; SubmissionsLast24h = 14; PageThrottles = 0; SubmitThrottles = 0

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.5 - 2026-12-19
+
+A busy source re-reads 6 hours for late records at each run, not 24.
+
+**Install over 1.1.4:** copy the files; nothing else (no database or site change, the site's version number aside). **Over 1.1.2 or 1.1.3:** as for 1.1.4: stop the load, run `Install-AuditSearch.ps1`, rebuild and reinstall the site. The upgrade guide has the steps.
+
+### Changed
+
+- **A busy source reads back 6 hours, not 24.** Every load re-reads the hours before where its data ends, for records Purview delivers late (`LookbackHours`, 24). A source whose last load averaged 1 million records a day or more now re-reads `BusyLookbackHours` (6) instead, when that is shorter, and the load's log says so. At 4 million records a day and a run every 6 hours, 24 hours re-read made each run read 30 hours: 20 million records a day to keep 4 million. 6 hours reads 8 million. Set with `tools/Install-AuditSearchJobServer.ps1 -BusyLookbackHours` and `-BusyRecordsPerDay` (0 turns it off), stored in `audit.PipelineSetting`. A source never loaded, or quieter, keeps `LookbackHours`.
+- **Tests:** seven lookback tests (busy, just under, never loaded, a shorter lookback kept, turned off, set).
+
+### Known limits
+
+- **A record Purview delivers more than 6 hours late is missed for a busy source.** Microsoft says most records arrive within a few hours but some take up to a day. Where every late record matters more than the load's time, set `BusyLookbackHours` to 24.
+- **The 1.1.4 known limits still stand.**
+
 ## 1.1.4 - 2026-12-19
 
 Faster first loads, a log that says what the load is doing every 15 seconds, searches and Health that no longer wait for a load, and exports that run in the background. Then the fixes from an adversarial review of the change.

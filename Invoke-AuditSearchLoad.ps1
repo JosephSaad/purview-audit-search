@@ -362,6 +362,30 @@ function Resolve-LoadRange {
     return [pscustomobject]@{ Start = $start; End = $end }
 }
 
+function Get-SourceLookback {
+    <#
+        The hours a source's next load reads back, for records Purview delivers late. A busy source, whose last
+        load averaged BusyRecordsPerDay or more, reads back BusyLookbackHours instead of LookbackHours, when that
+        is shorter: re-reading 24 hours of a source of millions of records a day, at every run, read five days of
+        records a day to keep one. A source never loaded, or quiet, keeps LookbackHours. Pure, for the tests.
+    #>
+    param([int] $LookbackHours = 24, [int] $BusyLookbackHours = 6, [long] $BusyRecordsPerDay = 1000000,
+          [Nullable[double]] $LastHours, [Nullable[long]] $LastRecords)
+    if ($null -eq $LastHours -or $LastHours -le 0 -or $null -eq $LastRecords -or $BusyRecordsPerDay -le 0) { return $LookbackHours }
+    $perDay = [double] $LastRecords / [double] $LastHours * 24
+    if ($perDay -ge $BusyRecordsPerDay -and $BusyLookbackHours -lt $LookbackHours) { return $BusyLookbackHours }
+    return $LookbackHours
+}
+
+function Get-BusySetting {
+    <# BusyLookbackHours (0 to 168, default 6) and BusyRecordsPerDay (0 turns it off, default 1,000,000) from audit.PipelineSetting. #>
+    $h = Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'BusyLookbackHours', 6)"
+    $r = Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'BusyRecordsPerDay', 1000000)"
+    $hours = if ($null -eq $h -or $h -is [DBNull] -or [int] $h -lt 0 -or [int] $h -gt 168) { 6 } else { [int] $h }
+    $records = if ($null -eq $r -or $r -is [DBNull] -or [long] $r -lt 0) { 1000000 } else { [long] $r }
+    return [pscustomobject]@{ Hours = $hours; RecordsPerDay = $records }
+}
+
 function Get-FirstLoadSetting {
     <# FirstLoadDays from audit.PipelineSetting: 1 to 180, else 0 (a first load starts at the retention boundary). #>
     $d = Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'FirstLoadDays', 0)"
@@ -742,7 +766,13 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     }
     $chunk = Get-LoadSpan -LastHours $lastHours -LastRecords $lastRecords -TargetRecords $TargetRecordsPerLoad
     $firstDays = Get-FirstLoadSetting
-    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $LookbackHours -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays
+    $busy = Get-BusySetting
+    $back = Get-SourceLookback -LookbackHours $LookbackHours -BusyLookbackHours $busy.Hours -BusyRecordsPerDay $busy.RecordsPerDay -LastHours $lastHours -LastRecords $lastRecords
+    if ($back -ne $LookbackHours) {
+        Write-Log ('{0}: a busy source (~{1:N0} records a day in its last load): reads back {2} h for late records, not {3} h (BusyLookbackHours).' -f
+                   $SourceRow.SourceKey, ([double] $lastRecords / $lastHours * 24), $back, $LookbackHours)
+    }
+    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays
     if (-not $range) {
         Write-Log ('{0}: nothing more to load, the data reaches {1:yyyy-MM-dd HH:mm}Z.' -f $SourceRow.SourceKey, $base)
         return $null
