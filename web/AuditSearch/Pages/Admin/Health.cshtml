@@ -10,6 +10,10 @@
 @if (Model.Pending is { } p)
 {
     <p class="notice">Load @p.LoadId (@p.SourceKey) is in progress or waiting to resume: @T(p.RangeStartUtc) to @T(p.RangeEndUtc), started @T(p.StartedUtc)@(p.DownloadedUtc is null ? "" : ", downloaded, waiting to merge"). The next run finishes it before any other source loads.</p>
+    @if (p.DownloadedUtc is not null && p.MergeStartedUtc is { } ms && p.MergeStep is { } step)
+    {
+        <p>Merging into the record table since @T(ms): <strong>@step</strong>@(p.MergeStepUtc is { } su ? $" (reached {T(su)})" : ""). Each step gives its counts when it ends; one over millions of records takes minutes. Reload the page to update it.</p>
+    }
     @if (Model.Progress is { Windows: > 0 } g)
     {
         <p>Progress: <strong>@g.Covered.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)</strong> of the range loaded.

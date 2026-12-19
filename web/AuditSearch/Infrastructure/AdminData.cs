@@ -35,7 +35,8 @@ public sealed record LogRow(long LogId, DateTime AtUtc, string UserName, string 
 public sealed record SavedSearchRow(int SavedSearchId, string Name, string Query, DateTime CreatedUtc);
 public sealed record OperationHeld(string SourceKey, string Operation, long Records, DateTime FirstDay, DateTime LastDay);
 public sealed record FilterAdminRow(int FilterId, string SourceKey, string Category, string Label, string Element, string Match, int SortOrder, bool Confirmed, bool Edited, bool Hidden);
-public sealed record PendingLoad(int LoadId, string SourceKey, DateTime RangeStartUtc, DateTime RangeEndUtc, DateTime StartedUtc, DateTime? DownloadedUtc);
+public sealed record PendingLoad(int LoadId, string SourceKey, DateTime RangeStartUtc, DateTime RangeEndUtc, DateTime StartedUtc, DateTime? DownloadedUtc,
+    DateTime? MergeStartedUtc = null, string? MergeStep = null, DateTime? MergeStepUtc = null);
 
 /// <summary>
 /// The load in progress, from its windows: how many searches Purview is still running and since when, what the
@@ -151,7 +152,7 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         """);
 
     public Task<PendingLoad?> PendingLoadAsync() =>
-        Single<PendingLoad>("SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, StartedUtc, DownloadedUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId", null);
+        Single<PendingLoad>("SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, StartedUtc, DownloadedUtc, MergeStartedUtc, MergeStep, MergeStepUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId", null);
 
     public Task<LoadProgress?> LoadProgressAsync(DateTime rangeStartUtc, DateTime rangeEndUtc) => Single<LoadProgress>("""
         SELECT COUNT(CASE WHEN Status <> 'Split' THEN 1 END) AS Windows,

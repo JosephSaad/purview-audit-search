@@ -204,6 +204,11 @@ GO
 IF COL_LENGTH(N'audit.Load', N'Lanes') IS NULL
     ALTER TABLE audit.Load ADD Lanes NVARCHAR(4000) NULL;
 GO
+/* The merge's step as the loader last heard it, for Admin > Health: written by the loader on a connection of its
+   own, as the merge's own writes are not seen until it commits. */
+IF COL_LENGTH(N'audit.Load', N'MergeStartedUtc') IS NULL
+    ALTER TABLE audit.Load ADD MergeStartedUtc DATETIME2(0) NULL, MergeStep NVARCHAR(400) NULL, MergeStepUtc DATETIME2(0) NULL;
+GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.Load') AND name = N'IX_Load_Source')
     CREATE INDEX IX_Load_Source ON audit.Load (SourceKey, RangeEndUtc) INCLUDE (MergedUtc);
 GO

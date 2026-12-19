@@ -81,6 +81,22 @@ BEGIN
     /* Whole days past retention leave the daily counts. */
     DELETE FROM audit.OperationDaily WHERE Day < CAST(@cutoff AS DATE);
 
+    /* The day the boundary falls in keeps only its records after the boundary: counted again from the records, as
+       the merge's counts include the hours just deleted. Without it Admin > Health kept counting a day of records
+       that were gone (a first load at the retention line showed records held and none to search). One day of
+       records, read from the columnstore; it also mends counts left wrong by an earlier purge. */
+    DECLARE @day DATE = CAST(@cutoff AS DATE);
+    DECLARE @dayEnd DATETIME2(0) = DATEADD(DAY, 1, CAST(@day AS DATETIME2(0)));
+    BEGIN TRANSACTION;
+        DELETE FROM audit.OperationDaily WHERE Day = @day;
+        INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records)
+        SELECT @day, SourceKey, ISNULL(Operation, ''), COUNT_BIG(*)
+        FROM audit.AuditRecord
+        WHERE CreatedUtc >= @cutoff AND CreatedUtc < @dayEnd
+        GROUP BY SourceKey, ISNULL(Operation, '')
+        OPTION (RECOMPILE);
+    COMMIT;
+
     DELETE x FROM audit.LoadExclusion AS x
     JOIN audit.Load AS l ON l.LoadId = x.LoadId
     WHERE l.MergedUtc < DATEADD(DAY, -90, SYSUTCDATETIME());

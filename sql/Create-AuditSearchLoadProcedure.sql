@@ -55,11 +55,25 @@ BEGIN
     WHERE MergedUtc IS NULL
     ORDER BY LoadId;
     IF @preSource IS NOT NULL
+    BEGIN
+        /* Each step says so as it starts (WITH NOWAIT: the loader shows it at once). This one reads every downloaded
+           record's fields and takes minutes on millions of them. */
+        DECLARE @staging BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.LoadStage') AND p.index_id IN (0, 1));
+        SET @step = CONCAT(N'Merge step 1 of 5: looking for new fields in ', FORMAT(ISNULL(@staging, 0), 'N0'), N' downloaded record(s).');
+        RAISERROR(@step, 0, 1) WITH NOWAIT;
         EXEC audit.usp_DiscoverShredField @SourceKey = @preSource, @LoadId = @preLoad;
+    END;
 
     BEGIN TRANSACTION;
+    /* Another merge holding the lock (a run started by hand beside the scheduled one) is waited for, and said. */
     EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
-                                   @LockOwner = N'Transaction', @LockTimeout = -1;
+                                   @LockOwner = N'Transaction', @LockTimeout = 0;
+    IF @lock < 0
+    BEGIN
+        RAISERROR(N'Merge waiting: another merge holds the lock on the record table; this one starts when it ends.', 0, 1) WITH NOWAIT;
+        EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
+                                       @LockOwner = N'Transaction', @LockTimeout = -1;
+    END;
     IF @lock < 0
     BEGIN
         ROLLBACK TRANSACTION;
@@ -125,10 +139,8 @@ BEGIN
     END;
 
     /* ---- 2. The load's records: final attempt, one per RecordId ----------- */
-    /* Each step says so as it starts (WITH NOWAIT: the loader shows it at once), so a merge of millions of records
-       shows where it is, not one silent statement. */
     DECLARE @inStage BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.LoadStage') AND p.index_id IN (0, 1));
-    SET @step = CONCAT(N'Merge step 1 of 4: reading the fields of ', FORMAT(ISNULL(@inStage, 0), 'N0'), N' downloaded record(s), one per RecordId.');
+    SET @step = CONCAT(N'Merge step 2 of 5: reading the fields of ', FORMAT(ISNULL(@inStage, 0), 'N0'), N' downloaded record(s), one per RecordId.');
     RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     DROP TABLE IF EXISTS #cand;
@@ -227,7 +239,7 @@ BEGIN
 
     DECLARE @excluded BIGINT = ISNULL((SELECT SUM(Records) FROM #out), 0);
 
-    SET @step = CONCAT(N'Merge step 2 of 4: ', FORMAT(@staged, 'N0'), N' record(s) read; ', FORMAT(@excluded + @expired, 'N0'),
+    SET @step = CONCAT(N'Merge step 3 of 5: ', FORMAT(@staged, 'N0'), N' record(s) read; ', FORMAT(@excluded + @expired, 'N0'),
                        N' left out. Checking which are already held (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
     RAISERROR(@step, 0, 1) WITH NOWAIT;
 
@@ -239,7 +251,7 @@ BEGIN
     DECLARE @already BIGINT = @@ROWCOUNT;
     DECLARE @added BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
 
-    SET @step = CONCAT(N'Merge step 3 of 4: adding ', FORMAT(@added, 'N0'), N' new record(s) (', FORMAT(@already, 'N0'),
+    SET @step = CONCAT(N'Merge step 4 of 5: adding ', FORMAT(@added, 'N0'), N' new record(s) (', FORMAT(@already, 'N0'),
                        N' already held; ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
     RAISERROR(@step, 0, 1) WITH NOWAIT;
 
@@ -253,7 +265,7 @@ BEGIN
            c.AuditDataGz, @loadId
     FROM #cand AS c;
 
-    SET @step = CONCAT(N'Merge step 4 of 4: making every field of the new records searchable (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
+    SET @step = CONCAT(N'Merge step 5 of 5: making every field of the new records searchable (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
     RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     /* The same records, every element a column. In this transaction: a record and its shredded row arrive together. */

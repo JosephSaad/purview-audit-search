@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.7 - 2026-12-19
+
+Health no longer counts records that retention has already removed, and a merge says what it is doing while it runs.
+
+**Install over 1.1.2 to 1.1.6:** the upgrade guide has the steps. Run the database installer: it adds three columns to `audit.Load` and the new procedures. The next purge mends the counts already wrong.
+
+### Fixed
+
+- **Records held counted records already gone.** The daily counts behind Admin > Health's "Records held" were cleared a whole day at a time, so the day the retention boundary falls in kept the counts of the hours just deleted. A first load that ends near the boundary showed, for example, 1,491,287 records held, and "never" as the oldest and newest, as none was left to search. The purge now counts that day again from the records it still holds, and Health counts no day before the boundary, and nothing for a source with no record left.
+
+### Changed
+
+- **The merge says what it is doing.** Its first step, which reads every downloaded record for new fields and takes minutes on millions of them, printed nothing, so the merge's line said "at: starting" throughout. The merge now has 5 numbered steps, each announced as it starts, and says when it waits for another merge to finish. Its line comes every 15 seconds, not 30, with the step, what it does, and how long it has been on it: `Merge running for 3m10s | step 1 of 5 (looking for new fields in 1,599,850 downloaded record(s)) for 2m40s`. Admin > Health shows the same step while a merge runs. A step still gives its counts only when it ends: SQL Server reports no progress inside one statement.
+- **Tests:** the SQL integration test checks that the purge recounts the boundary day and that Health's count leaves out days past retention; the engine tests check the merge's line.
+
+### Known limits
+
+- **The merge step on Health has not been seen during a real merge.** The loader writing it and the page's query reading it were checked on a test database; the page itself was checked only without a merge running.
+- **The 1.1.5 known limits still stand.**
+
 ## 1.1.6 - 2026-12-19
 
 The job server installer no longer says the scheduled task is registered when it is not.
