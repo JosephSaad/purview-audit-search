@@ -68,8 +68,9 @@ param(
     [ValidateRange(1, 200)]        [int]    $MaxSubmissionsPer24h   = 100,
     [ValidateRange(30, 1440)]      [int]    $QueryTimeoutMinutes    = 240,
     # Records one audit search is sized for. Each search downloads on one stream, so smaller searches download side by
-    # side, but each is one of the day's searches: 500,000 is a source of 4 million records in 8 searches, on 8 streams.
-    [ValidateRange(10000, 5000000)][long]   $TargetRecordsPerWindow = 500000,
+    # side, but each is one of the day's searches, and the day's searches are what a big first load waits for:
+    # 1,000,000 is a source of 4 million records in 4 searches. The pipeline passes its RecordsPerSearch setting.
+    [ValidateRange(10000, 5000000)][long]   $TargetRecordsPerWindow = 1000000,
     # A load is one merge. Past this many records a long range is loaded as several loads, oldest first, each
     # sized from what the source's last load held: a 180-day first load of a busy source is never one transaction.
     [ValidateRange(100000, 100000000)][long] $TargetRecordsPerLoad  = 5000000,
@@ -289,7 +290,7 @@ function Get-LoadLane {
         filters by service) is never split: Purview has no "every type but these" filter, so a type left off the
         list would go unsearched.
     #>
-    param([string[]] $RecordTypes, [Nullable[double]] $ExpectedRecords, [long] $TargetRecords = 500000, [string] $Mode = 'Auto',
+    param([string[]] $RecordTypes, [Nullable[double]] $ExpectedRecords, [long] $TargetRecords = 1000000, [string] $Mode = 'Auto',
           [double] $SpanHours = 0, [double] $MaxWindowHours = 168, [int] $Budget = 100)
     $types = @($RecordTypes | Where-Object { $_ } | Select-Object -Unique)
     if ($Mode -eq 'Off' -or $types.Count -lt 2) { return ,[string[]] @() }
@@ -309,7 +310,7 @@ function Get-FirstWindowSpan {
         has to be split and asked again. A source with no history, or an empty last load, takes Default.
         Pure, for the tests.
     #>
-    param([Nullable[double]] $LastHours, [Nullable[long]] $LastRecords, [long] $TargetRecords = 500000, [double] $Default = 2)
+    param([Nullable[double]] $LastHours, [Nullable[long]] $LastRecords, [long] $TargetRecords = 1000000, [double] $Default = 2)
     if ($null -eq $LastHours -or $LastHours -le 0 -or $null -eq $LastRecords -or $LastRecords -le 0) { return $Default }
     $hours = [Math]::Max([double] 0.25, [Math]::Min([double] 168, [double] $TargetRecords / ([double] $LastRecords / [double] $LastHours)))
     if ($hours -ge 1) { return [Math]::Floor($hours) }

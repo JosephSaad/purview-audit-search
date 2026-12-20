@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.11 - 2026-12-20
+
+An audit search is sized to hold a million records, twice what it held: the same load takes about half the searches.
+
+Microsoft allows a tenant about 200 audit searches in any 24 hours, and on a tenant of millions of records a day that allowance, not the server, is what a first load waits for. A search was sized for 500,000 records, so a million records took two searches where Microsoft's limit of a million a search allows one.
+
+**Install over 1.1.2 to 1.1.10:** the upgrade guide has the steps. Stop the load, run the database installer, copy the site. Nothing has to be set: the new size is the default.
+
+### Changed
+
+- **A search is sized for 1,000,000 records** (500,000 before). A source of 4 million records a day is loaded in about 4 searches a day in place of 8. The first search of a load, the windows after it and the choice to search each record type on its own all follow the same figure.
+- **`RecordsPerSearch`** in `audit.PipelineSetting` sets it (10,000 to 5,000,000; 1,000,000 when the row is not there), read at the start of each run. `tools\Install-AuditSearchJobServer.ps1 -RecordsPerSearch` writes it. A load run by hand takes `-TargetRecordsPerWindow`, whose default is the same.
+
+### Fixed
+
+- **A search that found a million records and downloaded them is kept.** When Microsoft's answer did not say whether a search was over its record limit, a download of 980,000 records or more was thrown away and its hours searched again as two halves: three searches and two downloads for records already in hand. Now the download is held against the count the search itself reported, and is searched again only when it came back short of it (under 85%), or when the search reported no count at all.
+
+### Known limits
+
+- **Not measured on a live tenant.** The sizing was tested with the mock of the audit API and by the loader's own rules; how often a real search planned for a million comes back over Microsoft's limit is not known. A search over the limit is searched again as two halves, which costs three searches for its hours, so a source whose volume swings a lot from hour to hour can gain less than half, and in the worst case nothing. The log says "split" each time: where it does so often, set `RecordsPerSearch` to 500000, which is what it was.
+- **Fewer, larger downloads.** Each search downloads on one stream. With half as many searches, fewer run side by side at the start and the end of a load, and a search that has to be run again costs a larger download.
+- **A search that Microsoft cuts off without saying so and whose count is wrong by less than 15% is taken as whole.** The count is Microsoft's own and approximate; the warning "records reported, ... downloaded" in the log still names any gap.
+- **A load left unfinished by an earlier version** keeps the searches it already planned at their old size; only the ones planned from now on are larger.
+
 ## 1.1.10 - 2026-12-20
 
 A merge stopped by a deadlock is run again by the load on one core, in place of failing the run.
