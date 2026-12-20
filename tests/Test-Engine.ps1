@@ -320,6 +320,8 @@ Assert-That ($w -eq '412,000 of 1,029,024 record(s) written so far') "while reco
 $w = Format-MergeWritten -Step 'Merge step 5 of 5: making every field of the new records searchable (102 s so far).' -Before @{ Records = 100; Fields = 100; Lists = 7 } -Now @{ Records = 1029124; Fields = 250100; Lists = 3007 } -Adding 1029024
 Assert-That ($w -eq '3,000 list row(s), then 250,000 of 1,029,024 record(s) made searchable so far') "and counts the field rows of the last step ($w)"
 Assert-That ($null -eq (Format-MergeWritten -Step 'Merge step 5 of 5: x' -Before $null -Now $null)) 'with no counts to read it says nothing'
+$sourceReads = @(Select-String -Path (Join-Path $root 'Invoke-AuditSearchLoad.ps1') -Pattern 'SELECT SourceKey, .* FROM audit\.Source\b')
+Assert-That ($sourceReads.Count -ge 2 -and @($sourceReads | Where-Object { $_.Line -notmatch 'SkipToUtc' }).Count -eq 0) 'every read of the sources by the loader reads where a source skips to (a run with a load left unfinished failed without it)'
 $hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(400)) -InStep ([timespan]::FromSeconds(200)) -Step 'Merge step 5 of 5: making every field of the new records searchable (210 s so far).' -Written $w
 Assert-That ($hb -like '*| step 5 of 5 *| 3,000 list row(s), then 250,000 of 1,029,024 record(s) made searchable so far' -and $hb -notlike '*prints its counts*') "the counts take the place of the heartbeat's last part ($hb)"
 Assert-That ((Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(30)) -InStep ([timespan]::FromSeconds(10)) -Step 'Merge waiting: another merge holds the lock') -like '*| waiting for another merge for 0m10s*') 'and says when it waits for another merge'

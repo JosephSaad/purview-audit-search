@@ -1075,7 +1075,7 @@ GROUP BY RecordType ORDER BY N DESC;
 
 function Invoke-Run {
     $sources = Get-EnabledSource
-    $allRows = @((Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled FROM audit.Source').Rows)
+    $allRows = @((Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled, SkipToUtc FROM audit.Source').Rows)
     $failed = [System.Collections.Generic.List[string]]::new()
     # One "now" for the whole run: a source is done when it reaches this hour, however long the run takes.
     $runStart = [datetime]::UtcNow

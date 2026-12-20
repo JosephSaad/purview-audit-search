@@ -48,6 +48,75 @@ BEGIN
         RETURN;
     END;
 
+    /* Where the records are split by day (audit.usp_PartitionByDay): the days wholly past retention are emptied
+       at once, the record table first and then each field table, and their partitions folded away. It needs each
+       table to itself for a moment; if a search holds one for a minute, or an index someone added is not split
+       by day, the rows are deleted in batches below, as in a database not split. */
+    DECLARE @dayStart DATETIME2(7) = CAST(CAST(@cutoff AS DATE) AS DATETIME2(7)), @k INT, @emptied BIGINT = 0, @sqlp NVARCHAR(MAX), @tname NVARCHAR(300);
+    IF EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+               WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay')
+    BEGIN
+        BEGIN TRY
+            DECLARE @ahead DATETIME2(7) = DATEADD(DAY, 7, SYSUTCDATETIME());
+            EXEC audit.usp_EnsureDayPartition @FromUtc = @dayStart, @ToUtc = @ahead;     -- every day from the boundary to a week ahead
+            /* Partitions 1 to @k hold only days before the boundary's day. Asked in its own batch: the function is
+               not there in a database not split. */
+            EXEC sys.sp_executesql N'SELECT @k = $PARTITION.pfAuditDay(@d) - 1;', N'@d DATETIME2(7), @k INT OUTPUT', @dayStart, @k OUTPUT;
+            IF @k >= 1
+            BEGIN
+                SET LOCK_TIMEOUT 60000;
+                DECLARE dayTables CURSOR LOCAL FAST_FORWARD FOR
+                    SELECT QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name)
+                    FROM sys.tables AS t
+                    JOIN sys.indexes AS i ON i.object_id = t.object_id AND i.index_id = 1
+                    JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+                    WHERE d.name = N'psAuditDay' AND (t.schema_id = SCHEMA_ID(N'shred') OR t.object_id = OBJECT_ID(N'audit.AuditRecord'))
+                      AND EXISTS (SELECT 1 FROM sys.partitions AS p WHERE p.object_id = t.object_id AND p.index_id = 1 AND p.partition_number <= @k AND p.rows > 0)
+                    ORDER BY CASE WHEN t.object_id = OBJECT_ID(N'audit.AuditRecord') THEN 0 ELSE 1 END, t.name;
+                OPEN dayTables;
+                FETCH NEXT FROM dayTables INTO @tname;
+                WHILE @@FETCH_STATUS = 0
+                BEGIN
+                    IF @tname = N'[audit].[AuditRecord]'
+                        SET @emptied = ISNULL((SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1 AND p.partition_number <= @k), 0);
+                    SET @sqlp = N'TRUNCATE TABLE ' + @tname + N' WITH (PARTITIONS (1 TO ' + CAST(@k AS NVARCHAR(10)) + N'));';
+                    EXEC sys.sp_executesql @sqlp;
+                    IF @tname = N'[audit].[AuditRecord]'
+                    BEGIN
+                        SET @deleted += @emptied;
+                        UPDATE audit.PurgeRun SET RecordsDeleted = @deleted WHERE PurgeId = @purgeId;
+                    END;
+                    FETCH NEXT FROM dayTables INTO @tname;
+                END;
+                CLOSE dayTables;
+                DEALLOCATE dayTables;
+
+                /* The emptied days' partitions, folded into the first: the count of partitions stays near the retention. */
+                DECLARE @v DATETIME2(7);
+                WHILE 1 = 1
+                BEGIN
+                    SET @v = (SELECT MIN(CAST(v.value AS DATETIME2(7))) FROM sys.partition_range_values AS v
+                              JOIN sys.partition_functions AS f ON f.function_id = v.function_id WHERE f.name = N'pfAuditDay');
+                    IF @v IS NULL OR @v >= @dayStart BREAK;
+                    ALTER PARTITION FUNCTION pfAuditDay() MERGE RANGE (@v);
+                END;
+                SET LOCK_TIMEOUT -1;
+                IF @emptied > 0
+                BEGIN
+                    SET @msg = CONCAT(N'Whole days past retention emptied at once: ', FORMAT(@emptied, 'N0'), N' record(s).');
+                    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+                END;
+            END;
+        END TRY
+        BEGIN CATCH
+            SET LOCK_TIMEOUT -1;
+            IF CURSOR_STATUS('local', 'dayTables') >= 0 CLOSE dayTables;
+            IF CURSOR_STATUS('local', 'dayTables') >= -1 DEALLOCATE dayTables;
+            SET @msg = LEFT(CONCAT(N'The days past retention could not be emptied at once, so their rows are deleted in batches: ', ERROR_MESSAGE()), 400);
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END CATCH;
+    END;
+
     WHILE @n > 0
     BEGIN
         DELETE TOP (@BatchRows) FROM audit.AuditRecord WHERE CreatedUtc < @cutoff OPTION (RECOMPILE);

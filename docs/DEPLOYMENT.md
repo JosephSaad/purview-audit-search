@@ -93,6 +93,9 @@ and `ReportingTimeZone` (UTC), makes the load's account owner of the data and ad
 - The server is kept at MAXDOP 1: add `-DatabaseMaxDop 8` (or the cores you can give it). It sets this database's
   own MAXDOP, so merges and searches use several cores while every other database stays at the server's setting.
   The installer prints how many cores a query in the database may use.
+- The database takes in millions of records a day: `-PartitionByDay` splits the record table and the field tables
+  by day, once, so the purge empties whole days at once in place of deleting their rows. Run it with the load
+  stopped; it rebuilds every index and cannot be undone. Not needed for a small tenant.
 - A DBA creates the logins: add `-SkipLogins`.
 - SQL Server uses its own self-signed certificate: add `-TrustServerCertificate` here and in the next two steps.
 

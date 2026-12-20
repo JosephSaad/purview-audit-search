@@ -413,6 +413,46 @@ UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE Filter = N'rounds';
         }
     }
     Check ($extracted -eq 6 -and $differ -eq 0) "the engine reads six of the ten sample records and leaves four to SQL Server; every value it reads is the function's ($differ differing)"
+    # ---- Records split by day (-PartitionByDay) ----
+    $sumSql = "SELECT CONCAT((SELECT COUNT(*) FROM audit.AuditRecord), '/', (SELECT CHECKSUM_AGG(CHECKSUM(RecordId, CreatedUtc)) FROM audit.AuditRecord), '/', (SELECT SUM(p.rows) FROM sys.partitions AS p JOIN sys.tables AS t ON t.object_id = p.object_id WHERE t.schema_id = SCHEMA_ID('shred') AND p.index_id = 1))"
+    $offSql = "SELECT COUNT(*) FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id JOIN sys.tables AS t ON t.object_id = i.object_id WHERE (t.schema_id = SCHEMA_ID('shred') OR t.object_id = OBJECT_ID('audit.AuditRecord')) AND d.name <> 'psAuditDay'"
+    Invoke-TestSql -Sql 'EXEC audit.usp_EnsureDayPartition; EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.partition_functions WHERE name = 'pfAuditDay'") -eq 0) 'a database not asked to split by day is not: the merge and the purge make no partition'
+    $sumBefore = [string] (Invoke-TestSql -Scalar -Sql $sumSql)
+    & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -PartitionByDay
+    Check ([int] (Invoke-TestSql -Scalar -Sql $offSql) -eq 0) '-PartitionByDay puts every index of the record table and every field table on the day scheme'
+    Check ([string] (Invoke-TestSql -Scalar -Sql $sumSql) -eq $sumBefore) "the split keeps every record and every field row ($sumBefore)"
+    & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -PartitionByDay
+    Check ([int] (Invoke-TestSql -Scalar -Sql $offSql) -eq 0 -and [string] (Invoke-TestSql -Scalar -Sql $sumSql) -eq $sumBefore) 'asking again changes nothing'
+
+    $t6 = $t0.AddHours(-12)
+    Add-TestLoad -Start $t6 -End $t6.AddHours(1) -Records @(
+        @{ Id = 'pd1'; Operation = 'FileAccessed'; User = 'kim@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"kim@contoso.com`",`"SourceFileName`":`"Day.docx`"}" })
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
+    Add-TestLoad -Start $t6 -End $t6.AddHours(1) -Records @(
+        @{ Id = 'pd1'; Operation = 'FileAccessed'; User = 'kim@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"kim@contoso.com`",`"SourceFileName`":`"Day.docx`"}" }
+        @{ Id = 'pd2'; Operation = 'FileAccessed'; User = 'lee@contoso.com'; Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"lee@contoso.com`",`"SplitByDayField`":`"yes`"}" })
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId IN ('pd1', 'pd2')") -eq 2) 'split by day, a merge adds new records and a record delivered again is stored once'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint AS v WHERE v.RecordId = 'pd2' AND v.SplitByDayField = 'yes'") -eq 1 -and [int] (Invoke-TestSql -Scalar -Sql $offSql) -eq 0) 'its new field is searchable, and nothing made by the merge is off the day scheme'
+
+    # Records 200 and 199 days old, in days of their own, past the 180-day retention: the purge empties those days.
+    Invoke-TestSql -Sql @'
+DECLARE @old DATETIME2(7) = DATEADD(DAY, -200, SYSUTCDATETIME()), @old2 DATETIME2(7) = DATEADD(DAY, -199, SYSUTCDATETIME()), @old3 DATETIME2(7) = DATEADD(DAY, -198, SYSUTCDATETIME());
+EXEC audit.usp_EnsureDayPartition @FromUtc = @old, @ToUtc = @old3;
+INSERT INTO audit.AuditRecord (CreatedUtc, RecordId, SourceKey, RecordType, Operation, AuditDataGz, LoadId)
+SELECT x.T, x.Id, SourceKey, RecordType, Operation, AuditDataGz, LoadId FROM audit.AuditRecord CROSS JOIN (VALUES (@old, 'old1'), (@old2, 'old2')) AS x (T, Id) WHERE RecordId = 'pd1';
+INSERT INTO shred.SharePoint (CreatedUtc, RecordId) VALUES (@old, 'old1'), (@old2, 'old2');
+'@ | Out-Null
+    $stay = [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord WHERE CreatedUtc >= audit.RetentionCutoffUtc()')
+    $partsBefore = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.partitions WHERE object_id = OBJECT_ID('audit.AuditRecord') AND index_id = 1")
+    $purged = @(Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;')[0]
+    Check ([long] $purged.RecordsDeleted -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $stay -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId IN ('old1', 'old2')") -eq 0) 'split by day, the purge removes the days past retention, records and field rows, and nothing else'
+    $firstBoundary = [datetime] (Invoke-TestSql -Scalar -Sql "SELECT MIN(CAST(v.value AS DATETIME2(0))) FROM sys.partition_range_values AS v JOIN sys.partition_functions AS f ON f.function_id = v.function_id WHERE f.name = 'pfAuditDay'")
+    Check ($firstBoundary -eq [datetime] (Invoke-TestSql -Scalar -Sql 'SELECT CAST(CAST(audit.RetentionCutoffUtc() AS DATE) AS DATETIME2(0))')) 'and folds the emptied days'' partitions away: the first day kept is the boundary''s'
+    # A day whose partition already holds rows cannot be split off under a columnstore: said, not failed.
+    Invoke-TestSql -Sql "DECLARE @b DATETIME2(7) = (SELECT MAX(CAST(v.value AS DATETIME2(7))) FROM sys.partition_range_values AS v); DECLARE @late DATETIME2(7) = DATEADD(DAY, 3, @b); INSERT INTO audit.AuditRecord (CreatedUtc, RecordId, SourceKey, RecordType, Operation, AuditDataGz, LoadId) SELECT @late, 'far', SourceKey, RecordType, Operation, AuditDataGz, LoadId FROM audit.AuditRecord WHERE RecordId = 'pd1'; DECLARE @split DATETIME2(7) = DATEADD(DAY, 1, @b); EXEC audit.usp_EnsureDayPartition @FromUtc = @split, @ToUtc = @split; DELETE FROM audit.AuditRecord WHERE RecordId = 'far';" | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'far'") -eq 0) 'a day that cannot have a partition of its own (its partition holds rows) does not stop the merge or the purge'
 }
 finally {
     if (-not $Keep) {

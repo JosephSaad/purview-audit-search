@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.1.9 - 2026-12-19
+
+Fixes a fault in 1.1.8 that stopped every run that found a load left unfinished. And the record table can be split by day, so the purge empties whole days at once in place of deleting their rows. A choice, for a database that takes in millions of records a day; nothing changes for a database that does not ask for it.
+
+Measured here (8 cores, SQL Server 2025): a purge of 512,000 records and their 855,000 field rows, two days past retention, took 407 s by deleting rows and takes 1 s in a database split by day; both leave the same records, field rows and daily counts. Splitting a database of 94,000 records and 35 field tables took 80 s.
+
+**Install over 1.1.2 to 1.1.8:** the upgrade guide has the steps. Stop the load, run the database installer, copy the site. To split by day, add `-PartitionByDay` to the database installer's line, once.
+
+### Added
+
+- **`Install-AuditSearch.ps1 -PartitionByDay`.** Splits `audit.AuditRecord` and every field table by the day of the record (UTC), one partition a day (`audit.usp_PartitionByDay`). Every index is rebuilt once, online where the edition can. A run that is stopped carries on when run again. Field tables made later are created split.
+- **The purge empties whole days.** In a database split by day, the days wholly past retention are emptied at once (`TRUNCATE TABLE ... WITH (PARTITIONS)`), the record table and then each field table, and their partitions folded away. Only the hours of the boundary's own day are deleted row by row, as before. If the purge cannot have a table to itself within a minute, it says so and deletes the rows in batches.
+- **The merge makes the day partitions its load needs** before it starts, and the purge the one at the retention boundary (`audit.usp_EnsureDayPartition`).
+
+### Fixed
+
+- **A run with a load left unfinished failed in 1.1.8** with "The property 'SkipToUtc' cannot be found on this object", before doing any work: the check for a load to drop after `-StartDaysBack` read a list of sources that did not hold the column. Every run that found an unfinished load was stopped by it; one that found none was not. On a server on 1.1.8, installing 1.1.9's `Invoke-AuditSearchLoad.ps1` is the fix.
+
+### Changed
+
+- **In a database split by day, a record is its RecordId at its time.** The unique index on RecordId becomes (RecordId, CreatedUtc), and the merge's check for records already held looks for the same RecordId at the same time. docs/DECISIONS.md says why.
+
+### Known limits
+
+- **The split cannot be undone** by the product: there is no switch back.
+- **While the split runs, the search columnstore is gone**, so searches with a "contains" or a filter on a field fail until it is rebuilt at the end; the rest go on where the edition rebuilds online, and wait where it does not.
+- **A RecordId delivered again under another time would be stored twice** in a database split by day. Not seen in Purview's data.
+- **A day gets its partition before its records.** Every merge and purge makes the days up to a week ahead. SQL Server will not split a partition that holds rows under a columnstore, so a day that missed its turn (a database not loaded or purged for over a week, then records of an older day) stays in a wider partition: its records are stored and searched as any other, the log says so, and the purge deletes that partition's rows in place of emptying it.
+- **An index added by hand to the record table or a field table** and not split by day makes the purge fall back to deleting rows.
+- **Adding records is no faster.** The split speeds the purge only.
+- **Not tested:** the split on a table of millions of records (its time grows with the table: every index is rebuilt once), on an edition that cannot rebuild online, and beside searches in use. The purge's fall-back to deleting rows when it cannot have a table to itself was not run under a real lock.
+
 ## 1.1.8 - 2026-12-19
 
 A merge about 11 times faster on several cores, most of its work moved into the download, and two ways to catch up sooner: a source can skip ahead, and a database can use more cores than its server allows.

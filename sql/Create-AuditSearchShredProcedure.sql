@@ -464,7 +464,10 @@ BEGIN
                 RowPath    VARCHAR(200)  NOT NULL,   -- the item''s position in its list: 0, 1 ... and 0.1 for a list in a list' END + N'
                 CONSTRAINT ' + QUOTENAME(LEFT(N'PK_shred_' + @tname, 128)) + N' PRIMARY KEY CLUSTERED (CreatedUtc, RecordId'
                 + CASE WHEN @parentId IS NULL THEN N'' ELSE N', RowPath' END + N') WITH (DATA_COMPRESSION = PAGE)
-            );';
+            )'   /* where the records are split by day, so are their fields */
+            + CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+                                WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay')
+                   THEN N' ON psAuditDay (CreatedUtc)' ELSE N'' END + N';';
             EXEC sys.sp_executesql @sql;
         END;
 

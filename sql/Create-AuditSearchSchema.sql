@@ -545,3 +545,171 @@ IF OBJECT_ID(N'audit.PurgeRun', N'U') IS NULL
         RunBy          NVARCHAR(256)   NOT NULL CONSTRAINT DF_PurgeRun_By DEFAULT (SUSER_SNAME())
     );
 GO
+
+/*  Records by day (optional: Install-AuditSearch.ps1 -PartitionByDay).
+    ------------------------------------------------------------------------
+    The record table and the sources' field tables can be split by the day of the record (UTC), one partition a
+    day, so the purge empties whole days at once (TRUNCATE ... WITH (PARTITIONS)) in place of deleting their rows
+    in batches. For a database that takes in millions of records a day. Nothing here runs unless asked:
+
+      audit.usp_PartitionByDay        makes the split, once: every index of the record table and each field
+                                      table's key is rebuilt on the partition scheme. One way: there is no
+                                      procedure to undo it.
+      audit.usp_EnsureDayPartition    a partition for each day of a range; the merge calls it for its load, the
+                                      purge for the retention boundary. Does nothing in a database not split.
+
+    What changes for a database that is split: a record is its RecordId and its time. The unique index on
+    RecordId alone cannot stay (an index of a partitioned table that leaves out the day cannot be emptied by
+    partition), so it becomes (RecordId, CreatedUtc), and the merge takes a record as already held when the same
+    RecordId at the same CreatedUtc is there. Purview does not move a record's time, so this is the same test for
+    its records; a RecordId delivered again under another time would be stored twice. */
+CREATE OR ALTER PROCEDURE audit.usp_EnsureDayPartition
+    @FromUtc DATETIME2(7) = NULL,
+    @ToUtc   DATETIME2(7) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF NOT EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = N'pfAuditDay') RETURN;
+
+    /* No range given: the load waiting to be merged, a day before it and a week after. */
+    IF @FromUtc IS NULL OR @ToUtc IS NULL
+        SELECT TOP (1) @FromUtc = DATEADD(DAY, -1, RangeStartUtc), @ToUtc = DATEADD(DAY, 7, RangeEndUtc)
+        FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId;
+    IF @FromUtc IS NULL OR @ToUtc IS NULL RETURN;
+
+    DECLARE @d DATE = CAST(@FromUtc AS DATE), @last DATE = CAST(@ToUtc AS DATE), @b DATETIME2(7);
+    IF DATEDIFF(DAY, @d, @last) > 400 SET @d = DATEADD(DAY, -400, @last);
+    WHILE @d <= @last
+    BEGIN
+        SET @b = CAST(@d AS DATETIME2(7));
+        IF NOT EXISTS (SELECT 1 FROM sys.partition_range_values AS v
+                       JOIN sys.partition_functions AS f ON f.function_id = v.function_id
+                       WHERE f.name = N'pfAuditDay' AND CAST(v.value AS DATETIME2(7)) = @b)
+        BEGIN
+            /* A day is split off while its partition is empty: days are made ahead of their records (a week
+               ahead by every merge and purge). SQL Server refuses to split a partition that holds rows under a
+               columnstore; then the day stays in the wider partition, its records are stored and searched as
+               any other, and the purge deletes that partition's rows in place of emptying it. */
+            BEGIN TRY
+                ALTER PARTITION SCHEME psAuditDay NEXT USED [PRIMARY];
+                ALTER PARTITION FUNCTION pfAuditDay() SPLIT RANGE (@b);
+            END TRY
+            BEGIN CATCH
+                DECLARE @why NVARCHAR(400) = LEFT(CONCAT(N'No partition of its own for ', CONVERT(NVARCHAR(10), @d, 120), N' (its records are kept in a wider one): ', ERROR_MESSAGE()), 400);
+                RAISERROR(@why, 0, 1) WITH NOWAIT;
+            END CATCH;
+        END;
+        SET @d = DATEADD(DAY, 1, @d);
+    END;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE audit.usp_PartitionByDay
+    @Online BIT = NULL      -- NULL: online where the edition can (Enterprise, Developer, Azure SQL), so searches go on
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @msg NVARCHAR(600), @sql NVARCHAR(MAX), @t0 DATETIME2(7) = SYSUTCDATETIME();
+    DECLARE @canOnline BIT = CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS INT) IN (3, 5, 8) THEN 1 ELSE 0 END;
+    IF @Online IS NULL SET @Online = @canOnline;
+    IF @Online = 1 AND @canOnline = 0 SET @Online = 0;
+    DECLARE @with NVARCHAR(100) = N'DROP_EXISTING = ON, DATA_COMPRESSION = PAGE' + CASE WHEN @Online = 1 THEN N', ONLINE = ON' ELSE N'' END;
+    DECLARE @on NVARCHAR(60) = N' ON psAuditDay (CreatedUtc)';
+
+    IF NOT EXISTS (SELECT 1 FROM sys.partition_functions WHERE name = N'pfAuditDay')
+    BEGIN
+        DECLARE @first DATETIME2(7) = CAST(CAST(ISNULL((SELECT MIN(CreatedUtc) FROM audit.AuditRecord), audit.RetentionCutoffUtc()) AS DATE) AS DATETIME2(7));
+        SET @sql = N'CREATE PARTITION FUNCTION pfAuditDay (DATETIME2(7)) AS RANGE RIGHT FOR VALUES (''' + CONVERT(NVARCHAR(30), @first, 126) + N''');';
+        EXEC sys.sp_executesql @sql;
+    END;
+    IF NOT EXISTS (SELECT 1 FROM sys.partition_schemes WHERE name = N'psAuditDay')
+        CREATE PARTITION SCHEME psAuditDay AS PARTITION pfAuditDay ALL TO ([PRIMARY]);
+
+    /* A partition for every day there are records of, and a week ahead. While the tables are not yet on the
+       scheme this moves nothing. */
+    DECLARE @lo DATETIME2(7) = ISNULL((SELECT MIN(CreatedUtc) FROM audit.AuditRecord), audit.RetentionCutoffUtc()),
+            @hi DATETIME2(7) = DATEADD(DAY, 7, SYSUTCDATETIME());
+    IF @lo < audit.RetentionCutoffUtc() SET @lo = audit.RetentionCutoffUtc();
+    EXEC audit.usp_EnsureDayPartition @FromUtc = @lo, @ToUtc = @hi;
+
+    DECLARE @rows BIGINT = ISNULL((SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1), 0);
+    SET @msg = CONCAT(N'Splitting the records by day: ', FORMAT(@rows, 'N0'), N' record(s), ', CASE WHEN @Online = 1 THEN N'online (searches go on)' ELSE N'offline (searches wait; this edition cannot rebuild online)' END,
+                      N'. Each index is rebuilt once; a large table takes a while.');
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+
+    /* The record table: its key first, then each index, by name. One left as it was (a run stopped part-way) is
+       done by the next run. */
+    DECLARE @todo TABLE (N INT IDENTITY(1,1) PRIMARY KEY, Name SYSNAME NOT NULL, Sql NVARCHAR(MAX) NOT NULL);
+    INSERT INTO @todo (Name, Sql) VALUES
+        (N'PK_AuditRecord',           N'CREATE UNIQUE CLUSTERED INDEX PK_AuditRecord ON audit.AuditRecord (CreatedUtc, RecordId) WITH (' + @with + N')' + @on),
+        (N'UX_AuditRecord_RecordId',  N'CREATE UNIQUE INDEX UX_AuditRecord_RecordId ON audit.AuditRecord (RecordId, CreatedUtc) WITH (' + @with + N')' + @on),
+        (N'IX_AuditRecord_User',      N'CREATE INDEX IX_AuditRecord_User ON audit.AuditRecord (UserId, CreatedUtc) WITH (' + @with + N')' + @on),
+        (N'IX_AuditRecord_Operation', N'CREATE INDEX IX_AuditRecord_Operation ON audit.AuditRecord (Operation, CreatedUtc) INCLUDE (SourceKey) WITH (' + @with + N')' + @on),
+        (N'IX_AuditRecord_Source',    N'CREATE INDEX IX_AuditRecord_Source ON audit.AuditRecord (SourceKey, CreatedUtc) WITH (' + @with + N')' + @on),
+        (N'IX_AuditRecord_Item',      N'CREATE INDEX IX_AuditRecord_Item ON audit.AuditRecord (ItemName, CreatedUtc) WITH (' + @with + N')' + @on),
+        (N'IX_AuditRecord_ClientIp',  N'CREATE INDEX IX_AuditRecord_ClientIp ON audit.AuditRecord (ClientIp, CreatedUtc) WITH (' + @with + N')' + @on),
+        (N'CS_AuditRecord_Search',    N'CREATE NONCLUSTERED COLUMNSTORE INDEX CS_AuditRecord_Search ON audit.AuditRecord (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, UserType, UserId, ObjectId, ClientIp, ItemName, Location, ResultStatus, LoadId) WITH (DROP_EXISTING = ON'
+                                          + CASE WHEN @Online = 1 THEN N', ONLINE = ON' ELSE N'' END + N')' + @on);
+    DECLARE @n INT = 1, @name SYSNAME, @t DATETIME2(7);
+    DECLARE @cs NVARCHAR(MAX) = REPLACE(REPLACE((SELECT Sql FROM @todo WHERE Name = N'CS_AuditRecord_Search'), N'DROP_EXISTING = ON, ', N''), N' WITH (DROP_EXISTING = ON)', N'');
+
+    /* SQL Server will not move a table's key onto a partition scheme while a columnstore over it is not on it:
+       the search columnstore goes first and is built again last. Until then the searches that read it (a
+       "contains", a filter on a field) fail; the rest go on. */
+    IF EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+               WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND d.name <> N'psAuditDay')
+        DROP INDEX CS_AuditRecord_Search ON audit.AuditRecord;
+
+    WHILE @n <= (SELECT MAX(N) FROM @todo)
+    BEGIN
+        SELECT @name = Name, @sql = Sql FROM @todo WHERE N = @n;
+        IF @name = N'CS_AuditRecord_Search' AND NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = @name)
+        BEGIN
+            SET @t = SYSUTCDATETIME();
+            EXEC sys.sp_executesql @cs;
+            SET @msg = CONCAT(N'  ', @name, N' is by day (', DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s).');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END
+        ELSE IF EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+                   WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = @name AND d.name <> N'psAuditDay')
+        BEGIN
+            SET @t = SYSUTCDATETIME();
+            EXEC sys.sp_executesql @sql;
+            SET @msg = CONCAT(N'  ', @name, N' is by day (', DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s).');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END;
+        SET @n += 1;
+    END;
+
+    /* Each field table: its key, which starts with the record's time. */
+    DECLARE @tbl SYSNAME, @pk SYSNAME, @cols NVARCHAR(400), @done INT = 0;
+    DECLARE shredKeys CURSOR LOCAL FAST_FORWARD FOR
+        SELECT t.name, i.name,
+               (SELECT STRING_AGG(QUOTENAME(c.name), N', ') WITHIN GROUP (ORDER BY ic.key_ordinal)
+                FROM sys.index_columns AS ic JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+                WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0)
+        FROM sys.tables AS t
+        JOIN sys.indexes AS i ON i.object_id = t.object_id AND i.index_id = 1
+        JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+        WHERE t.schema_id = SCHEMA_ID(N'shred') AND d.name <> N'psAuditDay'
+          AND EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = t.object_id AND c.name = N'CreatedUtc')
+        ORDER BY t.name;
+    OPEN shredKeys;
+    FETCH NEXT FROM shredKeys INTO @tbl, @pk, @cols;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @sql = N'CREATE UNIQUE CLUSTERED INDEX ' + QUOTENAME(@pk) + N' ON shred.' + QUOTENAME(@tbl) + N' (' + @cols + N') WITH (' + @with + N')' + @on;
+        EXEC sys.sp_executesql @sql;
+        SET @done += 1;
+        FETCH NEXT FROM shredKeys INTO @tbl, @pk, @cols;
+    END;
+    CLOSE shredKeys;
+    DEALLOCATE shredKeys;
+
+    SET @msg = CONCAT(N'Records are split by day: the record table and ', (SELECT COUNT(*) FROM sys.tables WHERE schema_id = SCHEMA_ID(N'shred')),
+                      N' field table(s) (', @done, N' now), in ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s. The purge now empties whole days at once.');
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+END;
+GO
