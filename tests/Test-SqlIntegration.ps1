@@ -326,6 +326,93 @@ CREATE TABLE shred.SharePoint (CreatedUtc DATETIME2(7) NOT NULL, RecordId VARCHA
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT MaxColumns FROM audit.ShredLimits()') -eq $cols) 'the limit as applied is the setting'
     Invoke-TestSql -Sql "UPDATE audit.PipelineSetting SET Value = N'5000' WHERE Name = N'MaxShredColumns';" | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT MaxColumns FROM audit.ShredLimits()') -eq 400) 'and a setting out of range reads as the default'
+    Invoke-TestSql -Sql "DELETE FROM audit.PipelineSetting WHERE Name = N'MaxShredColumns';" | Out-Null
+
+    # ---- Windows merged in rounds while the load downloads ----------------------------------------------
+    # Three windows: two landed (one downloaded twice, its first attempt stale), one still downloading.
+    $t5 = $t0.AddHours(-8)     # all of it in the past: the site searches up to now
+    $dupFirst = "{$sp,`"UserId`":`"gale@contoso.com`",`"Tags`":`"plain`",`"Tags`":[`"never`"]}"      # a key twice: the first counts, as JSON_QUERY reads it
+    $dupList  = "{$sp,`"UserId`":`"hale@contoso.com`",`"Tags`":[`"first`"],`"Tags`":[`"second`"]}"
+    Invoke-TestSql -Sql @'
+TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE audit.LoadFieldScan; TRUNCATE TABLE audit.LoadFieldPath;
+INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter) VALUES ('SharePoint', @s, DATEADD(HOUR, 3, @s), N'rounds');
+SET IDENTITY_INSERT audit.LoadWindow ON;
+INSERT INTO audit.LoadWindow (WindowId, StartUtc, EndUtc, Status, Attempts, Submissions, SubmittedUtc, CompletedUtc, RowsLoaded) VALUES
+    (1, @s, DATEADD(HOUR, 1, @s), 'Loaded', 1, 1, SYSUTCDATETIME(), SYSUTCDATETIME(), 2),
+    (2, DATEADD(HOUR, 1, @s), DATEADD(HOUR, 2, @s), 'Loaded', 2, 2, SYSUTCDATETIME(), SYSUTCDATETIME(), 2),
+    (3, DATEADD(HOUR, 2, @s), DATEADD(HOUR, 3, @s), 'Downloading', 1, 1, SYSUTCDATETIME(), NULL, NULL);
+SET IDENTITY_INSERT audit.LoadWindow OFF;
+INSERT INTO audit.LoadStage (WindowId, Attempt, RecordId, CreatedDateTime, RecordType, Operation, UserId, Service, AuditDataGz) VALUES
+    (1, 1, 'w1a', DATEADD(MINUTE, 5, @s),  'SharePointFileOperation', 'FileAccessed', 'gale@contoso.com', 'SharePoint', COMPRESS(@a)),
+    (1, 1, 'wb',  DATEADD(MINUTE, 59, @s), 'SharePointFileOperation', 'FileAccessed', 'hale@contoso.com', 'SharePoint', COMPRESS(@b)),
+    (2, 1, 'stale', DATEADD(MINUTE, 61, @s), 'SharePointFileOperation', 'FileAccessed', 'x@contoso.com', 'SharePoint', COMPRESS(@a)),
+    (2, 2, 'wb',  DATEADD(MINUTE, 59, @s), 'SharePointFileOperation', 'FileAccessed', 'hale@contoso.com', 'SharePoint', COMPRESS(@b)),
+    (2, 2, 'w2c', DATEADD(MINUTE, 70, @s), 'SharePointFileOperation', 'FileAccessed', 'ira@contoso.com',  'SharePoint', COMPRESS(@c)),
+    (3, 1, 'w3d', DATEADD(MINUTE, 130, @s), 'SharePointFileOperation', 'FileAccessed', 'jo@contoso.com',  'SharePoint', COMPRESS(@d));
+'@ -Parameters @{ '@s' = $t5; '@a' = [System.Data.SqlTypes.SqlString]::new($dupFirst); '@b' = [System.Data.SqlTypes.SqlString]::new($dupList)
+                  '@c' = [System.Data.SqlTypes.SqlString]::new("{$sp,`"UserId`":`"ira@contoso.com`",`"SourceFileName`":`"Plan.docx`"}")
+                  '@d' = [System.Data.SqlTypes.SqlString]::new("{$sp,`"UserId`":`"jo@contoso.com`",`"FoundInTheLastWindow`":`"yes`"}") } | Out-Null
+    $before = [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord')
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad @Partial = 1;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $before) 'a round merges no window that has not been looked through for new fields'
+    Invoke-TestSql -Sql "EXEC audit.usp_DiscoverShredField @SourceKey = 'SharePoint', @LoadId = NULL, @WindowId = 1; EXEC audit.usp_DiscoverShredField @SourceKey = 'SharePoint', @LoadId = NULL, @WindowId = 2; EXEC audit.usp_DiscoverShredField @SourceKey = 'SharePoint', @LoadId = NULL, @WindowId = 3;" | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.LoadFieldScan') -eq 2) 'a window still downloading is not scanned; the two that landed are, once'
+    Invoke-TestSql -Sql 'BEGIN TRANSACTION; EXEC audit.usp_MergeAuditSearchLoad @Partial = 1; ROLLBACK TRANSACTION;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $before -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.LoadWindow WHERE MergedAttempt IS NOT NULL') -eq 0) 'a round that does not commit leaves no record and no window marked'
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad @Partial = 1, @MaxRoundRows = 1;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.LoadWindow WHERE MergedAttempt = Attempts') -eq 1 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId IN ('w1a', 'wb')") -eq 2) 'a round takes the oldest windows up to its size: here the first'
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad @Partial = 1;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $before + 3) 'the next round adds the second window: its new record once, the boundary record the first round stored not again'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'stale'") -eq 0) 'a record of an attempt that was downloaded again is not merged'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId IN ('w1a', 'wb', 'w2c')") -eq 3) 'each record of a round arrives with its shredded row'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint__Tags WHERE RecordId = 'w1a'") -eq 0 -and [string] (Invoke-TestSql -Scalar -Sql "SELECT STRING_AGG([Value], ',') FROM shred.SharePoint__Tags WHERE RecordId = 'wb'") -eq 'first') 'a key written twice in a record is read as its first: plain text gives no list rows, the first list gives its own'
+    $load = (Invoke-TestSql -Sql "SELECT MergedUtc, RowsStaged, RowsAdded, RowsAlreadyLoaded FROM audit.Load WHERE Filter = N'rounds'")[0]
+    Check ($load.MergedUtc -is [DBNull] -and [int] $load.RowsAdded -eq 3 -and [int] $load.RowsAlreadyLoaded -eq 1) 'the load is still open, with its rounds'' figures added up'
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad @Partial = 1;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $before + 3) 'a round with nothing new to merge does nothing'
+    $refused = $false
+    try { Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null } catch { $refused = $_.Exception.Message -match 'has not finished downloading' }
+    Check ($refused -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $before + 3) 'the load''s own merge still refuses a load that has not finished downloading, and the rounds'' records stay'
+    # The last window lands; the engine counted its fields (audit.LoadFieldPath), so the merge does not read its records to find the new one.
+    Invoke-TestSql -Sql @'
+UPDATE audit.LoadWindow SET Status = 'Loaded', CompletedUtc = SYSUTCDATETIME(), RowsLoaded = 1, FieldsAttempt = 1, FieldsDepth = (SELECT MaxDepth FROM audit.ShredLimits()) WHERE WindowId = 3;
+INSERT INTO audit.LoadFieldPath (WindowId, Attempt, TList, TEl, Path, El, Kind, Times) VALUES
+    (3, 1, N'', N'', N'$."Workload"', N'Workload', 'V', 1), (3, 1, N'', N'', N'$."FoundInTheLastWindow"', N'FoundInTheLastWindow', 'V', 1),
+    (3, 1, N'', N'', N'$."OnlyTheEngineSawThis"', N'OnlyTheEngineSawThis', 'V', 1);
+UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE Filter = N'rounds';
+'@ | Out-Null
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
+    $load = (Invoke-TestSql -Sql "SELECT MergedUtc, RowsStaged, RowsAdded, RowsAlreadyLoaded FROM audit.Load WHERE Filter = N'rounds'")[0]
+    Check ($load.MergedUtc -isnot [DBNull] -and [int] $load.RowsAdded -eq 4 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'w3d'") -eq 1) 'the load''s merge adds the window that landed last and closes the load with the total'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT FoundInTheLastWindow FROM shred.SharePoint WHERE RecordId = 'w3d'") -eq 'yes') 'a field first seen in the last window has its column and its value'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'OnlyTheEngineSawThis'") -eq 1) 'the fields the engine counted are the ones the scan lists: the window''s records were not read for it'
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT (SELECT COUNT(*) FROM audit.LoadWindow) + (SELECT COUNT(*) FROM audit.LoadStage) + (SELECT COUNT(*) FROM audit.LoadFieldScan) + (SELECT COUNT(*) FROM audit.LoadFieldPath)') -eq 0) 'and the load''s working tables are emptied'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM (SELECT RecordId FROM audit.AuditRecord GROUP BY RecordId HAVING COUNT(*) > 1) AS d") -eq 0) 'no record is stored twice'
+
+    # ---- The fields the engine reads are the function's -------------------------------------------------
+    . (Join-Path $root 'Import-AuditSearchEngine.ps1'); Import-AuditSearchEngine
+    $long = 'x' * 450
+    $docs = @(
+        "{$sp,`"UserId`":`"a@contoso.com`",`"SourceFileName`":`"Budget.xlsx`",`"ObjectId`":`"https://contoso/x`",`"ResultStatus`":`"Succeeded`"}"
+        '{"Workload":"PowerBI","ReportName":"Sales","WorkSpaceName":"Finance","ItemName":"","DatasetName":"ds"}'
+        '{"SourceFileName":"   ","ItemName":" padded ","SiteUrl":"","EnvironmentName":"env","InstanceUrl":"https://crm"}'
+        ('{"Workload":"' + ('w' * 180) + '","ListTitle":"' + $long + '","UserId":"' + ('u' * 590) + '","ClientIP":"' + ('1' * 200) + '","ResultStatus":"' + ('r' * 100) + '"}')
+        '{"Workload":"","UserId":null,"AppName":"Expenses","FlowDisplayName":"flow","BotSchemaName":"bot","EntityName":"account","CrmOrganizationUniqueName":"org"}'
+        '{"workload":"lowercase key","Nested":{"Workload":"inner"},"DashboardName":"Dash \"quoted\" \u00e9\u4e2d"}'
+        '{"Workload":"SharePoint","Workload":"Twice"}', '{"UserId":42}', '{"PropertyCollection":[{"Name":"powerplatform.analytics.resource.display_name","Value":"App"}]}', '[{"Workload":"in a list"}]'
+    )
+    $extracted = 0; $differ = 0
+    foreach ($d in $docs) {
+        $f = [AuditSearch.FieldExtractor]::Extract([System.Text.Json.JsonDocument]::Parse($d).RootElement)
+        if ($null -eq $f) { continue }
+        $extracted++
+        $row = (Invoke-TestSql -Sql 'SELECT x.* FROM (SELECT COMPRESS(@j) AS Gz) AS g OUTER APPLY audit.fnShredAuditRecord(g.Gz) AS x' -Parameters @{ '@j' = [System.Data.SqlTypes.SqlString]::new($d) })[0]
+        foreach ($pair in @(@('JsonService', $f.Service), @('JsonUserId', $f.UserId), @('JsonClientIp', $f.ClientIp), @('JsonObjectId', $f.ObjectId), @('ItemName', $f.ItemName), @('Location', $f.Location), @('ResultStatus', $f.ResultStatus))) {
+            $sql = if ($row[$pair[0]] -is [DBNull]) { $null } else { [string] $row[$pair[0]] }
+            if (-not [string]::Equals($sql, $pair[1], [StringComparison]::Ordinal)) { $differ++; Write-Host "  differs: $($pair[0]) sql=[$sql] engine=[$($pair[1])] in $d" }
+        }
+    }
+    Check ($extracted -eq 6 -and $differ -eq 0) "the engine reads six of the ten sample records and leaves four to SQL Server; every value it reads is the function's ($differ differing)"
 }
 finally {
     if (-not $Keep) {

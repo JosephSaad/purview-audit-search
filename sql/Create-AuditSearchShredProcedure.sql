@@ -28,8 +28,11 @@
 
       audit.usp_DiscoverShredField   walks every record in the load waiting
                                      (audit.LoadStage), level by level, and
-                                     lists the paths it finds. Run by the
-                                     merge before its transaction.
+                                     lists the paths it finds: each window's
+                                     last attempt once, as the loader scans
+                                     the windows that have landed during the
+                                     download (@WindowId) and the merge, before
+                                     its transaction, the rest.
       audit.usp_ShredCandidates      shreds the records the merge is adding
                                      (#cand) into the source's tables, inside
                                      the merge's transaction: a record and
@@ -170,7 +173,8 @@ CREATE OR ALTER PROCEDURE audit.usp_DiscoverShredField
     @SourceKey VARCHAR(32),
     @LoadId    INT = NULL,
     @FromCand  BIT = 0,         -- 1: the records in #cand (audit.usp_RebuildShred); 0: the load waiting in audit.LoadStage
-    @CountSeen BIT = 1          -- 0: a rebuild, which reads records already counted
+    @CountSeen BIT = 1,         -- 0: a rebuild, which reads records already counted
+    @WindowId  BIGINT = NULL    -- with @FromCand = 0: only this window, if it is Loaded and not scanned yet
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -202,23 +206,41 @@ BEGIN
                         Depth INT NOT NULL, Bad TINYINT NOT NULL, Value NVARCHAR(MAX) NULL, Type TINYINT NOT NULL);
 
     /* The load is walked a window at a time, so tempdb holds one window's objects, not the load's. */
-    DECLARE @w BIGINT;
-    DECLARE @windows TABLE (WindowId BIGINT PRIMARY KEY);
-    IF @FromCand = 0 INSERT INTO @windows (WindowId) SELECT DISTINCT WindowId FROM audit.LoadStage;
-    ELSE INSERT INTO @windows (WindowId) VALUES (0);
+    /* Only what the merge keeps: a Loaded window's last attempt, and each once (audit.LoadFieldScan). Earlier
+       attempts, and windows split in two, are left in the stage table and merged by no one. */
+    DECLARE @w BIGINT, @a INT;
+    DECLARE @windows TABLE (WindowId BIGINT PRIMARY KEY, Attempt INT NOT NULL);
+    DECLARE @scanned TABLE (WindowId BIGINT PRIMARY KEY, Attempt INT NOT NULL);
+    IF @FromCand = 0
+        INSERT INTO @windows (WindowId, Attempt)
+        SELECT w.WindowId, w.Attempts
+        FROM audit.LoadWindow AS w
+        WHERE w.Status = 'Loaded' AND (@WindowId IS NULL OR w.WindowId = @WindowId)
+          AND NOT EXISTS (SELECT 1 FROM audit.LoadFieldScan AS f WHERE f.WindowId = w.WindowId AND f.Attempt = w.Attempts);
+    ELSE INSERT INTO @windows (WindowId, Attempt) VALUES (0, 0);
 
     WHILE 1 = 1
     BEGIN
         SET @w = (SELECT MIN(WindowId) FROM @windows);
         IF @w IS NULL BREAK;
+        SET @a = (SELECT Attempt FROM @windows WHERE WindowId = @w);
         DELETE FROM @windows WHERE WindowId = @w;
+        INSERT INTO @scanned (WindowId, Attempt) VALUES (@w, @a);
+
+        /* A window the engine counted as it downloaded: its counts are this walk's, and the records are not read. */
+        IF @FromCand = 0 AND EXISTS (SELECT 1 FROM audit.LoadWindow WHERE WindowId = @w AND FieldsAttempt = @a AND FieldsDepth = @maxDepth)
+        BEGIN
+            INSERT INTO #seen (TList, TEl, Path, El, Kind, Times)
+            SELECT TList, TEl, Path, El, Kind, Times FROM audit.LoadFieldPath WHERE WindowId = @w AND Attempt = @a;
+            CONTINUE;
+        END;
 
         IF @FromCand = 0
             INSERT INTO #cur (TList, TEl, Path, El, Depth, Value, Type)
             SELECT N'', N'', N'$', N'', 0, r.Raw, 5
             FROM audit.LoadStage AS s
             CROSS APPLY (SELECT CAST(DECOMPRESS(s.AuditDataGz) AS NVARCHAR(MAX)) AS Raw) AS r
-            WHERE s.WindowId = @w AND ISJSON(r.Raw) = 1 AND LEFT(LTRIM(r.Raw), 1) = N'{';
+            WHERE s.WindowId = @w AND s.Attempt = @a AND ISJSON(r.Raw) = 1 AND LEFT(LTRIM(r.Raw), 1) = N'{';
         ELSE
             INSERT INTO #cur (TList, TEl, Path, El, Depth, Value, Type)
             SELECT N'', N'', N'$', N'', 0, r.Raw, 5
@@ -462,6 +484,12 @@ BEGIN
     CLOSE tableList;
     DEALLOCATE tableList;
 
+    /* In the same transaction as the counts: a window is marked scanned exactly when its paths are listed. */
+    IF @FromCand = 0
+        INSERT INTO audit.LoadFieldScan (WindowId, Attempt)
+        SELECT s.WindowId, s.Attempt FROM @scanned AS s
+        WHERE NOT EXISTS (SELECT 1 FROM audit.LoadFieldScan AS f WHERE f.WindowId = s.WindowId AND f.Attempt = s.Attempt);
+
     COMMIT TRANSACTION;
 
     DECLARE @msg NVARCHAR(1200);
@@ -502,14 +530,60 @@ BEGIN
             @raw NVARCHAR(400) = N'
 FROM #cand AS c
 CROSS APPLY (SELECT CAST(DECOMPRESS(c.AuditDataGz) AS NVARCHAR(MAX)) AS Raw) AS r',
-            @valid NVARCHAR(200) = N'CASE WHEN ISJSON(r.Raw) = 1 AND LEFT(LTRIM(r.Raw), 1) = N''{'' THEN r.Raw END';
+            @valid NVARCHAR(200) = N'CASE WHEN ISJSON(r.Raw) = 1 AND LEFT(LTRIM(r.Raw), 1) = N''{'' THEN r.Raw END',
+            /* A statement that decompresses and parses every record is CPU work that divides well, yet the optimizer
+               often costs it as one core's: it is told to prefer the cores the database allows (MAXDOP 1 stays 1). */
+            @cores NVARCHAR(100) = N'
+OPTION (USE HINT(''ENABLE_PARALLEL_PLAN_PREFERENCE''))';
 
     DECLARE @tid INT, @tname SYSNAME, @level INT, @levels INT, @from NVARCHAR(MAX), @prev NVARCHAR(MAX), @rowPath NVARCHAR(MAX),
-            @cols NVARCHAR(MAX), @sel NVARCHAR(MAX), @with NVARCHAR(MAX), @sql NVARCHAR(MAX), @item NVARCHAR(20), @arrayPath NVARCHAR(1000);
+            @cols NVARCHAR(MAX), @sel NVARCHAR(MAX), @with NVARCHAR(MAX), @sql NVARCHAR(MAX), @item NVARCHAR(20), @arrayPath NVARCHAR(1000),
+            @topKey NVARCHAR(1000), @rest NVARCHAR(1000), @where NVARCHAR(MAX), @opt NVARCHAR(100);
 
-    DROP TABLE IF EXISTS #chain, #f;
+    DROP TABLE IF EXISTS #chain, #f, #want, #top;
     CREATE TABLE #chain (Lvl INT NOT NULL PRIMARY KEY, ArrayPath NVARCHAR(1000) NOT NULL);
     CREATE TABLE #f (N INT NOT NULL, ColumnName SYSNAME NOT NULL, JsonPath NVARCHAR(1000) NOT NULL);
+
+    /* The lists, read once. Most records hold none of a source's lists, and each list's table used to decompress
+       and parse every record to find that out: 27 lists, 27 passes. One pass now keeps, per record, the top-level
+       objects and lists some table starts from (#top); each list's table then reads only the records that have it.
+       A key written twice in one record is taken as JSON_QUERY takes it, the first, whatever it holds: so every
+       value under a wanted key is read (T is its JSON type), and only then the plain ones dropped. A list under a
+       key longer than 400 characters is read the old way. */
+    CREATE TABLE #want (K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY);
+    CREATE TABLE #top (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL,
+                       K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, T TINYINT NOT NULL, V NVARCHAR(MAX) NULL);
+    INSERT INTO #want (K)
+    SELECT DISTINCT SUBSTRING(t.ArrayPath, 4, CHARINDEX(N'"', t.ArrayPath, 4) - 4)
+    FROM audit.ShredTable AS t
+    JOIN audit.ShredTable AS m ON m.TableId = t.ParentTableId AND m.ParentTableId IS NULL
+    WHERE t.SourceKey = @SourceKey AND t.Status = 'Table' AND t.ArrayPath LIKE N'$."_%"%' AND CHARINDEX(N'"', t.ArrayPath, 4) BETWEEN 5 AND 404;
+
+    IF EXISTS (SELECT 1 FROM #want)
+    BEGIN
+        SET @sql = N'
+INSERT INTO #top WITH (TABLOCK) (CreatedDateTime, RecordId, K, T, V)
+SELECT c.CreatedDateTime, c.RecordId, e.[key], e.[type], CASE WHEN e.[type] IN (4, 5) THEN e.[value] END' + @raw + N'
+CROSS APPLY OPENJSON(' + @valid + N') AS e
+WHERE e.[key] COLLATE Latin1_General_100_BIN2 IN (SELECT K FROM #want)
+  AND ' + @notYet + @cores + N';';
+        EXEC sys.sp_executesql @sql;
+
+        IF EXISTS (SELECT 1 FROM #top GROUP BY CreatedDateTime, RecordId, K HAVING COUNT(*) > 1)
+        BEGIN
+            DROP TABLE IF EXISTS #twice;
+            SELECT CreatedDateTime, RecordId, K INTO #twice FROM #top GROUP BY CreatedDateTime, RecordId, K HAVING COUNT(*) > 1;
+            DELETE t FROM #top AS t JOIN #twice AS d ON d.CreatedDateTime = t.CreatedDateTime AND d.RecordId = t.RecordId AND d.K = t.K;
+            SET @sql = N'
+INSERT INTO #top (CreatedDateTime, RecordId, K, T, V)
+SELECT c.CreatedDateTime, c.RecordId, d.K, 4, JSON_QUERY(' + @valid + N', N''$."'' + d.K + N''"'')' + @raw + N'
+JOIN #twice AS d ON d.CreatedDateTime = c.CreatedDateTime AND d.RecordId = c.RecordId
+WHERE JSON_QUERY(' + @valid + N', N''$."'' + d.K + N''"'') IS NOT NULL;';
+            EXEC sys.sp_executesql @sql;
+        END;
+        DELETE FROM #top WHERE V IS NULL;
+        CREATE CLUSTERED INDEX CIX_top ON #top (K, CreatedDateTime, RecordId);
+    END;
 
     DECLARE tableList CURSOR LOCAL FAST_FORWARD FOR
         SELECT TableId, TableName
@@ -531,11 +605,26 @@ CROSS APPLY (SELECT CAST(DECOMPRESS(c.AuditDataGz) AS NVARCHAR(MAX)) AS Raw) AS 
         INSERT INTO #chain (Lvl, ArrayPath)
         SELECT ROW_NUMBER() OVER (ORDER BY Up DESC), ArrayPath FROM up WHERE ParentTableId IS NOT NULL;
 
-        SELECT @from = @raw, @prev = @valid, @rowPath = NULL, @item = NULL, @level = 1, @levels = (SELECT COUNT(*) FROM #chain);
+        SELECT @from = @raw, @prev = @valid, @rowPath = NULL, @item = NULL, @level = 1, @levels = (SELECT COUNT(*) FROM #chain),
+               @where = @notYet, @opt = @cores;
         WHILE @level <= @levels
         BEGIN
             /* JSON_QUERY returns the list, or NULL where this record has a plain value or an object there. */
             SET @arrayPath = (SELECT ArrayPath FROM #chain WHERE Lvl = @level);
+            SET @topKey = CASE WHEN @level = 1 AND @arrayPath LIKE N'$."_%"%' AND CHARINDEX(N'"', @arrayPath, 4) BETWEEN 5 AND 404
+                               THEN SUBSTRING(@arrayPath, 4, CHARINDEX(N'"', @arrayPath, 4) - 4) END;
+            IF @topKey IS NOT NULL AND EXISTS (SELECT 1 FROM #want WHERE K = @topKey)
+            BEGIN
+                /* From the records that have the top-level value the list is in: it is the list, or holds it. */
+                SET @rest = SUBSTRING(@arrayPath, CHARINDEX(N'"', @arrayPath, 4) + 1, 1000);
+                SET @from = N'
+FROM #top AS c
+CROSS APPLY (SELECT ' + CASE WHEN @rest = N'' THEN N'c.V' ELSE N'JSON_QUERY(c.V, N''$' + REPLACE(@rest, N'''', N'''''') + N''')' END + N' AS q) AS q1
+CROSS APPLY OPENJSON(CASE WHEN LEFT(q1.q, 1) = N''['' THEN q1.q END) AS e1';
+                SET @where = N'c.K = N''' + REPLACE(@topKey, N'''', N'''''') + N'''';
+                SET @opt = N'';
+            END
+            ELSE
             SET @from += CONCAT(N'
 CROSS APPLY (SELECT JSON_QUERY(', @prev, N', N''', REPLACE(@arrayPath, N'''', N''''''), N''') AS q) AS q', @level, N'
 CROSS APPLY OPENJSON(CASE WHEN LEFT(q', @level, N'.q, 1) = N''['' THEN q', @level, N'.q END) AS e', @level);
@@ -572,7 +661,7 @@ INSERT INTO shred.' + QUOTENAME(@tname) + N' (CreatedUtc, RecordId' + CASE WHEN 
             + ISNULL(N', ' + @cols, N'') + N')
 SELECT c.CreatedDateTime, c.RecordId' + ISNULL(N', ' + @rowPath, N'') + ISNULL(N', ' + @sel, N'')
             + @from + N'
-WHERE ' + @notYet + N';';
+WHERE ' + @where + @opt + N';';
 
         EXEC sys.sp_executesql @sql;
         FETCH NEXT FROM tableList INTO @tid, @tname;

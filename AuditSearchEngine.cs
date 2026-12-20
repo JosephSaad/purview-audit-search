@@ -163,8 +163,138 @@ namespace AuditSearch
         internal int  DownloadDone;  // 1 when the last page has been queued
         internal int  Finished;      // 1 once marked Loaded (exactly once)
         internal long Rows;
+        internal readonly FieldWalk Walk = new FieldWalk();   // the fields of this attempt's records, counted as they arrive
 
         public AttemptState(AuditWindow w, int attempt) { Window = w; Attempt = attempt; }
+    }
+
+    /// <summary>One counted path of audit.usp_DiscoverShredField's walk: the columns of its #seen.</summary>
+    public sealed class FieldPath
+    {
+        public string TList, TEl, Path, El;
+        public char Kind;
+        public long Times;
+    }
+
+    /// <summary>
+    /// The walk audit.usp_DiscoverShredField makes over every record's JSON, to find fields and lists it has no
+    /// column or table for, made here while each record is in hand. It must count exactly what the procedure
+    /// counts, so it follows the procedure's rules line for line (the names are the procedure's), and where SQL
+    /// Server's answer could depend on its collation or on a length limit it stops (Declined), which leaves the
+    /// window to the procedure's own walk.
+    /// </summary>
+    public sealed class FieldWalk
+    {
+        public const int MaxDepth = 16;   // audit.ShredLimits().MaxDepth: the procedure uses these counts only when they match
+
+        sealed class Node
+        {
+            public string TList, TEl, Path, El;
+            public int Depth;
+            public bool Bad;                     // a name a JSON path cannot hold: counted, not followed
+            public Dictionary<string, Node> Members;
+            public Node Item;
+            public long K, D, A, O, V;
+        }
+
+        readonly Node _root = new Node { TList = "", TEl = "", Path = "$", El = "", Depth = 0 };
+        readonly List<Node> _all = new List<Node>();
+
+        public bool Declined { get; private set; }
+
+        public void Add(JsonElement auditData)
+        {
+            if (Declined || auditData.ValueKind != JsonValueKind.Object) return;
+            try { Walk(_root, auditData); }
+            catch (InvalidOperationException) { Declined = true; }   // a name that is not valid UTF-16
+        }
+
+        void Walk(Node n, JsonElement e)
+        {
+            if (e.ValueKind == JsonValueKind.Array)
+            {
+                if (n.Item == null) n.Item = NewItem(n);
+                var c = n.Item;
+                if (c == null) return;
+                foreach (var v in e.EnumerateArray()) Count(c, v);
+            }
+            else
+            {
+                if (n.Members == null) n.Members = new Dictionary<string, Node>(StringComparer.Ordinal);
+                foreach (var p in e.EnumerateObject())
+                {
+                    string key = p.Name;
+                    if (!n.Members.TryGetValue(key, out var c)) { c = NewMember(n, key); n.Members[key] = c; }
+                    if (c == null) return;
+                    Count(c, p.Value);
+                    if (Declined) return;
+                }
+            }
+        }
+
+        void Count(Node c, JsonElement v)
+        {
+            bool container = v.ValueKind == JsonValueKind.Array || v.ValueKind == JsonValueKind.Object;
+            if (c.Bad) { c.K++; return; }
+            // A list's table is named by TList + Path + "[*]": past 2000 the procedure calls it too long.
+            if (v.ValueKind == JsonValueKind.Array && c.TList.Length + c.Path.Length + 3 > 2000) { Declined = true; return; }
+            if (container && c.Depth >= MaxDepth) { c.D++; return; }
+            if (v.ValueKind == JsonValueKind.Array) c.A++;
+            else if (v.ValueKind == JsonValueKind.Object) c.O++;
+            else { c.V++; return; }
+            Walk(c, v);
+        }
+
+        // An item of the list at n: a table of its own, each item at path $ of its row.
+        Node NewItem(Node n)
+        {
+            string tlist = n.TList + n.Path + "[*]";
+            string tel = n.TEl + (n.TEl.Length > 0 && n.El.Length > 0 ? "." : "") + n.El + "[]";
+            if (tlist.Length > 2000 || tel.Length > 1000) { Declined = true; return null; }
+            var c = new Node { TList = tlist, TEl = tel, Path = "$", El = "", Depth = n.Depth + 1 };
+            _all.Add(c);
+            return c;
+        }
+
+        // A member of the object at n: the same table, the path one name longer.
+        Node NewMember(Node n, string key)
+        {
+            bool spaces = true, plain = false, bad = false;
+            foreach (char ch in key)
+            {
+                if (ch == '\0') { Declined = true; return null; }
+                if (ch != ' ') spaces = false;
+                if (ch > ' ' && ch < '\u007f') plain = true;
+                if (ch == '"' || ch == '\\' || (ch >= '\u0001' && ch <= '\u001f')) bad = true;
+            }
+            if (spaces) bad = true;                                  // '' and spaces only: equal to '' in SQL Server
+            else if (!plain) { Declined = true; return null; }       // a name a collation might take for ''
+            string path = n.Path + ".\"" + key + "\"";
+            string el = n.El.Length == 0 ? key : n.El + "." + key;
+            if (path.Length > 1000 || el.Length > 1000) { Declined = true; return null; }
+            var c = new Node { TList = n.TList, TEl = n.TEl, Path = path, El = el, Depth = n.Depth + 1, Bad = bad };
+            _all.Add(c);
+            return c;
+        }
+
+        /// <summary>The counted paths, or null when the walk stopped and the procedure must make its own.</summary>
+        public List<FieldPath> Paths()
+        {
+            if (Declined) return null;
+            var list = new List<FieldPath>();
+            foreach (var c in _all)
+            {
+                if (c.K > 0) list.Add(Row(c, 'K', c.K));
+                if (c.D > 0) list.Add(Row(c, 'D', c.D));
+                if (c.A > 0) list.Add(Row(c, 'A', c.A));
+                if (c.O > 0) list.Add(Row(c, 'O', c.O));
+                if (c.V > 0) list.Add(Row(c, 'V', c.V));
+            }
+            return list;
+        }
+
+        static FieldPath Row(Node c, char kind, long times) =>
+            new FieldPath { TList = c.TList, TEl = c.TEl, Path = c.Path, El = c.El, Kind = kind, Times = times };
     }
 
     public sealed class RowBatch
@@ -192,6 +322,14 @@ namespace AuditSearch
         // Nothing claimed a window, so two runs on one table planned the same windows from the same cursor
         // and wrote over each other's rows.
         Task<IDisposable> ClaimAsync(CancellationToken ct);
+    }
+
+    /// <summary>A window store that also keeps the fields the engine counted in a window's records.</summary>
+    public interface IFieldPathStore
+    {
+        // The window's update and its counted paths, all or none: the procedure trusts the paths of a window
+        // marked with the attempt they were counted from.
+        Task FinishAsync(AuditWindow w, int attempt, List<FieldPath> paths, CancellationToken ct);
     }
 
     /// <summary>Another run is loading the same window table; this one stops before touching it.</summary>
@@ -238,14 +376,16 @@ namespace AuditSearch
         {
             "WindowId", "Attempt", "RecordId", "CreatedDateTime", "RecordType", "Operation",
             "OrganizationId", "UserType", "UserId", "UserPrincipalName", "Service", "ObjectId",
-            "ClientIp", "AdministrativeUnits", "AuditDataGz"
+            "ClientIp", "AdministrativeUnits", "AuditDataGz",
+            "JsonService", "JsonUserId", "JsonClientIp", "JsonObjectId", "ItemName", "Location", "ResultStatus", "Extracted"
         };
 
         public static readonly Type[] Types =
         {
             typeof(long), typeof(int), typeof(string), typeof(DateTime), typeof(string), typeof(string),
             typeof(string), typeof(string), typeof(string), typeof(string), typeof(string), typeof(string),
-            typeof(string), typeof(string), typeof(byte[])
+            typeof(string), typeof(string), typeof(byte[]),
+            typeof(string), typeof(string), typeof(string), typeof(string), typeof(string), typeof(string), typeof(string), typeof(bool)
         };
 
         // Must match the DDL. -1 = MAX, 0 = not a string. AuditDataGz is gzip bytes (VARBINARY(MAX)).
@@ -253,7 +393,8 @@ namespace AuditSearch
         {
             0, 0, 64, 0, 128, 128,
             64, 64, 512, 512, 128, 4000,
-            128, 4000, -1
+            128, 4000, -1,
+            128, 512, 128, 4000, 400, 1000, 64, 0
         };
 
         // JSON property on the Graph auditLogRecord for each scalar column.
@@ -262,6 +403,115 @@ namespace AuditSearch
             (4, "auditLogRecordType"), (5, "operation"), (6, "organizationId"), (7, "userType"),
             (8, "userId"), (9, "userPrincipalName"), (10, "service"), (11, "objectId"), (12, "clientIp")
         };
+    }
+
+    /// <summary>
+    /// What audit.fnShredAuditRecord reads from a record's JSON, read here while the record is in hand, so the
+    /// merge does not decompress and parse every record for it. It must give the function's values exactly, so it
+    /// answers only where that is certain and otherwise returns null, which leaves the record to the function:
+    /// a document that is not an object, a wanted key written twice, a value that is not text, text longer than
+    /// the function's column, a PropertyCollection (Power Platform names its app there), and text whose emptiness
+    /// or length SQL Server's collation could judge differently.
+    /// </summary>
+    public static class FieldExtractor
+    {
+        public sealed class Fields
+        {
+            public string Service, UserId, ClientIp, ObjectId, ItemName, Location, ResultStatus;
+        }
+
+        sealed class Decline : Exception { }
+
+        // The function's OPENJSON ... WITH columns: the key, and the column's length (-1: MAX).
+        static readonly Dictionary<string, int> Index = new Dictionary<string, int>(StringComparer.Ordinal);
+        static readonly int[] Size;
+        const int Workload = 0, UserId = 1, ClientIP = 2, ObjectId = 3, ResultStatus = 4, SiteUrl = 5, SourceFileName = 6,
+                  ListTitle = 7, ItemName = 8, ReportName = 9, DatasetName = 10, DashboardName = 11, WorkSpaceName = 12,
+                  AppName = 13, FlowDisplayName = 14, EnvironmentName = 15, BotSchemaName = 16, EntityName = 17,
+                  CrmOrganizationUniqueName = 18, InstanceUrl = 19;
+
+        static FieldExtractor()
+        {
+            var cols = new (string name, int size)[]
+            {
+                ("Workload", 200), ("UserId", 600), ("ClientIP", 200), ("ObjectId", -1), ("ResultStatus", 200), ("SiteUrl", 2000),
+                ("SourceFileName", 1000), ("ListTitle", 1000), ("ItemName", 1000), ("ReportName", 1000), ("DatasetName", 1000),
+                ("DashboardName", 1000), ("WorkSpaceName", 1000), ("AppName", 1000), ("FlowDisplayName", 1000),
+                ("EnvironmentName", 1000), ("BotSchemaName", 1000), ("EntityName", 1000), ("CrmOrganizationUniqueName", 1000),
+                ("InstanceUrl", 2000)
+            };
+            Size = new int[cols.Length];
+            for (int i = 0; i < cols.Length; i++) { Index[cols[i].name] = i; Size[i] = cols[i].size; }
+        }
+
+        public static Fields Extract(JsonElement auditData)
+        {
+            if (auditData.ValueKind != JsonValueKind.Object) return null;
+            try
+            {
+                var v = new string[Size.Length];
+                var seen = new bool[Size.Length];
+                foreach (var p in auditData.EnumerateObject())
+                {
+                    string name = p.Name;
+                    if (name == "PropertyCollection")
+                    {
+                        if (p.Value.ValueKind != JsonValueKind.Null) return null;
+                        continue;
+                    }
+                    if (!Index.TryGetValue(name, out int i)) continue;
+                    if (seen[i]) return null;
+                    seen[i] = true;
+                    if (p.Value.ValueKind == JsonValueKind.Null) continue;
+                    if (p.Value.ValueKind != JsonValueKind.String) return null;
+                    string s = p.Value.GetString();
+                    if (s == null || s.IndexOf('\0') >= 0) return null;
+                    if (Size[i] > 0 && s.Length > Size[i]) return null;
+                    v[i] = s;
+                }
+                return new Fields
+                {
+                    Service = Left(v[Workload], 128),
+                    UserId = Left(v[UserId], 512),
+                    ClientIp = Left(v[ClientIP], 128),
+                    ObjectId = Left(v[ObjectId], 4000),
+                    ResultStatus = Left(v[ResultStatus], 64),
+                    ItemName = Left(First(v, SourceFileName, ItemName, ReportName, DatasetName, DashboardName, AppName,
+                                          FlowDisplayName, BotSchemaName, ListTitle, EntityName), 400),
+                    Location = Left(First(v, SiteUrl, WorkSpaceName, EnvironmentName, CrmOrganizationUniqueName, InstanceUrl), 1000)
+                };
+            }
+            catch (Decline) { return null; }
+            catch (InvalidOperationException) { return null; }   // text that is not valid UTF-16
+        }
+
+        // COALESCE(NULLIF(a, N''), NULLIF(b, N''), ...): the first that SQL Server does not find equal to ''.
+        static string First(string[] v, params int[] order)
+        {
+            foreach (int i in order)
+            {
+                string s = v[i];
+                if (s == null) continue;
+                bool spaces = true, plain = false;
+                foreach (char c in s)
+                {
+                    if (c != ' ') spaces = false;
+                    if (c > ' ' && c < '\u007f') plain = true;
+                }
+                if (spaces) continue;          // '' and spaces only: equal to '' in SQL Server
+                if (!plain) throw new Decline(); // nothing a collation could not ignore: left to SQL Server
+                return s;
+            }
+            return null;
+        }
+
+        // LEFT(s, n). A cut through text with surrogate pairs depends on the collation: left to SQL Server.
+        static string Left(string s, int n)
+        {
+            if (s == null || s.Length <= n) return s;
+            foreach (char c in s) if (char.IsSurrogate(c)) throw new Decline();
+            return s.Substring(0, n);
+        }
     }
 
     /// <summary>IDataReader over an in-memory batch - the SqlBulkCopy source.</summary>
@@ -440,8 +690,69 @@ namespace AuditSearch
         }
     }
 
-    public sealed class SqlWindowStore : IWindowStore
+    public sealed class SqlWindowStore : IWindowStore, IFieldPathStore
     {
+        /// <summary>The table the engine's counted fields go to (audit.LoadFieldPath); null keeps none.</summary>
+        public string FieldPathTable { get; set; }
+
+        public Task FinishAsync(AuditWindow w, int attempt, List<FieldPath> paths, CancellationToken ct)
+        {
+            if (string.IsNullOrEmpty(FieldPathTable)) return UpdateAsync(w, ct);
+            return WithRetry(async conn =>
+            {
+                using (var tx = conn.BeginTransaction())
+                {
+                    using (var cmd = UpdateCommand(conn, tx, w))
+                        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.Transaction = tx;
+                        cmd.CommandText = "DELETE FROM " + FieldPathTable + " WHERE WindowId = @w; UPDATE " + _table +
+                                          " SET FieldsAttempt = @a, FieldsDepth = @d WHERE WindowId = @w;";
+                        cmd.Parameters.Add("@w", SqlDbType.BigInt).Value = w.WindowId;
+                        cmd.Parameters.Add("@a", SqlDbType.Int).Value = attempt;
+                        cmd.Parameters.Add("@d", SqlDbType.Int).Value = FieldWalk.MaxDepth;
+                        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                    }
+                    if (paths.Count > 0)
+                    {
+                        // One statement, the paths as a JSON document: a few hundred rows a window.
+                        string json;
+                        using (var ms = new MemoryStream())
+                        {
+                            using (var jw = new Utf8JsonWriter(ms))
+                            {
+                                jw.WriteStartArray();
+                                foreach (var fp in paths)
+                                {
+                                    jw.WriteStartObject();
+                                    jw.WriteString("l", fp.TList); jw.WriteString("t", fp.TEl); jw.WriteString("p", fp.Path);
+                                    jw.WriteString("e", fp.El); jw.WriteString("k", fp.Kind.ToString()); jw.WriteNumber("n", fp.Times);
+                                    jw.WriteEndObject();
+                                }
+                                jw.WriteEndArray();
+                            }
+                            json = Encoding.UTF8.GetString(ms.ToArray());
+                        }
+                        using (var cmd = conn.CreateCommand())
+                        {
+                            cmd.Transaction = tx;
+                            cmd.CommandTimeout = 600;
+                            cmd.CommandText = "INSERT INTO " + FieldPathTable + " (WindowId, Attempt, TList, TEl, Path, El, Kind, Times) " +
+                                              "SELECT @w, @a, j.l, j.t, j.p, j.e, j.k, j.n FROM OPENJSON(@j) WITH (l NVARCHAR(2000), t NVARCHAR(1000), " +
+                                              "p NVARCHAR(1000), e NVARCHAR(1000), k CHAR(1), n BIGINT) AS j;";
+                            cmd.Parameters.Add("@w", SqlDbType.BigInt).Value = w.WindowId;
+                            cmd.Parameters.Add("@a", SqlDbType.Int).Value = attempt;
+                            cmd.Parameters.Add("@j", SqlDbType.NVarChar, -1).Value = json;
+                            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        }
+                    }
+                    tx.Commit();
+                }
+                return true;
+            }, ct);
+        }
+
         readonly string _cs;
         readonly string _table;
         readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
@@ -1891,6 +2202,16 @@ namespace AuditSearch
             }
 
             row[14] = hasAudit ? Gzip(ad.GetRawText()) : null;
+            if (hasAudit)
+            {
+                st.Walk.Add(ad);
+                var f = FieldExtractor.Extract(ad);
+                if (f != null)
+                {
+                    row[15] = f.Service; row[16] = f.UserId; row[17] = f.ClientIp; row[18] = f.ObjectId;
+                    row[19] = f.ItemName; row[20] = f.Location; row[21] = f.ResultStatus; row[22] = true;
+                }
+            }
             return row;
         }
 
@@ -2006,7 +2327,9 @@ namespace AuditSearch
                 Log("WARN", w + ": " + w.LastError + " (" + (100.0 * st.Rows / w.ApproxRecords.Value).ToString("N0", CultureInfo.InvariantCulture) +
                     "%)" + (HalfOfShortSplit(w) ? ", after searching again in halves" : ", at the smallest window") + ". Microsoft's count is approximate and can run high; check these hours if the gap matters.");
             }
-            await _store.UpdateAsync(w, ct).ConfigureAwait(false);
+            var paths = st.Walk.Paths();
+            if (paths != null && _store is IFieldPathStore fp) await fp.FinishAsync(w, st.Attempt, paths, ct).ConfigureAwait(false);
+            else await _store.UpdateAsync(w, ct).ConfigureAwait(false);
             Log("INFO", string.Format(CultureInfo.InvariantCulture, "{0}: loaded {1:N0} rows.", w, st.Rows));
         }
 

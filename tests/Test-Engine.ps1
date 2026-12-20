@@ -240,12 +240,88 @@ Assert-That ((Get-SourceLookback -LookbackHours 4 -LastHours 24 -LastRecords 900
 Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyRecordsPerDay 0 -LastHours 24 -LastRecords 9000000) -eq 24) 'BusyRecordsPerDay 0 turns it off'
 Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyLookbackHours 12 -LastHours 24 -LastRecords 9000000) -eq 12) 'BusyLookbackHours sets how far a busy source reads back'
 
+# A load at the boundary skips the hours that would be past it by the time it merges.
+$cutX = [datetime]::new(2026, 11, 19, 22, 40, 0, [DateTimeKind]::Utc); $nowX = [datetime]::new(2026, 12, 19, 22, 40, 0, [DateTimeKind]::Utc)
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 11, 19, 22, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10 -ExpiryMarginHours 1.6
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 20, 0, 0, 0) -and $r.End -eq [datetime]::new(2026, 11, 20, 10, 0, 0)) "a load at the boundary that takes 1.6 h starts at the hour 1.6 h past it ($($r.Start) to $($r.End))"
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 11, 19, 22, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 19, 22, 0, 0)) 'with no margin it starts at the boundary''s hour'
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 19, 18, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -ExpiryMarginHours 1.6
+$r0 = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 19, 18, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2)
+Assert-That ($r.Start -eq $r0.Start -and $r.End -eq $r0.End -and $r.Start -gt $cutX.AddDays(29)) "a source that is up to date is not moved by the margin ($($r.Start))"
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 11, 19, 22, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10 -ExpiryMarginHours 40
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 20, 10, 0, 0)) 'and the margin is never more than 12 hours'
+
+# A source told to skip ahead starts there, loaded before or not.
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 11, 20, 8, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10 -NotBeforeUtc ([datetime]::new(2026, 11, 29, 22, 30, 0))
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 29, 22, 0, 0) -and $r.End -eq [datetime]::new(2026, 11, 30, 8, 0, 0)) "a source behind its skip point starts at that hour ($($r.Start) to $($r.End))"
+$r = Resolve-LoadRange -BaseEndUtc $null -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -NotBeforeUtc ([datetime]::new(2026, 11, 29, 22, 0, 0))
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 29, 22, 0, 0)) 'so does a source never loaded'
+$r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 10, 8, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10 -NotBeforeUtc ([datetime]::new(2026, 11, 29, 22, 0, 0))
+Assert-That ($r.Start -eq [datetime]::new(2026, 12, 10, 8, 0, 0)) 'and a source whose data is past the skip point is not moved'
+
+# How many cores a query in the database may use.
+$t = Format-MaxDop -Database 0 -Server 1 -Cpus 16
+Assert-That ($t -match 'use 1 of the server''s 16' -and $t -match 'one core' -and $t -match '-DatabaseMaxDop') "a server at MAXDOP 1 says one core and names the fix ($t)"
+$t = Format-MaxDop -Database 8 -Server 1 -Cpus 16
+Assert-That ($t -match 'use 8 of' -and $t -match "this database's MAXDOP 8" -and $t -notmatch 'one core') "the database's own MAXDOP wins ($t)"
+$t = Format-MaxDop -Database 0 -Server 0 -Cpus 8
+Assert-That ($t -match 'use 8 of the server''s 8' -and $t -match 'all of them') "MAXDOP 0 is every core ($t)"
+$t = Format-MaxDop -Database 32 -Server 0 -Cpus 8
+Assert-That ($t -match 'use 8 of') "never more than the server has ($t)"
+$t = Format-MaxDop -Database 0 -Server 1 -Cpus 1
+Assert-That ($t -notmatch 'one core') 'a one-core server is not told to raise it'
+$t = Format-MaxDop -Database 0 -Server 1 -Cpus 0
+Assert-That ($t -match 'up to 1 core' -and $t -match 'one core') "with the cores unknown, MAXDOP 1 still says one core ($t)"
+
+# The fields the engine reads from a record as it downloads: the function's values, or nothing (left to SQL Server).
+function Get-Extract([string] $Json) { $d = [System.Text.Json.JsonDocument]::Parse($Json); return [AuditSearch.FieldExtractor]::Extract($d.RootElement) }
+$f = Get-Extract '{"Workload":"SharePoint","UserId":"a@contoso.com","ClientIP":"10.0.0.1","ObjectId":"https://c/x","ResultStatus":"Succeeded","SiteUrl":"https://c/sites/a","SourceFileName":"Budget.xlsx","ItemName":"other"}'
+Assert-That ($f.Service -eq 'SharePoint' -and $f.UserId -eq 'a@contoso.com' -and $f.ClientIp -eq '10.0.0.1' -and $f.ObjectId -eq 'https://c/x' -and $f.ResultStatus -eq 'Succeeded' -and $f.Location -eq 'https://c/sites/a' -and $f.ItemName -eq 'Budget.xlsx') 'the engine reads the searchable fields of a record, the file name before the item name'
+$f = Get-Extract '{"SourceFileName":"","ItemName":"   ","ReportName":"Sales","SiteUrl":null,"WorkSpaceName":"Finance"}'
+Assert-That ($f.ItemName -eq 'Sales' -and $f.Location -eq 'Finance' -and $null -eq $f.Service) 'an empty or blank name is passed over for the next one, as SQL Server passes it over'
+$f = Get-Extract ('{"Workload":"' + ('w' * 150) + '","ListTitle":"' + ('t' * 500) + '"}')
+Assert-That ($f.Service.Length -eq 128 -and $f.ItemName.Length -eq 400) 'a value is cut to the column''s length'
+Assert-That ($null -eq (Get-Extract '{"UserId":"a","UserId":"b"}')) 'a field written twice is left to SQL Server'
+Assert-That ($null -eq (Get-Extract '{"Workload":5}')) 'a field that is not text is left to SQL Server'
+Assert-That ($null -eq (Get-Extract '{"PropertyCollection":[{"Name":"n","Value":"v"}]}')) 'a record with a PropertyCollection is left to SQL Server'
+Assert-That ($null -eq (Get-Extract '[{"Workload":"x"}]')) 'a document that is not an object is left to SQL Server'
+Assert-That ($null -eq (Get-Extract ('{"UserId":"' + ('u' * 601) + '"}'))) 'text longer than the function''s column is left to SQL Server'
+Assert-That ($null -eq (Get-Extract ('{"SourceFileName":"' + [char] 0x00AD + '"}'))) 'a name a collation might read as empty is left to SQL Server'
+Assert-That ($null -ne (Get-Extract '{"workload":"lower","Other":{"Workload":"inner"}}') -and $null -eq (Get-Extract '{"workload":"lower"}').Service) 'names are matched exactly, at the top level only'
+
+# The fields the engine counts for the new-field scan.
+$walk = [AuditSearch.FieldWalk]::new()
+foreach ($j in '{"a":1,"o":{"b":"x","l":[{"c":1},{"c":2,"d":null}]},"t":["p","q"]}', '{"a":2,"":1,"q\"x":2}', '[1]') { $walk.Add([System.Text.Json.JsonDocument]::Parse($j).RootElement) }
+$p = @{}; foreach ($x in $walk.Paths()) { $p["$($x.TList)|$($x.Path)|$($x.Kind)"] = $x }
+Assert-That ($p['|$."a"|V'].Times -eq 2 -and $p['|$."o"|O'].Times -eq 1 -and $p['|$."o"."b"|V'].El -eq 'o.b') 'the engine counts each value and object by its path'
+Assert-That ($p['|$."o"."l"|A'].Times -eq 1 -and $p['$."o"."l"[*]|$."c"|V'].Times -eq 2 -and $p['$."o"."l"[*]|$."c"|V'].TEl -eq 'o.l[]' -and $p['$."t"[*]|$|V'].Times -eq 2) 'a list is a table of its own, its items counted in it'
+Assert-That ($p['|$.""|K'].Times -eq 1 -and $p['|$."q"x"|K'].Times -eq 1) 'a name a JSON path cannot hold is counted as that'
+$walk = [AuditSearch.FieldWalk]::new(); $walk.Add([System.Text.Json.JsonDocument]::Parse('{"' + [char] 0x4E2D + '":1}').RootElement)
+Assert-That ($walk.Declined -and $null -eq $walk.Paths()) 'a name SQL Server''s collation might read differently stops the count: the procedure scans that window itself'
+$deep = [System.Text.Json.JsonDocument]::Parse(('{"d":' * 20) + '1' + ('}' * 20)).RootElement
+$walk = [AuditSearch.FieldWalk]::new(); $walk.Add($deep)
+Assert-That (@($walk.Paths() | Where-Object Kind -eq 'D').Count -eq 1 -and @($walk.Paths() | Where-Object Kind -eq 'O').Count -eq 15) 'an object past the depth limit is counted and not followed'
+
+# When landed windows are merged during the download.
+Assert-That (-not (Test-WindowMergeDue -Rows 0 -Windows 0 -WaitedSeconds 900)) 'no window waiting: no round'
+Assert-That (Test-WindowMergeDue -Rows 150000 -Windows 1 -WaitedSeconds 2) 'enough records waiting: a round now'
+Assert-That (-not (Test-WindowMergeDue -Rows 5000 -Windows 2 -WaitedSeconds 20)) 'a few records, just landed: wait for more'
+Assert-That (Test-WindowMergeDue -Rows 5000 -Windows 2 -WaitedSeconds 61) 'a few records waiting a minute: a round'
+
 # The merge's line: the step it is on, in words, and for how long.
 $hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(95)) -InStep ([timespan]::FromSeconds(80)) -Step 'Merge step 1 of 5: looking for new fields in 1,599,850 downloaded record(s).'
 Assert-That ($hb -like 'Merge running for 1m35s | step 1 of 5 (looking for new fields in 1,599,850 downloaded record(s)) for 1m20s*') "the merge's line names its step and how long it has been on it ($hb)"
 $hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(400)) -InStep ([timespan]::FromSeconds(200)) -Step 'Merge step 5 of 5: making every field of the new records searchable (210 s so far).'
 Assert-That ($hb -like '*step 5 of 5 (making every field of the new records searchable) for 3m20s*') "and leaves out the step's own seconds ($hb)"
 Assert-That ((Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(30)) -InStep ([timespan]::FromSeconds(30)) -Step 'starting') -like '*| starting for 0m30s*') 'before its first step it says starting'
+$w = Format-MergeWritten -Step 'Merge step 4 of 5: adding 1,029,024 new record(s) (0 already held; 5 s so far).' -Before @{ Records = 100; Fields = 100; Lists = 7 } -Now @{ Records = 412100; Fields = 100; Lists = 7 } -Adding 1029024
+Assert-That ($w -eq '412,000 of 1,029,024 record(s) written so far') "while records are added the heartbeat counts them ($w)"
+$w = Format-MergeWritten -Step 'Merge step 5 of 5: making every field of the new records searchable (102 s so far).' -Before @{ Records = 100; Fields = 100; Lists = 7 } -Now @{ Records = 1029124; Fields = 250100; Lists = 3007 } -Adding 1029024
+Assert-That ($w -eq '3,000 list row(s), then 250,000 of 1,029,024 record(s) made searchable so far') "and counts the field rows of the last step ($w)"
+Assert-That ($null -eq (Format-MergeWritten -Step 'Merge step 5 of 5: x' -Before $null -Now $null)) 'with no counts to read it says nothing'
+$hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(400)) -InStep ([timespan]::FromSeconds(200)) -Step 'Merge step 5 of 5: making every field of the new records searchable (210 s so far).' -Written $w
+Assert-That ($hb -like '*| step 5 of 5 *| 3,000 list row(s), then 250,000 of 1,029,024 record(s) made searchable so far' -and $hb -notlike '*prints its counts*') "the counts take the place of the heartbeat's last part ($hb)"
 Assert-That ((Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(30)) -InStep ([timespan]::FromSeconds(10)) -Step 'Merge waiting: another merge holds the lock') -like '*| waiting for another merge for 0m10s*') 'and says when it waits for another merge'
 
 

@@ -11,7 +11,9 @@
          data can be loaded again from Purview for as long as Purview keeps it).
       2. Runs every script in sql\ in order.
       3. Stores the settings given: -RetentionDays (180 unless set), -FirstLoadDays (0, the retention boundary,
-         unless set) and -ReportingTimeZone (UTC unless set).
+         unless set) and -ReportingTimeZone (UTC unless set). -DatabaseMaxDop sets how many cores a query in this
+         database may use, over the server's own setting (for a server kept at MAXDOP 1, as SharePoint asks).
+         Without it the database is left as it is.
       4. Gives -ServiceAccount (the account the scheduled load runs as) ownership of the build, and adds
          -WebAppAccount (the site's application pool account) to the role AuditSearchWebApp, which can run the
          search procedures and cannot select the records.
@@ -39,7 +41,11 @@ param(
     # How far back a source never loaded starts: 1 to 180 days, or 0 for the retention boundary. Records then
     # build up to RetentionDays as the days pass. Kept as it is when not given.
     [ValidateRange(0, 180)] [int] $FirstLoadDays,
-    [string] $ReportingTimeZone
+    [string] $ReportingTimeZone,
+    # The cores one query in this database may use (ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP), over the
+    # server's max degree of parallelism; 0 hands it back to the server. Only this database: a server kept at 1 for
+    # SharePoint keeps its other databases at 1. Kept as it is when not given.
+    [ValidateRange(0, 64)] [int] $DatabaseMaxDop
 )
 
 Set-StrictMode -Version Latest
@@ -176,6 +182,32 @@ function Enable-RowVersioning {
     finally { $probe.Dispose() }
 }
 
+function Get-DatabaseMaxDop {
+    <# How many cores one query in the database may use: its own MAXDOP, else the server's (0: all of them). #>
+    $row = Invoke-InstallSql -Scalar -Sql @'
+DECLARE @cpus INT = 0;   -- needs VIEW SERVER STATE; 0 when the account cannot see it
+BEGIN TRY SELECT @cpus = cpu_count FROM sys.dm_os_sys_info; END TRY BEGIN CATCH END CATCH;
+SELECT CONCAT(CAST((SELECT value FROM sys.database_scoped_configurations WHERE name = N'MAXDOP') AS INT), N'|',
+              CAST((SELECT value_in_use FROM sys.configurations WHERE name = N'max degree of parallelism') AS INT), N'|', @cpus);
+'@
+    $db, $server, $cpus = ([string] $row).Split('|') | ForEach-Object { [int] $_ }
+    return [pscustomobject]@{ Database = $db; Server = $server; Cpus = $cpus; Text = (Format-MaxDop -Database $db -Server $server -Cpus $cpus) }
+}
+
+function Format-MaxDop {
+    <# The cores a query in the database may use, in words. Pure, for the tests. #>
+    param([int] $Database, [int] $Server, [int] $Cpus)
+    # Cpus 0: not known (the account cannot see it).
+    $n = if ($Database -gt 0) { $Database } elseif ($Server -gt 0) { $Server } else { $Cpus }
+    if ($Cpus -gt 0) { $n = [Math]::Min($n, $Cpus) }
+    $why = if ($Database -gt 0) { "this database's MAXDOP $Database" } elseif ($Server -gt 0) { "the server's MAXDOP $Server" } else { 'MAXDOP 0, all of them' }
+    $text = if ($Cpus -gt 0) { "A query in this database may use $n of the server's $Cpus core(s) ($why)." }
+            elseif ($n -gt 0) { "A query in this database may use up to $n core(s) ($why)." }
+            else { "A query in this database may use every core of the server ($why)." }
+    if ($n -eq 1 -and $Cpus -ne 1) { $text += ' Merges and searches run on one core: -DatabaseMaxDop gives this database more without changing the server.' }
+    return $text
+}
+
 function Invoke-Main {
     [CmdletBinding(SupportsShouldProcess)]
     param()
@@ -222,6 +254,14 @@ function Invoke-Main {
             [void] (Set-InstallSetting -Name 'FirstLoadDays' -Given ([string] $FirstLoadDays) -Default '0')
             Write-Step $(if ($FirstLoadDays -gt 0) { "A source never loaded starts $FirstLoadDays day(s) back; records build up to $days day(s) from there." } else { 'A source never loaded starts at the retention boundary.' })
         }
+
+        if ($script:Given.ContainsKey('DatabaseMaxDop')) {
+            if ($PSCmdlet.ShouldProcess($Database, "Set the database's MAXDOP to $DatabaseMaxDop")) {
+                Invoke-InstallSql -Sql "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = $([int] $DatabaseMaxDop);"
+            }
+        }
+        $cores = Get-DatabaseMaxDop
+        Write-Step $cores.Text
 
         # The scheduled load runs the schema scripts at every start and bulk loads: it owns the build.
         if ($ServiceAccount) { Grant-DatabaseAccess -Account $ServiceAccount -Role 'db_owner' }
