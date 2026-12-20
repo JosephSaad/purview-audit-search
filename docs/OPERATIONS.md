@@ -88,9 +88,13 @@ already downloaded are not downloaded again.
 
 **"Chosen as the deadlock victim" in the log.** SQL Server stopped the merge because it and another piece of
 work each held what the other needed. Nothing of that merge was kept. The load runs the merge again by itself,
-up to four times, waiting a little longer each time, and the merge asks SQL Server to stop the other side first
-(a search or a page of the site, which is simply run again). Only if all four are stopped does the load fail;
-run the pipeline again and it resumes at the merge.
+up to four times, on one core: it sets the database's MAXDOP to 1 for that merge and puts it back when the merge
+ends (the log says both; searches run on one core meanwhile). A deadlock that names "communication buffer" is
+between the threads of one query and comes back at the same place however often the merge is repeated; on one
+core it cannot happen. The value to put back is kept in `audit.PipelineSetting` (`MaxDopToRestore`) while the
+merge runs, so a run that is killed meanwhile has it put back by the next. If the load's account may not change
+the setting, the log says so and the merge is repeated as it was; then set it by hand
+(`ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;`), run the pipeline, and set it back when the load is merged.
 
 **"Submission budget reached" in the log.** The load used its allowance of audit searches (100 in any 24 hours
 unless changed). It waits until the oldest search is 24 hours old, then carries on; the log gives the time. The

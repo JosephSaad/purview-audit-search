@@ -329,6 +329,10 @@ Assert-That (-not (Test-DeadlockError ([pscustomobject]@{ Number = 1222; Message
 Assert-That (-not (Test-DeadlockError $null)) 'nor is no error'
 $mergeFn = (Get-Command Invoke-MergeWithProgress).Definition
 Assert-That ($mergeFn -match 'Test-DeadlockError' -and $mergeFn -match 'MaxAttempts' -and $mergeFn -match 'Start-Sleep') 'the merge is run again after a deadlock, a limited number of times, after a wait'
+Assert-That ($mergeFn -match 'Enter-SerialMerge' -and $mergeFn -match 'finally \{ if \(\$serial\) \{ Restore-DatabaseMaxDop \} \}') 'on one core, and the database gets its MAXDOP back however the merge ends'
+$serialFn = (Get-Command Enter-SerialMerge).Definition
+Assert-That ($serialFn.IndexOf('MaxDopToRestore') -ge 0 -and $serialFn.IndexOf('MaxDopToRestore') -lt $serialFn.IndexOf('SET MAXDOP = 1')) 'the value to put back is noted before MAXDOP is changed'
+Assert-That ((Get-Command Invoke-Main).Definition -match 'Initialize-AuditSearchDatabase\s+Restore-DatabaseMaxDop') 'and every run starts by putting back what a killed run left'
 Assert-That ((Get-Content -Raw (Join-Path $root 'sql/Create-AuditSearchLoadProcedure.sql')) -match 'SET DEADLOCK_PRIORITY HIGH;') 'the merge asks SQL Server to stop the other side of a deadlock first'
 $sourceReads = @(Select-String -Path (Join-Path $root 'Invoke-AuditSearchLoad.ps1') -Pattern 'SELECT SourceKey, .* FROM audit\.Source\b')
 Assert-That ($sourceReads.Count -ge 2 -and @($sourceReads | Where-Object { $_.Line -notmatch 'SkipToUtc' }).Count -eq 0) 'every read of the sources by the loader reads where a source skips to (a run with a load left unfinished failed without it)'

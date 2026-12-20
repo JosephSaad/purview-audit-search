@@ -879,22 +879,73 @@ function Invoke-MergeWithProgress {
         merge of millions of records never looks like a hung run. Each step is also written to the load's row for
         Admin > Health. Its errors are thrown as Invoke-Sql throws them.
 
-        A merge that SQL Server stops as the victim of a deadlock is run again, after a wait that grows, up to
-        MaxAttempts times in all: the merge is one transaction, so a stopped one has left nothing behind, and
-        running it again is what the next run would do anyway.
+        A merge that SQL Server stops as the victim of a deadlock is run again, up to MaxAttempts times in all:
+        the merge is one transaction, so a stopped one has left nothing behind. It is run again on one core
+        (the database's MAXDOP set to 1 for that merge, and put back after it): a deadlock that names
+        "communication buffer" is between the threads of one query, comes back at the same place however often
+        the merge is repeated, and cannot happen on one core.
     #>
     param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15, [int] $MaxAttempts = 4, [int] $RetryWaitSeconds = 30,
           [string] $Sql = 'EXEC audit.usp_MergeAuditSearchLoad;')
     Write-Log 'Merging the load into the record table...'
     Write-MergeCoreCount
-    for ($attempt = 1; ; $attempt++) {
-        $ex = Invoke-MergeAttempt -LoadId $LoadId -HeartbeatSeconds $HeartbeatSeconds -Sql $Sql
-        if (-not $ex) { return }
-        if ($attempt -ge $MaxAttempts -or -not (Test-DeadlockError $ex)) { throw $ex }
-        $wait = $RetryWaitSeconds * $attempt
-        Write-Log ('The merge was stopped by SQL Server as the victim of a deadlock (attempt {0} of {1}); nothing of it was kept. Running it again in {2} s. {3}' -f $attempt, $MaxAttempts, $wait, $ex.Message) -Level WARN
-        Start-Sleep -Seconds $wait
+    $serial = $false
+    try {
+        for ($attempt = 1; ; $attempt++) {
+            $ex = Invoke-MergeAttempt -LoadId $LoadId -HeartbeatSeconds $HeartbeatSeconds -Sql $Sql
+            if (-not $ex) { return }
+            if ($attempt -ge $MaxAttempts -or -not (Test-DeadlockError $ex)) { throw $ex }
+            $wait = $RetryWaitSeconds * $attempt
+            Write-Log ('The merge was stopped by SQL Server as the victim of a deadlock (attempt {0} of {1}); nothing of it was kept. Running it again on one core in {2} s. {3}' -f $attempt, $MaxAttempts, $wait, $ex.Message) -Level WARN
+            Start-Sleep -Seconds $wait
+            if (-not $serial) { $serial = Enter-SerialMerge }
+        }
     }
+    finally { if ($serial) { Restore-DatabaseMaxDop } }
+}
+
+function Enter-SerialMerge {
+    <#
+        Sets the database's MAXDOP to 1 for a merge run again after a deadlock, and notes the value to put back in
+        audit.PipelineSetting (MaxDopToRestore) first, so a run that is killed meanwhile has it put back by the
+        next. True when the database is now at 1 by this call. Never throws: an account that may not change the
+        setting has the merge run again as it was.
+    #>
+    try {
+        $now = [int] (Invoke-Sql -As Scalar -Sql "SELECT CAST(value AS INT) FROM sys.database_scoped_configurations WHERE name = N'MAXDOP'")
+        if ($now -eq 1) { Write-Log 'The database is at MAXDOP 1 already: the merge is run again as it is.'; return $false }
+        Invoke-Sql -Sql @'
+MERGE audit.PipelineSetting AS t USING (SELECT N'MaxDopToRestore' AS Name, @v AS Value) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = s.Value, UpdatedUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
+'@ -Parameters @{ '@v' = [string] $now }
+        Invoke-Sql -Sql 'ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;'
+        Write-Log ("The database's MAXDOP is set to 1 for this merge (it was $now) and is put back when the merge ends. Searches run on one core meanwhile.") -Level WARN
+        return $true
+    }
+    catch {
+        Write-Log ('The database''s MAXDOP could not be set to 1, so the merge is run again as it was: ' + $_.Exception.GetBaseException().Message) -Level WARN
+        try { Invoke-Sql -Sql "DELETE FROM audit.PipelineSetting WHERE Name = N'MaxDopToRestore';" } catch { Write-Verbose $_.Exception.Message }
+        return $false
+    }
+}
+
+function Restore-DatabaseMaxDop {
+    <#
+        Puts back the database's MAXDOP noted by Enter-SerialMerge, at the merge's end and at the start of every
+        run (for a run that was killed during such a merge). Nothing to do when nothing is noted. Never throws.
+    #>
+    try {
+        $v = Invoke-Sql -As Scalar -Sql "SELECT Value FROM audit.PipelineSetting WHERE Name = N'MaxDopToRestore'"
+        if ($null -eq $v -or $v -is [DBNull]) { return }
+        $n = 0
+        if ([int]::TryParse([string] $v, [ref] $n) -and $n -ge 0 -and $n -le 64) {
+            Invoke-Sql -Sql "ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = $n;"
+            Write-Log "The database's MAXDOP is put back to $n."
+        }
+        Invoke-Sql -Sql "DELETE FROM audit.PipelineSetting WHERE Name = N'MaxDopToRestore';"
+    }
+    catch { Write-Log ('The database''s MAXDOP could not be put back; it stays at 1 until the next run, or Install-AuditSearch.ps1 -DatabaseMaxDop: ' + $_.Exception.GetBaseException().Message) -Level ERROR }
 }
 
 function Test-DeadlockError {
@@ -1196,6 +1247,7 @@ function Invoke-Main {
     $runLock = Enter-RunLock
     try {
         Initialize-AuditSearchDatabase
+        Restore-DatabaseMaxDop
         Invoke-Run
     }
     finally { if ($runLock) { $runLock.Dispose() } }

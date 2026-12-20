@@ -2,21 +2,23 @@
 
 ## 1.1.10 - 2026-12-20
 
-A merge stopped by a deadlock is run again by the load, in place of failing the run.
+A merge stopped by a deadlock is run again by the load on one core, in place of failing the run.
 
-Seen on a server loading 12 million records a day with MAXDOP 8: the merge of a load ended with "Transaction was deadlocked on lock | communication buffer resources with another process and has been chosen as the deadlock victim", and the run failed. Nothing was lost (the merge is one transaction, and the next run resumed it), but the run stopped there and the sources behind it waited for the next one.
+Seen on a server loading 12 million records a day with MAXDOP 8: the merge of one load ended with "Transaction was deadlocked on lock | communication buffer resources with another process and has been chosen as the deadlock victim", and the run failed. Run again, the same merge failed the same way at the same place, 96 seconds into step 2. Nothing was lost (the merge is one transaction), but that load could not be merged and every source waited behind it. A deadlock that names "communication buffer" is between the threads of one query: it does not happen when the query runs on one core.
 
 **Install over 1.1.2 to 1.1.9:** the upgrade guide has the steps. Stop the load, run the database installer, copy the site.
 
 ### Fixed
 
-- **A merge that is the victim of a deadlock is run again.** Up to four times in all, after 30, 60 and 90 seconds, with a warning in the log each time. Any other error fails the run at once, as before.
+- **A merge that is the victim of a deadlock is run again, on one core.** The load sets the database's MAXDOP to 1 for that merge and puts it back when the merge ends, whether it finished or not; the log says both. Up to four tries in all. Any other error fails the run at once, as before. The value to put back is kept in `audit.PipelineSetting` (`MaxDopToRestore`) meanwhile, and every run starts by putting back what a killed run left.
 - **The merge asks to win a deadlock** (`SET DEADLOCK_PRIORITY HIGH` in `audit.usp_MergeAuditSearchLoad`): SQL Server stops the other side first, a search or a page of the site, which is run again in seconds where a merge of millions of records is not.
 - **A deadlock during the download no longer turns off the work done during it.** A field scan or a round of windows stopped by a deadlock is done again, up to three times in a load; before, the first one left all the rest to the merge at the end.
 
 ### Known limits
 
-- **Tested with a deadlock made on purpose** (two sessions taking two rows in opposite order), not with the parallel-query deadlock the server showed, which could not be made to happen here. The error is the same one, 1205.
+- **Why that merge deadlocks with itself is not known.** It could not be made to happen here, so the statement at fault is not fixed: the merge of such a load is run a second time, on one core, and that merge is slower. Tested with a deadlock made on purpose (two sessions taking two rows in opposite order), which raises the same error, 1205; that the one-core merge gets past the server's deadlock is expected, not shown.
+- **While such a merge runs, searches run on one core too**: the setting is the database's.
+- **An account that may not change the database's MAXDOP** has the merge repeated as it was, with a warning. docs/OPERATIONS.md has the two lines to run by hand.
 - **A search that loses a deadlock to the merge fails** with the site's usual reference; run it again.
 - **The retry is not in the purge or the installer.** A deadlock there fails the step as before; the next run does it again.
 
