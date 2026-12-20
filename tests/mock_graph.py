@@ -53,6 +53,7 @@ CFG = {
     "record_types": [],             # e.g. ["sharePointListOperation", "sharePointFileOperation"]: each record has one,
     "record_type_weights": [],      # ...in these proportions (e.g. [9, 1]), and recordTypeFilters selects by them
     "inflate_first_count": 0,       # >0: the first succeeded search reports this many times its records, once
+    "inflate_counts": 0,            # >0: every search reports this many times its records, as a live tenant's SharePoint did (about 1.4)
 }
 if len(sys.argv) > 2:
     CFG.update(json.loads(sys.argv[2]))
@@ -479,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                     n = int(n * CFG["inflate_first_count"])
             obj["recordCountLimit"] = CFG["cap"]
             obj["isRecordCountLimitExceeded"] = n > CFG["cap"]
+            if CFG["inflate_counts"]:
+                n = int(n * CFG["inflate_counts"])
             if CFG["report_approx_count"]:
                 obj["approximateReturnedRecordCount"] = n
         return self.send_json(200, obj)

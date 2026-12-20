@@ -594,6 +594,38 @@ function Write-LoadProgress {
     $Tracker.Rows = $EngineStatus.RowsWritten
 }
 
+function Get-ReportedCountRatio {
+    <#
+        The share of Microsoft's record counts that the source's downloads came to in its last load, from
+        audit.PipelineSetting (ReportedCountRatio.<source>): 0 when none is kept, or what is kept is not a share.
+        Never throws: without it a load judges each download by the count itself, as it always did, and downloads
+        one search before it sends the rest.
+    #>
+    param([Parameter(Mandatory)][string] $SourceKey)
+    try {
+        $v = Invoke-Sql -As Scalar -Parameters @{ '@n' = "ReportedCountRatio.$SourceKey" } -Sql 'SELECT Value FROM audit.PipelineSetting WHERE Name = @n'
+        $r = 0.0
+        if ($null -ne $v -and $v -isnot [DBNull] -and [double]::TryParse([string] $v, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref] $r) -and $r -ge 0.4 -and $r -le 1) { return $r }
+    }
+    catch { Write-Log "The source's usual share of Microsoft's record count could not be read ($($_.Exception.Message)); the count is taken as it is." -Level WARN }
+    return 0.0
+}
+
+function Save-ReportedCountRatio {
+    <# Keeps what a load found for the source's next one. 0 (too few records to tell) keeps what is there. Never throws. #>
+    param([Parameter(Mandatory)][string] $SourceKey, [double] $Ratio)
+    if ($Ratio -lt 0.4 -or $Ratio -gt 1) { return }
+    try {
+        Invoke-Sql -Parameters @{ '@n' = "ReportedCountRatio.$SourceKey"; '@v' = $Ratio.ToString('0.###', [cultureinfo]::InvariantCulture) } -Sql @'
+MERGE audit.PipelineSetting WITH (HOLDLOCK) AS t
+USING (SELECT @n AS Name, @v AS Value) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = s.Value, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
+'@
+    }
+    catch { Write-Log "The source's usual share of Microsoft's record count could not be kept ($($_.Exception.Message)); the next load learns it again." -Level WARN }
+}
+
 function Wait-LoadEngine {
     <# Runs the engine to completion: drains its log, keeps its token fresh, prints progress. Ctrl+C stops it cleanly. #>
     param(
@@ -685,6 +717,7 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
         if ([double] $prev.Rows[0].Hours -gt 0) { $o.SeedRecordsPerHour = [double] $prev.Rows[0].RowsStaged / [double] $prev.Rows[0].Hours }
     }
     $o.InitialWindowHours     = $first
+    $o.ReportedCountRatio     = Get-ReportedCountRatio -SourceKey $SourceRow.SourceKey
     $o.TargetRecordsPerWindow = $TargetRecordsPerWindow
     $o.MaxQueriesInFlight     = $MaxQueriesInFlight
     $o.MaxSubmissionsPer24h   = $MaxSubmissionsPer24h
@@ -708,6 +741,8 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     $scan = New-FieldScan -SourceKey $SourceRow.SourceKey -LoadId $LoadId
     try { $final = Wait-LoadEngine -Engine $engine -Label ($SourceRow.SourceKey + ':') -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } -OnTick { Step-FieldScan -Scan $scan } }
     finally { $engine.Dispose(); Stop-FieldScan -Scan $scan }
+
+    Save-ReportedCountRatio -SourceKey $SourceRow.SourceKey -Ratio $final.ReportedCountRatio
 
     $elapsed = [datetime]::UtcNow - $started
     Write-Log ('{0}: download finished in {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,

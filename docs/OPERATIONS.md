@@ -96,6 +96,15 @@ merge runs, so a run that is killed meanwhile has it put back by the next. If th
 the setting, the log says so and the merge is repeated as it was; then set it by hand
 (`ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;`), run the pipeline, and set it back when the load is merged.
 
+**"Searching these hours again as two halves" in the log.** A search downloaded far fewer records than Purview
+said it had found, so its hours are searched again as two smaller searches; the records already downloaded are
+not lost or stored twice. Once is normal for a source whose counts are not known yet: Microsoft's count runs high
+for some sources, and the load learns by what share from the two halves, keeps it in `audit.PipelineSetting`
+(`ReportedCountRatio.<source>`), and says in the log "record count runs high for this source". If the line keeps
+coming for the same source, its downloads vary by more than the load allows for (under 85% of the usual share):
+send the lines with both numbers to whoever maintains the app. To make a source learn its share again, delete its
+`ReportedCountRatio` row.
+
 **"Submission budget reached" in the log.** The load used its allowance of audit searches (100 in any 24 hours
 unless changed). It waits until the oldest search is 24 hours old, then carries on; the log gives the time. The
 scheduled task is stopped after 20 hours and the next run resumes. While a load waits, the purge step behind it

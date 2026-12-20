@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.12 - 2026-12-20
+
+A search is no longer searched again as two halves because Microsoft's record count for the source runs high.
+
+Seen on a server loading SharePoint: every search downloaded 68% to 82% of the records Purview said it had found. The load takes a download under 85% of the count as cut short and searches its hours again as two halves; the halves came back at the same share, so nothing had been missing. Each search cost three of the day's searches and two downloads, on a tenant where the day's searches are what the load waits for.
+
+**Install over 1.1.2 to 1.1.11:** the upgrade guide has the steps. Stop the load, run the database installer, copy the site. Nothing has to be set.
+
+### Fixed
+
+- **A download is held against what the source's counts usually come to, not against the count itself.** The load works out the share of Microsoft's counts that a source's downloads come to, from the searches it has loaded, and searches hours again only when a download is under 85% of that share. Where the count runs 30% high, a download of 70% of it is whole, and one of 55% is still searched again. A share under 40% is not believed.
+- **What a load finds is kept for the next one** in `audit.PipelineSetting`, a row a source (`ReportedCountRatio.SharePoint`), and the load's log says when a source's counts run high and what its downloads are held against.
+- **A source whose counts are not known yet downloads one search before it sends the rest.** If that one comes back short it is searched again as two halves, once, and what the halves bring settles the share before anything more is sent. Before, a dozen searches went out at once and each was searched twice.
+
+### Known limits
+
+- **A source that really loses a steady share of every download looks the same as one whose count runs high**, and is loaded the same way. The halves are the check: they search the same hours again, and where they bring back more than the first search did, the share stays near 100% and short downloads go on being searched again. Nothing in the logs seen says records are lost; the load cannot prove they are not.
+- **Tested with the mock of the audit API** made to report counts 43% high, not on a live tenant.
+- **The first load after the upgrade learns the share** from one search searched twice, a source; a load left unfinished learns it from the searches it has already loaded, at once.
+- **To make a source learn again**, delete its row: `DELETE FROM audit.PipelineSetting WHERE Name = N'ReportedCountRatio.SharePoint';`
+- **A first load of a new source starts a little slower**: it waits for one download before it sends the other searches.
+
 ## 1.1.11 - 2026-12-20
 
 An audit search is sized to hold a million records, twice what it held: the same load takes about half the searches.

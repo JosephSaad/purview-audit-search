@@ -74,6 +74,7 @@ try {
     $log = [System.Collections.Generic.List[string]]::new()
     $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides $overrides
     $o.Services = [string[]] @('SharePoint')
+    $o.ReportedCountRatio = 1      # a source whose counts are known: its searches go out side by side, so a stop finds some unfinished
     $script:stopRequested = $false
     $first = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log -OnTick {
         param($engine)
@@ -148,6 +149,44 @@ try {
     $splits = @($store.Snapshot() | Where-Object { $_.Status -eq 'Split' -and $_.LastError -like 'fewer records downloaded*' })
     Assert-That ($splits.Count -eq 1) "the one short download was searched again as two halves ($($splits.Count))"
     Assert-That (@($log | Where-Object { $_ -like '*records downloaded of ~*searching these hours again*' }).Count -eq 1) 'and the log says so, with both numbers'
+}
+finally { Stop-MockGraph $mock }
+
+# ---------------------------------------------------------------------------
+Write-Host "`nI. A source whose counts run high: searched again in halves once, then its usual share is known" -ForegroundColor Cyan
+$highCounts = @{ days = 4; first_day_count = 150000; last_day_count = 150000; cap = 1000000; fail_first_query_covering = '2020-01-01T00:00:00Z'; inflate_counts = 1.43 }
+$mock = Start-MockGraph $highCounts
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(4) -Overrides @{ InitialWindowHours = 12; TargetRecordsPerWindow = 110000; AssumedRecordCap = 1000000; MinWindowHours = 0.5 }
+    $o.Services = [string[]] @('SharePoint')
+    $o.RecordTypes = [string[]] @('sharePointFileOperation')
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    Assert-That (-not $run.Task.IsFaulted) 'the run finished without a fault'
+    [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(4) -Label 'I')
+    $splits = @($store.Snapshot() | Where-Object { $_.Status -eq 'Split' -and $_.LastError -like 'fewer records downloaded*' })
+    $loadedI = @($store.Snapshot() | Where-Object Status -eq 'Loaded')
+    Assert-That ($splits.Count -eq 1) "only the first search, at 70% of its count, was searched again as two halves ($($splits.Count) of $($loadedI.Count + $splits.Count) searches)"
+    Assert-That ($loadedI.Count -ge 5) "the searches after it were kept as they came ($($loadedI.Count) loaded)"
+    Assert-That ([math]::Abs($run.Status.ReportedCountRatio - 0.7) -lt 0.02) "the status says what share of the counts was downloaded (got $($run.Status.ReportedCountRatio))"
+    $learned = $run.Status.ReportedCountRatio
+}
+finally { Stop-MockGraph $mock }
+
+$mock = Start-MockGraph $highCounts
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(4) -Overrides @{ InitialWindowHours = 12; TargetRecordsPerWindow = 110000; AssumedRecordCap = 1000000; MinWindowHours = 0.5 }
+    $o.Services = [string[]] @('SharePoint')
+    $o.RecordTypes = [string[]] @('sharePointFileOperation')
+    $o.ReportedCountRatio = $learned
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(4) -Label 'I, next load')
+    Assert-That (@($store.Snapshot() | Where-Object Status -eq 'Split').Count -eq 0) 'the next load, told the share, searches nothing twice'
+    Assert-That (@($log | Where-Object { $_ -like "*record count runs high for this source*" }).Count -eq 1) 'and its log says the count runs high and what it is held against'
+    Assert-That (@($log | Where-Object { $_ -like '*records reported,*downloaded*' }).Count -eq 0) 'with no warning for each search'
 }
 finally { Stop-MockGraph $mock }
 
@@ -253,7 +292,7 @@ $atCap = [AuditSearch.BackfillEngine].GetMethod('IsAtCapUnreported', [System.Ref
 function Test-AtCap { param($Approx, $Flag, [long] $Rows, [long] $Cap = 1000000)
     $w = [AuditSearch.AuditWindow]::new(); $w.ApproxRecords = $Approx
     [AuditSearch.AuditWindow].GetField('CapExceeded', [System.Reflection.BindingFlags] 'NonPublic, Instance').SetValue($w, $Flag)
-    return [bool] $atCap.Invoke($null, @($w, $Rows, $Cap)) }
+    return [bool] $atCap.Invoke($null, @($w, $Rows, $Cap, [double] 1.0)) }
 Assert-That ($null -ne $atCap) 'the engine has the check'
 Assert-That (-not (Test-AtCap -Approx 1000000 -Flag $null -Rows 1000000)) 'a search that found 1,000,000 records and downloaded 1,000,000 is whole: not split'
 Assert-That (-not (Test-AtCap -Approx 1004000 -Flag $null -Rows 998500)) 'nor one a few thousand either side of a million'
@@ -262,7 +301,25 @@ Assert-That (Test-AtCap -Approx 0 -Flag $null -Rows 990000) 'a count of zero is 
 Assert-That (Test-AtCap -Approx 1900000 -Flag $null -Rows 1000000) 'one cut off at the limit, of 1.9 million found, is too'
 Assert-That (-not (Test-AtCap -Approx $null -Flag $false -Rows 1000000)) 'a search the service says is under its limit is kept'
 Assert-That (-not (Test-AtCap -Approx $null -Flag $null -Rows 900000)) 'a download under the limit is kept'
-Assert-That ($engineText -match 'if \(IsAtCapUnreported\(w, st\.Rows, cap\) && w\.Hours > _o\.MinWindowHours \* 2\)') 'the download uses it'
+Assert-That ($engineText -match 'if \(IsAtCapUnreported\(w, st\.Rows, cap, usual\) && w\.Hours > _o\.MinWindowHours \* 2\)') 'the download uses it'
+
+# A download is held against the share of the count the source's downloads usually come to.
+$short = [AuditSearch.BackfillEngine].GetMethod('IsShortDownload', [System.Reflection.BindingFlags] 'NonPublic, Static')
+$clamp = [AuditSearch.BackfillEngine].GetMethod('ClampRatio', [System.Reflection.BindingFlags] 'NonPublic, Static')
+$ratioOf = [AuditSearch.BackfillEngine].GetMethod('RatioOf', [System.Reflection.BindingFlags] 'NonPublic, Static')
+function Test-Short { param([long] $Approx, [long] $Rows, [double] $Usual = 1.0)
+    $w = [AuditSearch.AuditWindow]::new(); $w.ApproxRecords = $Approx
+    return [bool] $short.Invoke($null, @($w, $Rows, $Usual)) }
+Assert-That (Test-Short -Approx 126950 -Rows 86566) 'with nothing known of the source, 68% of the count is short'
+Assert-That (-not (Test-Short -Approx 126950 -Rows 86566 -Usual 0.7)) 'for a source whose downloads come to 70% of the count, 68% is whole'
+Assert-That (-not (Test-Short -Approx 142823 -Rows 105148 -Usual 0.7)) 'and so is 74%'
+Assert-That (Test-Short -Approx 126950 -Rows 70000 -Usual 0.7) 'but 55% is short for it too (under 85% of its usual 70%)'
+Assert-That (Test-Short -Approx 126950 -Rows 40000 -Usual 0.1) 'a usual share under 40% is not believed: 32% is short whatever the history'
+Assert-That (-not (Test-Short -Approx 40000 -Rows 10000 -Usual 0.7)) 'a count under 50,000 is not judged, as before'
+Assert-That ([double] $clamp.Invoke($null, @([double] 0)) -eq 1 -and [double] $clamp.Invoke($null, @([double]::NaN)) -eq 1 -and [double] $clamp.Invoke($null, @([double] 1.3)) -eq 1 -and [double] $clamp.Invoke($null, @([double] 0.2)) -eq 0.4) 'a share is kept between 40% and 100%; none is 100%'
+Assert-That ([double] $ratioOf.Invoke($null, @([long] 700000, [long] 1000000)) -eq 0.7 -and [double] $ratioOf.Invoke($null, @([long] 100, [long] 200)) -eq 0) 'the share of a load is downloaded over reported, and nothing when too little was reported'
+Assert-That ($loaderText -match '\$o\.ReportedCountRatio\s*=\s*Get-ReportedCountRatio -SourceKey \$SourceRow\.SourceKey') 'the loader tells the engine the share the source''s last load found'
+Assert-That ($loaderText -match 'Save-ReportedCountRatio -SourceKey \$SourceRow\.SourceKey -Ratio \$final\.ReportedCountRatio') 'and keeps what this load found'
 
 # A load at the boundary skips the hours that would be past it by the time it merges.
 $cutX = [datetime]::new(2026, 11, 19, 22, 40, 0, [DateTimeKind]::Utc); $nowX = [datetime]::new(2026, 12, 19, 22, 40, 0, [DateTimeKind]::Utc)
