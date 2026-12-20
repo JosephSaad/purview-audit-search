@@ -4,7 +4,7 @@
 
 A merge about 11 times faster on several cores, most of its work moved into the download, and two ways to catch up sooner: a source can skip ahead, and a database can use more cores than its server allows.
 
-Measured here on 500,000 SharePoint records (8 cores, SQL Server 2025): the merge took 2,963 s in 1.1.7 and takes 274 s. Looking for new fields went from 314 s to under 1 s, reading the fields from 67 s to 6 s, and making the fields searchable from about 2,500 s to 188 s.
+Measured here on 500,000 SharePoint records (8 cores, SQL Server 2025): the merge took 2,963 s in 1.1.7 and takes 274 s. Looking for new fields went from 314 s to under 1 s, reading the fields from 67 s to 6 s, and making the fields searchable from about 2,500 s to 188 s. With the database at MAXDOP 1 the same merge takes 752 s, about 4 times faster than 1.1.7 on 8 cores.
 
 **Install over 1.1.2 to 1.1.7:** the upgrade guide has the steps. Stop the load, run the database installer (it adds two tables, columns to four more and the new procedures; nothing is rebuilt), copy the files to the job server, rebuild and reinstall the site for its version number, then start the load. On a server kept at MAXDOP 1, add `-DatabaseMaxDop` to the installer.
 
@@ -28,7 +28,7 @@ Measured here on 500,000 SharePoint records (8 cores, SQL Server 2025): the merg
 
 - **A load no longer arrives all at once.** With rounds, its records become searchable while it still downloads, and a load that fails part-way leaves the rounds already merged; its next run finds them already held. Health's figures for a load in progress count the rounds so far.
 - **Rounds help only where windows land at different times.** Windows of one size that download side by side land together near the end, and are then merged by the merge at the end, as before. In a test load of 700,000 records a day here, one round merged 13 of 23 windows during the download and the merge at the end took 48 s in place of 114 s.
-- **The gain from several cores needs `-DatabaseMaxDop` on a server kept at MAXDOP 1.**
+- **The gain from several cores needs `-DatabaseMaxDop` on a server kept at MAXDOP 1.** The one-core figure above was measured while other tests ran on the same computer. 1.1.7 was not measured on one core.
 - **Adding the records themselves is not faster** (80 s for 500,000 here): the record table has eight indexes, and SQL Server maintains them on one core.
 - **Splitting the record table by day, for a purge that drops whole days, is not in this release.**
 - **`-StartDaysBack` was run against a test database only.** Its range is covered by the engine tests; dropping a load left part-way before the skip point was not run.
