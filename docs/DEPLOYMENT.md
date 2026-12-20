@@ -24,9 +24,9 @@ of the load (Admin > Health shows the records held by each source) before you fi
 |---|---|---|---|
 | A day, over 180 days | 0.6 million | 1.7 million | 2.8 million |
 | Data file, at about 2 KB a record: the record, its six indexes and its shredded row | 200 GB | 600 GB | 1,000 GB |
-| Audit searches for the first load, at about 500,000 records each | 200 | 600 | 1,000 |
-| First load at 100 searches a day (the default) | 2 days | 6 days | 10 days |
-| First load at 180 searches a day | 1-2 days | 4 days | 6 days |
+| Audit searches for the first load, at about 1,000,000 records each (`RecordsPerSearch`) | 100 | 300 | 500 |
+| First load at 100 searches a day (the default) | 1 day | 3 days | 5 days |
+| First load at 180 searches a day | 1 day | 2 days | 3 days |
 
 - **Disk.** Create the data file at its full size on fast storage, and give the log 20 GB: each load is one
   transaction of about 5 million records. `tempdb` needs about the same.

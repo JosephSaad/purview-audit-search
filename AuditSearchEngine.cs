@@ -69,7 +69,7 @@ namespace AuditSearch
 
         // Window planning. Microsoft documents a per-query cap of at least
         // 1,000,000 records; past it the query still "succeeds" but stops
-        // generating records. Target well under it.
+        // generating records.
         public double   InitialWindowHours      { get; set; } = 24;
         // Records an hour the source's last load held, when the caller knows it (-1: not known). Known, the first
         // searches are planned from it at once; unknown, one search measures the source before any other is sent.
@@ -77,8 +77,9 @@ namespace AuditSearch
         public double   MinWindowHours          { get; set; } = 0.25;
         public double   MaxWindowHours          { get; set; } = 168;
         // A window's pages can only be read one after another, so one big window is one stream however many are free:
-        // smaller windows download side by side. Each window is also one search of the day's budget, so not too small.
-        public long     TargetRecordsPerWindow  { get; set; } = 500000;
+        // smaller windows download side by side. Each window is also one search of the day's budget, and the budget is
+        // what a big first load waits for: a search is sized to hold a million records, not half of it.
+        public long     TargetRecordsPerWindow  { get; set; } = 1000000;
         public long     AssumedRecordCap        { get; set; } = 1000000;
 
         // Service limits (documented floors: 200 submissions per rolling 24h and
@@ -2015,7 +2016,7 @@ namespace AuditSearch
 
             // Fallback truncation check when the service did not report the cap flag.
             long cap = w.RecordCap > 0 ? w.RecordCap : _o.AssumedRecordCap;
-            if (w.CapExceeded == null && st.Rows >= (long)(cap * 0.98) && w.Hours > _o.MinWindowHours * 2)
+            if (IsAtCapUnreported(w, st.Rows, cap) && w.Hours > _o.MinWindowHours * 2)
             {
                 Log("WARN", string.Format(CultureInfo.InvariantCulture,
                     "{0}: {1:N0} rows is at the ~{2:N0} record cap and the service did not report truncation - discarding this attempt and splitting.",
@@ -2053,6 +2054,15 @@ namespace AuditSearch
              (_windows.TryGetValue(w.ParentWindowId.Value, out var p) && p.LastError != null && p.LastError.StartsWith(ShortSplitReason, StringComparison.Ordinal)));
 
         const string ShortSplitReason = "fewer records downloaded than the search reported";
+
+        /// <summary>
+        /// A download that may have been cut off at the record cap with nothing from the service to say so: no cap flag,
+        /// rows at the cap (98% of it or more), and no count from the search to hold the download against. A search
+        /// that reported its count is judged by that count instead (IsShortDownload): one that found a million records
+        /// and downloaded a million is whole, and is not thrown away to be searched again as two.
+        /// </summary>
+        internal static bool IsAtCapUnreported(AuditWindow w, long rows, long cap) =>
+            w.CapExceeded == null && rows >= (long)(cap * 0.98) && !(w.ApproxRecords.HasValue && w.ApproxRecords.Value > 0 && rows >= w.ApproxRecords.Value * 0.85);
 
         /// <summary>Downloaded under 85% of a reported count of at least 50,000, from a search Microsoft did not mark failed.</summary>
         internal static bool IsShortDownload(AuditWindow w, long rows) =>

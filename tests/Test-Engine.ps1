@@ -240,6 +240,30 @@ Assert-That ((Get-SourceLookback -LookbackHours 4 -LastHours 24 -LastRecords 900
 Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyRecordsPerDay 0 -LastHours 24 -LastRecords 9000000) -eq 24) 'BusyRecordsPerDay 0 turns it off'
 Assert-That ((Get-SourceLookback -LookbackHours 24 -BusyLookbackHours 12 -LastHours 24 -LastRecords 9000000) -eq 12) 'BusyLookbackHours sets how far a busy source reads back'
 
+# A search is sized for a million records, and a whole download at the record limit is kept.
+$engineText = Get-Content -LiteralPath (Join-Path $root 'AuditSearchEngine.cs') -Raw
+$loaderText = Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchLoad.ps1') -Raw
+$pipelineText = Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -Raw
+Assert-That ([AuditSearch.EngineOptions]::new().TargetRecordsPerWindow -eq 1000000) 'the engine sizes a search for 1,000,000 records'
+Assert-That ($loaderText -match '\$TargetRecordsPerWindow\s*=\s*1000000,') 'so does the loader, unless told otherwise'
+Assert-That ($pipelineText -match "TargetRecordsPerWindow = \[long\] \(Get-PipelineSetting -Name 'RecordsPerSearch' -Default 1000000\)") 'the pipeline passes the RecordsPerSearch setting, 1,000,000 when it is not set'
+Assert-That ((Get-FirstWindowSpan -LastHours 24 -LastRecords 4000000) -eq 6) 'a source of 4 million records a day opens with a 6-hour search: 4 searches a day, not 8'
+Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords 1900000).Count -eq 0) 'a load of under two million records stays one search a window'
+$atCap = [AuditSearch.BackfillEngine].GetMethod('IsAtCapUnreported', [System.Reflection.BindingFlags] 'NonPublic, Static')
+function Test-AtCap { param($Approx, $Flag, [long] $Rows, [long] $Cap = 1000000)
+    $w = [AuditSearch.AuditWindow]::new(); $w.ApproxRecords = $Approx
+    [AuditSearch.AuditWindow].GetField('CapExceeded', [System.Reflection.BindingFlags] 'NonPublic, Instance').SetValue($w, $Flag)
+    return [bool] $atCap.Invoke($null, @($w, $Rows, $Cap)) }
+Assert-That ($null -ne $atCap) 'the engine has the check'
+Assert-That (-not (Test-AtCap -Approx 1000000 -Flag $null -Rows 1000000)) 'a search that found 1,000,000 records and downloaded 1,000,000 is whole: not split'
+Assert-That (-not (Test-AtCap -Approx 1004000 -Flag $null -Rows 998500)) 'nor one a few thousand either side of a million'
+Assert-That (Test-AtCap -Approx $null -Flag $null -Rows 1000000) 'a download at the limit with no count and no flag from the service is still searched again as two'
+Assert-That (Test-AtCap -Approx 0 -Flag $null -Rows 990000) 'a count of zero is no count'
+Assert-That (Test-AtCap -Approx 1900000 -Flag $null -Rows 1000000) 'one cut off at the limit, of 1.9 million found, is too'
+Assert-That (-not (Test-AtCap -Approx $null -Flag $false -Rows 1000000)) 'a search the service says is under its limit is kept'
+Assert-That (-not (Test-AtCap -Approx $null -Flag $null -Rows 900000)) 'a download under the limit is kept'
+Assert-That ($engineText -match 'if \(IsAtCapUnreported\(w, st\.Rows, cap\) && w\.Hours > _o\.MinWindowHours \* 2\)') 'the download uses it'
+
 # A load at the boundary skips the hours that would be past it by the time it merges.
 $cutX = [datetime]::new(2026, 11, 19, 22, 40, 0, [DateTimeKind]::Utc); $nowX = [datetime]::new(2026, 12, 19, 22, 40, 0, [DateTimeKind]::Utc)
 $r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 11, 19, 22, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10 -ExpiryMarginHours 1.6

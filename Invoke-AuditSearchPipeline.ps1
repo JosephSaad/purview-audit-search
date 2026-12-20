@@ -154,6 +154,7 @@ function Invoke-Main {
                 TenantId = $tenant; ClientId = $client; CertificateThumbprint = $thumb; LogPath = $loadLog
                 LookbackHours = [int] (Get-PipelineSetting -Name 'LookbackHours' -Default 24)
                 MaxSubmissionsPer24h = [int] (Get-PipelineSetting -Name 'MaxSubmissionsPer24h' -Default 100)
+                TargetRecordsPerWindow = [long] (Get-PipelineSetting -Name 'RecordsPerSearch' -Default 1000000)
                 MaxRunHours = [double] (Get-PipelineSetting -Name 'MaxRunHours' -Default 5)
             }
             # A child process: the engine's compiled type and the Graph session stay out of this one, and its exit code is the step's.
