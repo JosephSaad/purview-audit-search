@@ -90,6 +90,9 @@ and `ReportingTimeZone` (UTC), makes the load's account owner of the data and ad
 - A shorter first load: add `-FirstLoadDays 30`. Each source's first load then reads only the last 30 days, and the
   records build up to `RetentionDays` as the days pass. Set it before the first load runs; it can also be set in
   Admin > Sources, and it applies to any source added later.
+- The server is kept at MAXDOP 1: add `-DatabaseMaxDop 8` (or the cores you can give it). It sets this database's
+  own MAXDOP, so merges and searches use several cores while every other database stays at the server's setting.
+  The installer prints how many cores a query in the database may use.
 - A DBA creates the logins: add `-SkipLogins`.
 - SQL Server uses its own self-signed certificate: add `-TrustServerCertificate` here and in the next two steps.
 

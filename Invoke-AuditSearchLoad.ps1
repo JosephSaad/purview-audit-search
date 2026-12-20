@@ -206,6 +206,8 @@ function Initialize-AuditSearchDatabase {
     # No time limit for the schema: on an upgraded database it builds the search columnstore once, which takes
     # minutes on a large table (the installer does it first when run as the upgrade steps say).
     Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchSchema.sql') -TimeoutSeconds 0
+    # The shred procedures too, in the installer's order: the merge and the work during the download call them.
+    Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchShredProcedure.sql') -TimeoutSeconds 0
     Invoke-SqlScript -Path (Join-Path $PSScriptRoot 'sql' 'Create-AuditSearchLoadProcedure.sql')
 }
 
@@ -327,6 +329,14 @@ function Resolve-LoadRange {
         when it ran (BaseLoadedUtc). A load that ran yesterday over yesterday's data is re-read in full; a load
         that ran today over data five months old missed nothing, and is not re-read at all. Without
         BaseLoadedUtc the whole lookback is taken.
+
+        ExpiryMarginHours: how long the load is expected to take. The boundary moves on while it runs, and a record
+        past the boundary when the merge runs is left out, so a load starting at the boundary starts this much past
+        it instead (the boundary plus the margin, cut to its hour): the hours it skips would be gone before they could
+        be searched. Never more than 12 hours.
+
+        NotBeforeUtc (audit.Source.SkipToUtc): the load starts no earlier than this, cut to its hour, whether the
+        source has data or not: the time before it is skipped, and stays unloaded.
         Returns $null when there is nothing to load. Pure, for the tests.
     #>
     param(
@@ -336,10 +346,12 @@ function Resolve-LoadRange {
         [int] $LookbackHours = 24,
         [Nullable[datetime]] $BaseLoadedUtc,
         [double] $MaxLoadHours = 0,
-        [int] $FirstLoadDays = 0
+        [int] $FirstLoadDays = 0,
+        [double] $ExpiryMarginHours = 0,
+        [Nullable[datetime]] $NotBeforeUtc
     )
     $end = [datetime]::new($NowUtc.Year, $NowUtc.Month, $NowUtc.Day, $NowUtc.Hour, 0, 0, [DateTimeKind]::Utc)
-    $c = $RetentionCutoffUtc
+    $c = $RetentionCutoffUtc.AddHours([Math]::Min(12, [Math]::Max(0, $ExpiryMarginHours)))
     # The boundary cut to its hour, so windows start on whole hours.
     $floor = [datetime]::new($c.Year, $c.Month, $c.Day, $c.Hour, 0, 0, [DateTimeKind]::Utc)
     if ($null -eq $BaseEndUtc) {
@@ -356,6 +368,11 @@ function Resolve-LoadRange {
         }
         $start = $base.AddHours(-$back)
         if ($start -lt $floor) { $start = $floor }
+    }
+    if ($null -ne $NotBeforeUtc) {
+        $nb = [datetime]::SpecifyKind([datetime] $NotBeforeUtc, [DateTimeKind]::Utc)
+        $nb = [datetime]::new($nb.Year, $nb.Month, $nb.Day, $nb.Hour, 0, 0, [DateTimeKind]::Utc)
+        if ($nb -gt $start) { $start = $nb }
     }
     if ($MaxLoadHours -gt 0 -and $start.AddHours($MaxLoadHours) -lt $end) { $end = $start.AddHours($MaxLoadHours) }
     if ($end -le $start) { return $null }
@@ -395,7 +412,7 @@ function Get-FirstLoadSetting {
 }
 
 function Get-EnabledSource {
-    $rows = Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled FROM audit.Source ORDER BY SortOrder, SourceKey'
+    $rows = Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled, SkipToUtc FROM audit.Source ORDER BY SortOrder, SourceKey'
     $all = @($rows.Rows)
     if ($Source) {
         foreach ($s in $Source) {
@@ -584,7 +601,8 @@ function Wait-LoadEngine {
         [scriptblock] $Reauthenticate,
         [int] $ProgressSeconds = 15,
         [string] $Label = '',
-        [int] $PollMilliseconds = 500
+        [int] $PollMilliseconds = 500,
+        [scriptblock] $OnTick
     )
     $task = $Engine.Start()
     $tracker = @{ Time = [datetime]::UtcNow; Rows = 0; FirstRow = $null; Label = $Label }
@@ -621,6 +639,7 @@ function Wait-LoadEngine {
                 Write-LoadProgress -EngineStatus $Engine.GetStatus() -Tracker $tracker
                 $lastProgress = $now
             }
+            if ($OnTick) { & $OnTick }
         }
     }
     finally {
@@ -645,7 +664,7 @@ function Wait-LoadEngine {
 # ===========================================================================
 
 function Invoke-SourceDownload {
-    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $Start, [Parameter(Mandatory)][datetime] $End, [string[]] $Lanes)
+    param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $Start, [Parameter(Mandatory)][datetime] $End, [string[]] $Lanes, [int] $LoadId)
     $o = [AuditSearch.EngineOptions]::new()
     if ($GraphBaseUrl) { $o.GraphBaseUrl = $GraphBaseUrl }
     $o.RangeStartUtc          = $Start
@@ -679,13 +698,15 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     $o.PriorSubmissionsUtc = [datetime[]] @($prior.Rows | ForEach-Object { [datetime]::SpecifyKind($_.SubmittedUtc, [DateTimeKind]::Utc) })
 
     $store = [AuditSearch.SqlWindowStore]::new($script:SqlConnStr, '[audit].[LoadWindow]')
+    $store.FieldPathTable = '[audit].[LoadFieldPath]'
     $sink  = [AuditSearch.SqlBatchSink]::new($script:SqlConnStr, '[audit].[LoadStage]')
     $engine = [AuditSearch.BackfillEngine]::new($o, $store, $sink, $null)
     $engine.SetAccessToken($script:CurrentGraphToken)
 
     $started = [datetime]::UtcNow
-    try { $final = Wait-LoadEngine -Engine $engine -Label ($SourceRow.SourceKey + ':') -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } }
-    finally { $engine.Dispose() }
+    $scan = New-FieldScan -SourceKey $SourceRow.SourceKey -LoadId $LoadId
+    try { $final = Wait-LoadEngine -Engine $engine -Label ($SourceRow.SourceKey + ':') -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } -OnTick { Step-FieldScan -Scan $scan } }
+    finally { $engine.Dispose(); Stop-FieldScan -Scan $scan }
 
     $elapsed = [datetime]::UtcNow - $started
     Write-Log ('{0}: download finished in {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,
@@ -696,18 +717,152 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     return $final
 }
 
+function Test-WindowMergeDue {
+    <# Whether the windows that have landed and wait to be merged are worth a round now: enough records, or waiting long enough. Pure, for the tests. #>
+    param([long] $Rows, [int] $Windows, [int] $WaitedSeconds, [long] $MinRows = 100000, [int] $MaxWaitSeconds = 60)
+    if ($Windows -le 0) { return $false }
+    return ($Rows -ge $MinRows) -or ($WaitedSeconds -ge $MaxWaitSeconds)
+}
+
+function New-FieldScan {
+    <#
+        The work done on the load's windows while the rest still download, on a connection of its own, one job at
+        a time: each window that has landed is looked through for new fields (audit.usp_DiscoverShredField
+        @WindowId, which reads the fields the engine counted and adds a column for a new one), and the windows
+        looked through are merged into the record table in rounds (audit.usp_MergeAuditSearchLoad @Partial = 1).
+        The load's own merge then has only the last windows left. A failure is logged and leaves the rest to that
+        merge, which does all of it, as it always did.
+
+        Off without row versioning (read committed snapshot): the jobs read the stage table the download is
+        writing, and would wait on its writers and they on the jobs. The installer turns row versioning on.
+        The setting MergeDuringDownload = 0 keeps the field scan and leaves the merging to the end.
+    #>
+    param([Parameter(Mandatory)][string] $SourceKey, [int] $LoadId, [int] $IdleSeconds = 5)
+    $scan = @{ SourceKey = $SourceKey; LoadId = $LoadId; Run = $null; Kind = $null; Window = $null; Next = [datetime]::MinValue; IdleSeconds = $IdleSeconds
+               Off = $false; Merge = $true; Scanned = 0; Records = 0L; Rounds = 0 }
+    try {
+        $rcsi = [int] (Invoke-Sql -As Scalar -Sql 'SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE database_id = DB_ID()')
+        if ($rcsi -ne 1) {
+            $scan.Off = $true
+            Write-Log 'Row versioning is off in this database, so the windows are scanned and merged when the download ends, not during it. Install-AuditSearch.ps1 turns it on (run it while no load runs).' -Level WARN
+        }
+        elseif ([int] (Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'MergeDuringDownload', 1)") -eq 0) {
+            $scan.Merge = $false
+            Write-Log 'MergeDuringDownload is 0: the windows are merged when the download ends.'
+        }
+    }
+    catch { $scan.Off = $true; Write-Log ('The work during the download is off, left to the merge: ' + $_.Exception.Message) -Level WARN }
+    return $scan
+}
+
+function Step-FieldScan {
+    <# One look: a finished job is reported, and the next started (a window to scan first, else a round to merge). #>
+    param([Parameter(Mandatory)][hashtable] $Scan)
+    if ($Scan.Off) { return }
+    if ($Scan.Run) {
+        foreach ($m in $Scan.Run.Drain()) { Write-Log ('SQL: ' + $m) -Level $(if ($m -like 'Window merge:*') { 'INFO' } else { 'DEBUG' }) }
+        if (-not $Scan.Run.Task.IsCompleted) { return }
+        if ($Scan.Run.Task.IsFaulted) {
+            $what = if ($Scan.Kind -eq 'scan') { 'Field scan of window {0}' -f $Scan.Window.WindowId } else { 'Merging windows during the download' }
+            Write-Log ('{0} failed, left to the merge at the end: {1}' -f $what, $Scan.Run.Task.Exception.GetBaseException().Message) -Level WARN
+            $Scan.Off = $true
+        }
+        elseif ($Scan.Kind -eq 'scan') {
+            $Scan.Scanned++; $Scan.Records += $Scan.Window.Rows
+            Write-Log ('Fields of window {0} ({1:N0} records) scanned in {2}, during the download: {3} window(s) so far.' -f $Scan.Window.WindowId, $Scan.Window.Rows, (Format-Duration ([datetime]::UtcNow - $Scan.Run.StartedUtc)), $Scan.Scanned) -Level DEBUG
+        }
+        else { $Scan.Rounds++ }
+        $Scan.Run = $null
+        $Scan.Next = [datetime]::UtcNow     # a job has just ended: look for the next at once, not after the idle wait
+        return
+    }
+    if ([datetime]::UtcNow -lt $Scan.Next) { return }
+    $Scan.Next = [datetime]::UtcNow.AddSeconds($Scan.IdleSeconds)
+    try {
+        $t = Invoke-Sql -As Table -Sql @'
+SELECT TOP (1) w.WindowId, ISNULL(w.RowsLoaded, 0) AS Rows
+FROM audit.LoadWindow AS w
+WHERE w.Status = 'Loaded'
+  AND NOT EXISTS (SELECT 1 FROM audit.LoadFieldScan AS f WHERE f.WindowId = w.WindowId AND f.Attempt = w.Attempts)
+ORDER BY w.WindowId;
+'@
+        if ($t.Rows.Count -gt 0) {
+            $Scan.Window = @{ WindowId = [long] $t.Rows[0].WindowId; Rows = [long] $t.Rows[0].Rows }
+            $key = $Scan.SourceKey.Replace("'", "''")
+            $load = if ($Scan.LoadId) { [string] $Scan.LoadId } else { 'NULL' }
+            $Scan.Kind = 'scan'
+            $Scan.Run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, ("EXEC audit.usp_DiscoverShredField @SourceKey = '{0}', @LoadId = {1}, @WindowId = {2};" -f $key, $load, $Scan.Window.WindowId), 0)
+            return
+        }
+        if (-not $Scan.Merge) { return }
+        $w = Invoke-Sql -As Table -Sql @'
+SELECT COUNT(*) AS Windows, ISNULL(SUM(ISNULL(w.RowsLoaded, 0)), 0) AS Rows,
+       ISNULL(DATEDIFF(SECOND, MIN(ISNULL(w.CompletedUtc, w.UpdatedUtc)), SYSUTCDATETIME()), 0) AS Waited
+FROM audit.LoadWindow AS w
+WHERE w.Status = 'Loaded' AND (w.MergedAttempt IS NULL OR w.MergedAttempt <> w.Attempts)
+  AND EXISTS (SELECT 1 FROM audit.LoadFieldScan AS f WHERE f.WindowId = w.WindowId AND f.Attempt = w.Attempts);
+'@
+        if (Test-WindowMergeDue -Rows ([long] $w.Rows[0].Rows) -Windows ([int] $w.Rows[0].Windows) -WaitedSeconds ([int] $w.Rows[0].Waited)) {
+            $Scan.Kind = 'merge'
+            $Scan.Run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, 'EXEC audit.usp_MergeAuditSearchLoad @Partial = 1;', 0)
+        }
+    }
+    catch { Write-Log ('The work during the download stopped, left to the merge at the end: ' + $_.Exception.Message) -Level WARN; $Scan.Off = $true }
+}
+
+function Stop-FieldScan {
+    <# At the download's end: the job that is running is let finish (its messages logged); the load's merge does the rest. #>
+    param([Parameter(Mandatory)][hashtable] $Scan)
+    if ($Scan.Run) {
+        if ($Scan.Kind -eq 'merge') { Write-Log 'Waiting for the round of windows being merged to finish...' }
+        while (-not $Scan.Run.Task.IsCompleted) { Start-Sleep -Milliseconds 500; foreach ($m in $Scan.Run.Drain()) { Write-Log ('SQL: ' + $m) -Level $(if ($m -like 'Window merge:*') { 'INFO' } else { 'DEBUG' }) } }
+        Step-FieldScan -Scan $Scan
+    }
+    if ($Scan.Scanned -gt 0) { Write-Log ('{0:N0} record(s) of {1} window(s) scanned for new fields, and {2} round(s) of windows merged, during the download; the merge does the rest.' -f $Scan.Records, $Scan.Scanned, $Scan.Rounds) }
+}
+
 function Complete-Load {
     <# Downloads what is left of a load and merges it. Throws when a window failed: the load stays for the next run. #>
     param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)] $Load)
     if (-not $Load.Downloaded) {
         Initialize-GraphSession
-        $final = Invoke-SourceDownload -SourceRow $SourceRow -Start $Load.Start -End $Load.End -Lanes $Load.Lanes
+        $final = Invoke-SourceDownload -SourceRow $SourceRow -Start $Load.Start -End $Load.End -Lanes $Load.Lanes -LoadId $Load.LoadId
         if ($final.WindowsFailed -gt 0) {
             throw "$($final.WindowsFailed) window(s) of load $($Load.LoadId) ($($SourceRow.SourceKey)) failed after retries. The next run resumes this load and retries them."
         }
         Invoke-Sql -Sql 'UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE LoadId = @id' -Parameters @{ '@id' = $Load.LoadId }
     }
     Invoke-MergeWithProgress -LoadId $Load.LoadId
+}
+
+function Format-MaxDop {
+    <# The cores a query in the database may use, in words. Pure, for the tests. #>
+    param([int] $Database, [int] $Server, [int] $Cpus)
+    # Cpus 0: not known (the account cannot see it).
+    $n = if ($Database -gt 0) { $Database } elseif ($Server -gt 0) { $Server } else { $Cpus }
+    if ($Cpus -gt 0) { $n = [Math]::Min($n, $Cpus) }
+    $why = if ($Database -gt 0) { "this database's MAXDOP $Database" } elseif ($Server -gt 0) { "the server's MAXDOP $Server" } else { 'MAXDOP 0, all of them' }
+    $text = if ($Cpus -gt 0) { "A query in this database may use $n of the server's $Cpus core(s) ($why)." }
+            elseif ($n -gt 0) { "A query in this database may use up to $n core(s) ($why)." }
+            else { "A query in this database may use every core of the server ($why)." }
+    if ($n -eq 1 -and $Cpus -ne 1) { $text += ' Merges and searches run on one core: -DatabaseMaxDop gives this database more without changing the server.' }
+    return $text
+}
+
+function Write-MergeCoreCount {
+    <# How many cores the merge may use, in the log: a merge on one core (a server kept at MAXDOP 1) is slow for that reason. #>
+    try {
+        $row = [string] (Invoke-Sql -As Scalar -Sql @'
+DECLARE @cpus INT = 0;   -- needs VIEW SERVER STATE; 0 when the account cannot see it
+BEGIN TRY SELECT @cpus = cpu_count FROM sys.dm_os_sys_info; END TRY BEGIN CATCH END CATCH;
+SELECT CONCAT(CAST((SELECT value FROM sys.database_scoped_configurations WHERE name = N'MAXDOP') AS INT), N'|',
+              CAST((SELECT value_in_use FROM sys.configurations WHERE name = N'max degree of parallelism') AS INT), N'|', @cpus);
+'@)
+        $db, $server, $cpus = $row.Split('|') | ForEach-Object { [int] $_ }
+        $text = Format-MaxDop -Database $db -Server $server -Cpus $cpus
+        Write-Log $text -Level $(if ($text -match 'one core') { 'WARN' } else { 'INFO' })
+    }
+    catch { Write-Log ('Could not read how many cores the merge may use: ' + $_.Exception.Message) -Level DEBUG }
 }
 
 function Invoke-MergeWithProgress {
@@ -718,9 +873,12 @@ function Invoke-MergeWithProgress {
     #>
     param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15)
     Write-Log 'Merging the load into the record table...'
+    Write-MergeCoreCount
     $run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, 'EXEC audit.usp_MergeAuditSearchLoad;', 0)
     $step = 'starting'
     $stepAt = $run.StartedUtc
+    $rows0 = Get-MergeRowCount     # before the merge writes: what it adds is counted from here
+    $adding = 0L
     if ($LoadId) { Set-MergeStep -LoadId $LoadId -Step $step -Started }
     $last = [datetime]::UtcNow
     # Polled, not waited on: Task.Wait throws on a fault, which would skip the last messages and wrap the error.
@@ -730,11 +888,13 @@ function Invoke-MergeWithProgress {
             Write-Log ('SQL: ' + $m)
             if ($m -like 'Merge step*' -or $m -like 'Merge waiting*') {
                 $step = $m; $stepAt = [datetime]::UtcNow
+                if ($m -match '^Merge step 4 of 5: adding ([\d,]+) new record') { $adding = [long] ($Matches[1] -replace ',', '') }
                 if ($LoadId) { Set-MergeStep -LoadId $LoadId -Step $m }
             }
         }
         if (([datetime]::UtcNow - $last).TotalSeconds -ge $HeartbeatSeconds) {
-            Write-Log (Format-MergeHeartbeat -Elapsed ([datetime]::UtcNow - $run.StartedUtc) -InStep ([datetime]::UtcNow - $stepAt) -Step $step)
+            $written = if ($rows0 -and $step -match '^Merge step [45] of 5') { Format-MergeWritten -Step $step -Before $rows0 -Now (Get-MergeRowCount) -Adding $adding } else { $null }
+            Write-Log (Format-MergeHeartbeat -Elapsed ([datetime]::UtcNow - $run.StartedUtc) -InStep ([datetime]::UtcNow - $stepAt) -Step $step -Written $written)
             $last = [datetime]::UtcNow
         }
     }
@@ -748,10 +908,48 @@ function Invoke-MergeWithProgress {
 
 function Format-MergeHeartbeat {
     <# The merge's line every few seconds: how long it has run, and how long it has been on the step it is on. Pure. #>
-    param([Parameter(Mandatory)][timespan] $Elapsed, [Parameter(Mandatory)][timespan] $InStep, [string] $Step)
+    param([Parameter(Mandatory)][timespan] $Elapsed, [Parameter(Mandatory)][timespan] $InStep, [string] $Step, [string] $Written)
     $at = if ($Step -match '^Merge (step \d+ of \d+)') { $Matches[1] } elseif ($Step -like 'Merge waiting*') { 'waiting for another merge' } else { 'starting' }
     $what = if ($Step -match '^Merge step \d+ of \d+: (.+?)(?: \(\d+ s so far\))?\.?$') { ' (' + $Matches[1] + ')' } else { '' }
-    return 'Merge running for {0} | {1}{2} for {3} | each step prints its counts when it ends' -f (Format-Duration $Elapsed), $at, $what, (Format-Duration $InStep)
+    $tail = if ($Written) { $Written } else { 'each step prints its counts when it ends' }
+    return 'Merge running for {0} | {1}{2} for {3} | {4}' -f (Format-Duration $Elapsed), $at, $what, (Format-Duration $InStep), $tail
+}
+
+function Get-MergeRowCount {
+    <#
+        Rows in the record table and in the sources' field tables as SQL Server counts them now, the merge's
+        uncommitted rows included, on a connection of its own. $null when it cannot be read (the account lacks
+        VIEW DATABASE STATE, or the merge holds a table's definition): the heartbeat then says what it always said.
+    #>
+    try {
+        $t = Invoke-Sql -As Table -TimeoutSeconds 5 -Sql @'
+SET LOCK_TIMEOUT 1000; SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SELECT ISNULL(SUM(CASE WHEN s.name = N'audit' THEN ps.row_count END), 0) AS Records,
+       ISNULL(SUM(CASE WHEN s.name = N'shred' AND t.name NOT LIKE N'%[_][_]%' THEN ps.row_count END), 0) AS Fields,
+       ISNULL(SUM(CASE WHEN s.name = N'shred' AND t.name LIKE N'%[_][_]%' THEN ps.row_count END), 0) AS Lists
+FROM sys.dm_db_partition_stats AS ps
+JOIN sys.tables AS t ON t.object_id = ps.object_id
+JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+WHERE ps.index_id IN (0, 1) AND ((s.name = N'audit' AND t.name = N'AuditRecord') OR s.name = N'shred');
+'@
+        $r = $t.Rows[0]
+        return @{ Records = [long] $r.Records; Fields = [long] $r.Fields; Lists = [long] $r.Lists }
+    }
+    catch { return $null }
+}
+
+function Format-MergeWritten {
+    <# What the merge has written so far in the step it is on, from two row counts. $null when there is nothing to say. Pure. #>
+    param([string] $Step, [hashtable] $Before, [hashtable] $Now, [long] $Adding = 0)
+    if (-not $Before -or -not $Now) { return $null }
+    $of = if ($Adding -gt 0) { ' of {0:N0}' -f $Adding } else { '' }
+    if ($Step -match '^Merge step 4 of 5') {
+        return ('{0:N0}{1} record(s) written so far' -f [Math]::Max(0L, $Now.Records - $Before.Records), $of)
+    }
+    if ($Step -match '^Merge step 5 of 5') {
+        return ('{0:N0} list row(s), then {1:N0}{2} record(s) made searchable so far' -f [Math]::Max(0L, $Now.Lists - $Before.Lists), [Math]::Max(0L, $Now.Fields - $Before.Fields), $of)
+    }
+    return $null
 }
 
 function Set-MergeStep {
@@ -787,14 +985,15 @@ function Get-PendingLoad {
 function New-SourceLoad {
     param([Parameter(Mandatory)] $SourceRow, [Parameter(Mandatory)][datetime] $NowUtc)
     $last = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
-SELECT TOP (1) RangeStartUtc, RangeEndUtc, StartedUtc, RowsStaged
+SELECT TOP (1) RangeStartUtc, RangeEndUtc, StartedUtc, MergedUtc, RowsStaged
 FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEndUtc DESC;
 '@
     $cutoff = [datetime]::SpecifyKind((Invoke-Sql -As Scalar -Sql 'SELECT audit.RetentionCutoffUtc()'), [DateTimeKind]::Utc)
-    $base = $null; $loaded = $null; $lastHours = $null; $lastRecords = $null
+    $base = $null; $loaded = $null; $lastHours = $null; $lastRecords = $null; $took = 0.0
     if ($last.Rows.Count -gt 0) {
         $l = $last.Rows[0]
         $base = [datetime] $l.RangeEndUtc; $loaded = [datetime] $l.StartedUtc
+        $took = ([datetime] $l.MergedUtc - [datetime] $l.StartedUtc).TotalHours   # what the next load is expected to take
         $lastHours = ([datetime] $l.RangeEndUtc - [datetime] $l.RangeStartUtc).TotalHours
         $lastRecords = if ($l.RowsStaged -is [DBNull]) { 0 } else { [long] $l.RowsStaged }
     }
@@ -806,7 +1005,18 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
         Write-Log ('{0}: a busy source (~{1:N0} records a day in its last load): reads back {2} h for late records, not {3} h (BusyLookbackHours).' -f
                    $SourceRow.SourceKey, ([double] $lastRecords / $lastHours * 24), $back, $LookbackHours)
     }
-    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays
+    $skipTo = if ($SourceRow.SkipToUtc -is [DBNull] -or $null -eq $SourceRow.SkipToUtc) { $null } else { [datetime] $SourceRow.SkipToUtc }
+    $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays -ExpiryMarginHours $took -NotBeforeUtc $skipTo
+    $atBoundary = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays -NotBeforeUtc $skipTo
+    $unskipped = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays -ExpiryMarginHours $took
+    if ($range -and $unskipped -and $range.Start -gt $unskipped.Start) {
+        Write-Log ('{0}: skips ahead to {1:yyyy-MM-dd HH:mm}Z (set with Set-AuditSearchSource.ps1 -StartDaysBack): {2:N0} h before it are left unloaded.' -f
+                   $SourceRow.SourceKey, $range.Start, ($range.Start - $unskipped.Start).TotalHours) -Level WARN
+    }
+    if ($range -and $atBoundary -and $range.Start -gt $atBoundary.Start) {
+        Write-Log ('{0}: starts at {1:yyyy-MM-dd HH:mm}Z, {2:N0} h past the retention boundary: the last load took {3}, and the hours before would be past the boundary by the time this one merges.' -f
+                   $SourceRow.SourceKey, $range.Start, ($range.Start - $atBoundary.Start).TotalHours, (Format-Duration ([timespan]::FromHours($took))))
+    }
     if (-not $range) {
         Write-Log ('{0}: nothing more to load, the data reaches {1:yyyy-MM-dd HH:mm}Z.' -f $SourceRow.SourceKey, $base)
         return $null
@@ -820,7 +1030,7 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
         Write-SourceTypeHint -SourceRow $SourceRow
     }
     # Leftovers from a load whose merge committed but whose clean-up did not.
-    Invoke-Sql -Sql 'TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow;'
+    Invoke-Sql -Sql 'TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE audit.LoadFieldScan; TRUNCATE TABLE audit.LoadFieldPath;'
     $laneText = if ($lanes.Count -gt 0) { $lanes -join ',' } else { [DBNull]::Value }
     $id = Invoke-Sql -As Scalar -Parameters @{ '@k' = $SourceRow.SourceKey; '@s' = $range.Start; '@e' = $range.End; '@f' = (Get-SourceFilterText $SourceRow); '@l' = $laneText } -Sql @'
 INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter, Lanes) OUTPUT INSERTED.LoadId VALUES (@k, @s, @e, @f, @l);
@@ -874,6 +1084,21 @@ function Invoke-Run {
     # A load a previous run left unfinished goes first, whichever source it is of: the window and stage tables
     # hold its rows, and no other load can start until it is merged.
     $pending = Get-PendingLoad
+    if ($pending) {
+        # A load not yet downloaded whose whole range lies before the point its source now skips to is dropped, not
+        # finished: its searches and merge would be spent on time the source is leaving out. What its rounds
+        # already merged stays.
+        $skipRow = $allRows | Where-Object { $_.SourceKey -eq $pending.SourceKey } | Select-Object -First 1
+        if ($skipRow -and -not $pending.Downloaded -and $skipRow.SkipToUtc -isnot [DBNull] -and $null -ne $skipRow.SkipToUtc -and $pending.End -le [datetime] $skipRow.SkipToUtc) {
+            Write-Log ('Load {0} ({1}) of {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z was not finished and lies before {4:yyyy-MM-dd HH:mm}Z, where the source now starts (-StartDaysBack): dropped.' -f
+                       $pending.LoadId, $pending.SourceKey, $pending.Start, $pending.End, ([datetime] $skipRow.SkipToUtc)) -Level WARN
+            Invoke-Sql -Parameters @{ '@id' = $pending.LoadId } -Sql @'
+DELETE FROM audit.Load WHERE LoadId = @id AND MergedUtc IS NULL;
+TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE audit.LoadFieldScan; TRUNCATE TABLE audit.LoadFieldPath;
+'@
+            $pending = $null
+        }
+    }
     if ($pending) {
         $row = $allRows | Where-Object { $_.SourceKey -eq $pending.SourceKey } | Select-Object -First 1
         if (-not $row) { throw "Load $($pending.LoadId) is of source '$($pending.SourceKey)', which audit.Source no longer has. Put the source back, or delete the load row and empty audit.LoadWindow and audit.LoadStage." }

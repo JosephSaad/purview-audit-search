@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.1.8 - 2026-12-19
+
+A merge about 11 times faster on several cores, most of its work moved into the download, and two ways to catch up sooner: a source can skip ahead, and a database can use more cores than its server allows.
+
+Measured here on 500,000 SharePoint records (8 cores, SQL Server 2025): the merge took 2,963 s in 1.1.7 and takes 274 s. Looking for new fields went from 314 s to under 1 s, reading the fields from 67 s to 6 s, and making the fields searchable from about 2,500 s to 188 s.
+
+**Install over 1.1.2 to 1.1.7:** the upgrade guide has the steps. Stop the load, run the database installer (it adds two tables, columns to four more and the new procedures; nothing is rebuilt), copy the files to the job server, rebuild and reinstall the site for its version number, then start the load. On a server kept at MAXDOP 1, add `-DatabaseMaxDop` to the installer.
+
+### Added
+
+- **A source can skip ahead.** `tools/Set-AuditSearchSource.ps1 -SourceKey SharePoint -StartDaysBack 25` makes that source's next load start 25 days back, for a source so far behind that its oldest days are not worth the searches. The days before that stay unloaded; what is loaded stays; retention is not changed. A load of that source left part-way before that point is dropped at the next run. `-StartDaysBack 0` takes the skip away. `FirstLoadDays` only ever applied to a source never loaded.
+- **`Install-AuditSearch.ps1 -DatabaseMaxDop`.** Sets the database's own MAXDOP, so merges and searches use several cores on a server kept at MAXDOP 1, and no other database changes. The installer and every merge's log now say how many cores a query in the database may use, and warn when it is one.
+- **The merge's line counts what it has written.** While records are added and while their fields are made searchable, the line every 15 seconds ends with, for example, "412,000 of 1,029,024 record(s) written so far". It needs VIEW DATABASE STATE; without it the line is as before.
+
+### Changed
+
+- **Lists are read once.** A source's list tables (SharePoint has 27) each decompressed and parsed every record of the load to find the few that hold the list. One pass now keeps the parts of each record that some list starts from, and each table reads only those. On 20,000 records the 28 tables took 184 s and take 15 s, with the same rows.
+- **The biggest statements use the cores the database allows.** SQL Server ran the statements that decompress and parse every record on one core with seven idle. They now ask for a parallel plan; the main field table went from 16 s to 4 s for 20,000 records on 8 cores. MAXDOP still rules: at MAXDOP 1 nothing changes.
+- **The engine reads each record's fields as it downloads.** The searchable fields (item, location, result and the rest) and the count of each JSON element are worked out in the load engine, in place of SQL Server decompressing and parsing every record twice more at the merge. A record the engine is not sure to read exactly as SQL Server does is left to SQL Server, as before.
+- **Windows are looked through, and merged, while the rest download.** A window that has landed is checked for new fields at once. Windows checked are merged in rounds (100,000 records, or after a minute), each round in its own transaction, so the merge at the end has only the last windows left. The setting `MergeDuringDownload` = 0 goes back to one merge at the end.
+- **A load does not search hours that will have expired when it is merged.** Its start moves forward by the time the source's last load took (12 hours at most), and the log says so.
+- **The loader installs the field procedures too**, so a job server updated without the database installer still gets them.
+- **Tests:** the engine tests check the engine's fields, its element counts, the skip-ahead range, the cores line, when a round is due and the merge's counts; the SQL integration test checks rounds (only landed and checked windows, the final attempt only, a boundary record once, a round rolled back, the totals added up, the load closed), a key written twice, and the engine's fields against SQL Server's on ten sample records.
+
+### Known limits
+
+- **A load no longer arrives all at once.** With rounds, its records become searchable while it still downloads, and a load that fails part-way leaves the rounds already merged; its next run finds them already held. Health's figures for a load in progress count the rounds so far.
+- **Rounds help only where windows land at different times.** Windows of one size that download side by side land together near the end, and are then merged by the merge at the end, as before. In a test load of 700,000 records a day here, one round merged 13 of 23 windows during the download and the merge at the end took 48 s in place of 114 s.
+- **The gain from several cores needs `-DatabaseMaxDop` on a server kept at MAXDOP 1.**
+- **Adding the records themselves is not faster** (80 s for 500,000 here): the record table has eight indexes, and SQL Server maintains them on one core.
+- **Splitting the record table by day, for a purge that drops whole days, is not in this release.**
+- **`-StartDaysBack` was run against a test database only.** Its range is covered by the engine tests; dropping a load left part-way before the skip point was not run.
+- **The engine's fields were compared with SQL Server's on 94,466 real records of four sources here (86,587 read by the engine, none differing) and on two test loads of 1.4 million.** A record of a shape not seen there that the engine reads differently would store a different item, location or result for that record.
+- **The loads were tested against a stand-in for Microsoft Graph, not against a tenant.**
+- **The 1.1.5 known limits still stand.**
+
 ## 1.1.7 - 2026-12-19
 
 Health no longer counts records that retention has already removed, and a merge says what it is doing while it runs.

@@ -15,6 +15,11 @@
     Record types and operations narrow a search; several values of one kind widen it. A source with record types
     takes one service at most. To empty a filter the source has, give it as '' (-Operations '').
 
+    -StartDaysBack makes the source's next load start that many days back, skipping what lies before: for a
+    source that is far behind, when the older days are not worth the searches. The skipped time stays unloaded;
+    what is already loaded stays; a load of that source left part-way before that point is dropped at the next
+    run. 0 takes the skip away. It has no effect once the source's data is past that point.
+
     -RequiredService keeps only the records whose own service is exactly this, checked when the load is merged.
     It is what keeps OneDrive out of the SharePoint source: a service filter alone is not an exact test.
 
@@ -31,6 +36,8 @@
     ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey CopilotStudio -Operations 'BotCreate,BotDelete,BotSessionStart'
 .EXAMPLE
     ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey Dataverse -Disable
+.EXAMPLE
+    ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -StartDaysBack 20
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Set')]
 param(
@@ -46,6 +53,7 @@ param(
     [Parameter(ParameterSetName = 'Set')] [AllowEmptyString()] [string] $RequiredService,
     [Parameter(ParameterSetName = 'Set')] [AllowEmptyString()] [string] $Note,
     [Parameter(ParameterSetName = 'Set')] [int] $SortOrder,
+    [Parameter(ParameterSetName = 'Set')] [ValidateRange(0, 180)] [int] $StartDaysBack,
     [Parameter(ParameterSetName = 'Set')] [switch] $Enable,
     [Parameter(ParameterSetName = 'Set')] [switch] $Disable
 )
@@ -153,6 +161,28 @@ if ($found.Count -gt 0) {
 }
 elseif ($given.Count -eq 0) { throw "There is no source '$SourceKey'. To add it, give at least one of -Services, -RecordTypes, -Operations. -List shows the sources there are." }
 
+if ($PSBoundParameters.ContainsKey('StartDaysBack')) {
+    if (-not $existing) { throw "There is no source '$SourceKey' yet. Add it first; a new source's start is set by the installer's -FirstLoadDays." }
+    $what = if ($StartDaysBack -gt 0) { "Start source $SourceKey's next load $StartDaysBack day(s) back" } else { "Take the skip off source $SourceKey" }
+    if ($PSCmdlet.ShouldProcess("$Database on $SqlServer", $what)) {
+        $r = Invoke-SourceSql -Parameters @{ '@k' = $SourceKey; '@d' = $StartDaysBack } -Sql @'
+UPDATE audit.Source
+SET SkipToUtc = CASE WHEN @d > 0 THEN DATEADD(DAY, -@d, DATEADD(HOUR, DATEDIFF(HOUR, 0, SYSUTCDATETIME()), 0)) END,
+    UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME()
+WHERE SourceKey = @k;
+SELECT s.SkipToUtc, (SELECT MAX(l.RangeEndUtc) FROM audit.Load AS l WHERE l.SourceKey = s.SourceKey AND l.MergedUtc IS NOT NULL) AS DataEndUtc
+FROM audit.Source AS s WHERE s.SourceKey = @k;
+'@
+        if ($StartDaysBack -eq 0) { Write-Host "Source $SourceKey skips nothing: its next load carries on from where its data ends." }
+        elseif ($r[0].DataEndUtc -isnot [DBNull] -and [datetime] $r[0].DataEndUtc -ge [datetime] $r[0].SkipToUtc) {
+            Write-Host ("Source {0}: its data already reaches {1:yyyy-MM-dd HH:mm}Z, past {2:yyyy-MM-dd HH:mm}Z. Nothing is skipped." -f $SourceKey, [datetime] $r[0].DataEndUtc, [datetime] $r[0].SkipToUtc)
+        }
+        else {
+            Write-Host ("Source {0}: its next load starts at {1:yyyy-MM-dd HH:mm}Z ({2} days back). What lies before stays unloaded; what is loaded stays." -f $SourceKey, [datetime] $r[0].SkipToUtc, $StartDaysBack)
+        }
+    }
+    if ($given.Count -eq 0) { return }
+}
 if ($given.Count -eq 0) { Show-Source -Key $SourceKey; return }
 
 $new = Resolve-SourceChange -SourceKey $SourceKey -Existing $existing -Given $given

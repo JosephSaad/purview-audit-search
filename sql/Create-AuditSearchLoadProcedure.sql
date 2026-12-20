@@ -23,7 +23,8 @@
          the load's figures and its searches, all in one transaction, then
          empties the window and stage tables.
 
-    Before the transaction it runs audit.usp_DiscoverShredField: an element
+    Before the transaction it runs audit.usp_DiscoverShredField on the windows
+    the loader did not scan during the download: an element
     of the JSON this source has not carried before becomes a column of the
     source's shredded table first, so step 5 never meets one it has no column
     for. A column is added outside the transaction because adding one takes
@@ -38,10 +39,13 @@ SET NOCOUNT ON;
 GO
 
 CREATE OR ALTER PROCEDURE audit.usp_MergeAuditSearchLoad
+    @Partial      BIT = 0,          -- 1: one round of the windows that have landed, while the load still downloads
+    @MaxRoundRows BIGINT = 500000   -- with @Partial = 1: about how many records one round takes
 AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    IF @MaxRoundRows IS NULL OR @MaxRoundRows < 1 SET @MaxRoundRows = 500000;
 
     DECLARE @msg NVARCHAR(800), @loadId INT, @source VARCHAR(32), @start DATETIME2(0), @end DATETIME2(0),
             @downloaded DATETIME2(0), @lock INT, @required VARCHAR(128), @t0 DATETIME2(3) = SYSUTCDATETIME(), @step NVARCHAR(400);
@@ -54,12 +58,19 @@ BEGIN
     FROM audit.Load
     WHERE MergedUtc IS NULL
     ORDER BY LoadId;
-    IF @preSource IS NOT NULL
+    IF @preSource IS NOT NULL AND @Partial = 0
     BEGIN
         /* Each step says so as it starts (WITH NOWAIT: the loader shows it at once). This one reads every downloaded
            record's fields and takes minutes on millions of them. */
-        DECLARE @staging BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.LoadStage') AND p.index_id IN (0, 1));
-        SET @step = CONCAT(N'Merge step 1 of 5: looking for new fields in ', FORMAT(ISNULL(@staging, 0), 'N0'), N' downloaded record(s).');
+        DECLARE @toScan BIGINT, @toScanWindows INT, @scannedWindows INT;
+        SELECT @toScan = ISNULL(SUM(CASE WHEN f.WindowId IS NULL THEN w.RowsLoaded END), 0),
+               @toScanWindows = COUNT(CASE WHEN f.WindowId IS NULL THEN 1 END),
+               @scannedWindows = COUNT(f.WindowId)
+        FROM audit.LoadWindow AS w
+        LEFT JOIN audit.LoadFieldScan AS f ON f.WindowId = w.WindowId AND f.Attempt = w.Attempts
+        WHERE w.Status = 'Loaded';
+        SET @step = CONCAT(N'Merge step 1 of 5: looking for new fields in ', FORMAT(@toScan, 'N0'), N' record(s) of ', @toScanWindows,
+                           N' window(s) (', @scannedWindows, N' already scanned during the download).');
         RAISERROR(@step, 0, 1) WITH NOWAIT;
         EXEC audit.usp_DiscoverShredField @SourceKey = @preSource, @LoadId = @preLoad;
     END;
@@ -68,6 +79,11 @@ BEGIN
     /* Another merge holding the lock (a run started by hand beside the scheduled one) is waited for, and said. */
     EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
                                    @LockOwner = N'Transaction', @LockTimeout = 0;
+    IF @lock < 0 AND @Partial = 1
+    BEGIN
+        ROLLBACK TRANSACTION;   -- a round never waits: the next one, or the load's own merge, takes these windows
+        RETURN;
+    END;
     IF @lock < 0
     BEGIN
         RAISERROR(N'Merge waiting: another merge holds the lock on the record table; this one starts when it ends.', 0, 1) WITH NOWAIT;
@@ -89,9 +105,32 @@ BEGIN
     IF @loadId IS NULL
     BEGIN
         ROLLBACK TRANSACTION;
-        RAISERROR('Nothing to merge: no load is waiting.', 0, 1) WITH NOWAIT;
+        IF @Partial = 0 RAISERROR('Nothing to merge: no load is waiting.', 0, 1) WITH NOWAIT;
         RETURN;
     END;
+
+    /* The windows this run merges. A round: those that have landed, been looked through for new fields (so every
+       field has its column) and not been merged, oldest first, about @MaxRoundRows records of them. The load's own
+       merge: every window not merged yet. A window is merged once, at the attempt the merge keeps
+       (MergedAttempt); one downloaded again after that is merged again, and its records found already held. */
+    DROP TABLE IF EXISTS #round;
+    CREATE TABLE #round (WindowId BIGINT NOT NULL PRIMARY KEY, Attempt INT NOT NULL, RowsLoaded BIGINT NOT NULL);
+    INSERT INTO #round (WindowId, Attempt, RowsLoaded)
+    SELECT x.WindowId, x.Attempts, x.RowsLoaded
+    FROM (SELECT w.WindowId, w.Attempts, ISNULL(w.RowsLoaded, 0) AS RowsLoaded,
+                 SUM(ISNULL(w.RowsLoaded, 0)) OVER (ORDER BY w.WindowId ROWS UNBOUNDED PRECEDING) - ISNULL(w.RowsLoaded, 0) AS Before
+          FROM audit.LoadWindow AS w
+          WHERE w.Status = 'Loaded' AND (w.MergedAttempt IS NULL OR w.MergedAttempt <> w.Attempts)
+            AND (@Partial = 0 OR EXISTS (SELECT 1 FROM audit.LoadFieldScan AS f WHERE f.WindowId = w.WindowId AND f.Attempt = w.Attempts))) AS x
+    WHERE @Partial = 0 OR x.Before < @MaxRoundRows;
+    IF @Partial = 1 AND NOT EXISTS (SELECT 1 FROM #round)
+    BEGIN
+        ROLLBACK TRANSACTION;
+        RETURN;
+    END;
+
+    IF @Partial = 0
+    BEGIN
     IF @downloaded IS NULL
     BEGIN
         ROLLBACK TRANSACTION;
@@ -137,17 +176,21 @@ BEGIN
         RAISERROR('Merge refused: the Loaded windows of load %d have %d gap(s) or overlap(s). Inspect audit.LoadWindow.', 16, 1, @loadId, @gaps);
         RETURN;
     END;
+    END;   -- @Partial = 0
 
     /* ---- 2. The load's records: final attempt, one per RecordId ----------- */
-    DECLARE @inStage BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.LoadStage') AND p.index_id IN (0, 1));
-    SET @step = CONCAT(N'Merge step 2 of 5: reading the fields of ', FORMAT(ISNULL(@inStage, 0), 'N0'), N' downloaded record(s), one per RecordId.');
-    RAISERROR(@step, 0, 1) WITH NOWAIT;
+    DECLARE @inStage BIGINT, @roundWindows INT, @before INT = (SELECT COUNT(*) FROM audit.LoadWindow WHERE Status = 'Loaded' AND MergedAttempt = Attempts);
+    SELECT @inStage = SUM(RowsLoaded), @roundWindows = COUNT(*) FROM #round;
+    SET @step = CONCAT(N'Merge step 2 of 5: reading the fields of ', FORMAT(ISNULL(@inStage, 0), 'N0'), N' downloaded record(s) of ', ISNULL(@roundWindows, 0),
+                       N' window(s), one per RecordId', CASE WHEN @before > 0 THEN CONCAT(N' (', @before, N' window(s) were merged during the download)') ELSE N'' END, N'.');
+    IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     DROP TABLE IF EXISTS #cand;
     CREATE TABLE #cand
     (
         RecordId            VARCHAR(64)     COLLATE DATABASE_DEFAULT NOT NULL,
         CreatedDateTime     DATETIME2(7)    NOT NULL,
+        WindowId            BIGINT          NOT NULL,
         RecordType          VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
         Operation           VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
         OrganizationId      VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
@@ -164,32 +207,37 @@ BEGIN
         AuditDataGz         VARBINARY(MAX)  NULL
     );
 
-    WITH final AS
-    (
-        SELECT s.RecordId, s.CreatedDateTime, s.RecordType, s.Operation, s.OrganizationId, s.UserType, s.UserId,
-               s.UserPrincipalName, s.Service, s.ObjectId, s.ClientIp, s.AdministrativeUnits, s.AuditDataGz,
-               ROW_NUMBER() OVER (PARTITION BY s.RecordId ORDER BY s.WindowId DESC) AS rn   -- a record on a window boundary comes back from both
-        FROM audit.LoadStage AS s
-        JOIN audit.LoadWindow AS w
-          ON  w.WindowId = s.WindowId
-          AND w.Status   = 'Loaded'
-          AND w.Attempts = s.Attempt
-    )
-    /* TABLOCK on the temporary table lets the insert run in parallel: reading each record's JSON is the merge's
-       biggest cost, and one thread did it for millions of records. */
+    /* The fields the search needs from each record's JSON. The engine reads them as it downloads (Extracted = 1);
+       a record it left alone (staged by an older engine, or one whose JSON it could not be sure SQL Server reads the
+       same way) is decompressed and read here, as every record used to be. TABLOCK lets the insert run in parallel. */
     INSERT INTO #cand WITH (TABLOCK)
-        (RecordId, CreatedDateTime, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
+        (RecordId, CreatedDateTime, WindowId, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
          ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
-    SELECT f.RecordId, f.CreatedDateTime, f.RecordType, f.Operation, f.OrganizationId, f.UserType,
-           COALESCE(f.UserId, f.UserPrincipalName, x.JsonUserId), f.UserPrincipalName,
-           COALESCE(f.Service, x.JsonService), COALESCE(f.ObjectId, x.JsonObjectId), COALESCE(f.ClientIp, x.JsonClientIp),
-           f.AdministrativeUnits, x.ItemName, x.Location, x.ResultStatus, f.AuditDataGz
-    FROM final AS f
-    OUTER APPLY audit.fnShredAuditRecord(f.AuditDataGz) AS x
-    WHERE f.rn = 1;
+    SELECT s.RecordId, s.CreatedDateTime, s.WindowId, s.RecordType, s.Operation, s.OrganizationId, s.UserType,
+           COALESCE(s.UserId, s.UserPrincipalName, CASE WHEN s.Extracted = 1 THEN s.JsonUserId ELSE x.JsonUserId END), s.UserPrincipalName,
+           COALESCE(s.Service, CASE WHEN s.Extracted = 1 THEN s.JsonService ELSE x.JsonService END),
+           COALESCE(s.ObjectId, CASE WHEN s.Extracted = 1 THEN s.JsonObjectId ELSE x.JsonObjectId END),
+           COALESCE(s.ClientIp, CASE WHEN s.Extracted = 1 THEN s.JsonClientIp ELSE x.JsonClientIp END),
+           s.AdministrativeUnits,
+           CASE WHEN s.Extracted = 1 THEN s.ItemName ELSE x.ItemName END,
+           CASE WHEN s.Extracted = 1 THEN s.Location ELSE x.Location END,
+           CASE WHEN s.Extracted = 1 THEN s.ResultStatus ELSE x.ResultStatus END,
+           s.AuditDataGz
+    FROM audit.LoadStage AS s
+    JOIN #round AS w
+      ON  w.WindowId = s.WindowId
+      AND w.Attempt  = s.Attempt
+    OUTER APPLY audit.fnShredAuditRecord(CASE WHEN s.Extracted = 1 THEN NULL ELSE s.AuditDataGz END) AS x;
+
+    /* In the record table's own order, so the records and their shredded rows are added without another sort of
+       the documents. Then one per RecordId: a record on a window boundary comes back from both windows, and the
+       later window's is kept. */
+    CREATE CLUSTERED INDEX CIX_cand ON #cand (CreatedDateTime, RecordId);
+    CREATE INDEX IX_cand_Id ON #cand (RecordId, WindowId DESC);
+    WITH d AS (SELECT ROW_NUMBER() OVER (PARTITION BY RecordId ORDER BY WindowId DESC) AS rn FROM #cand)
+    DELETE FROM d WHERE rn > 1;
 
     DECLARE @staged BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
-    CREATE CLUSTERED INDEX CIX_cand ON #cand (RecordId);
 
     /* ---- 3. What is left out ---------------------------------------------- */
 
@@ -241,7 +289,7 @@ BEGIN
 
     SET @step = CONCAT(N'Merge step 3 of 5: ', FORMAT(@staged, 'N0'), N' record(s) read; ', FORMAT(@excluded + @expired, 'N0'),
                        N' left out. Checking which are already held (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
-    RAISERROR(@step, 0, 1) WITH NOWAIT;
+    IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     /* ---- 4. Skip what is already there ------------------------------------ */
 
@@ -253,7 +301,7 @@ BEGIN
 
     SET @step = CONCAT(N'Merge step 4 of 5: adding ', FORMAT(@added, 'N0'), N' new record(s) (', FORMAT(@already, 'N0'),
                        N' already held; ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
-    RAISERROR(@step, 0, 1) WITH NOWAIT;
+    IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     /* ---- 5. Append, in the same transaction ------------------------------- */
 
@@ -266,7 +314,7 @@ BEGIN
     FROM #cand AS c;
 
     SET @step = CONCAT(N'Merge step 5 of 5: making every field of the new records searchable (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
-    RAISERROR(@step, 0, 1) WITH NOWAIT;
+    IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
 
     /* The same records, every element a column. In this transaction: a record and its shredded row arrive together. */
     EXEC audit.usp_ShredCandidates @SourceKey = @source;
@@ -279,9 +327,36 @@ BEGIN
     WHEN MATCHED THEN UPDATE SET Records = t.Records + s.Records
     WHEN NOT MATCHED THEN INSERT (Day, SourceKey, Operation, Records) VALUES (s.Day, @source, s.Operation, s.Records);
 
-    DELETE FROM audit.LoadExclusion WHERE LoadId = @loadId;
-    INSERT INTO audit.LoadExclusion (LoadId, Reason, Records)
-    SELECT @loadId, Reason, SUM(Records) FROM #out GROUP BY Reason;
+    /* Added to what the load's earlier rounds left out. */
+    MERGE audit.LoadExclusion AS t
+    USING (SELECT Reason, SUM(Records) AS Records FROM #out GROUP BY Reason) AS s
+        ON t.LoadId = @loadId AND t.Reason = s.Reason
+    WHEN MATCHED THEN UPDATE SET Records = t.Records + s.Records
+    WHEN NOT MATCHED THEN INSERT (LoadId, Reason, Records) VALUES (@loadId, s.Reason, s.Records);
+
+    /* Last, so the windows' rows are held only for an instant. In this transaction: a window is marked merged
+       with its records, or neither. */
+    UPDATE w
+    SET MergedAttempt = r.Attempt, MergedUtc = SYSUTCDATETIME()
+    FROM audit.LoadWindow AS w
+    JOIN #round AS r ON r.WindowId = w.WindowId;
+
+    IF @Partial = 1
+    BEGIN
+        UPDATE audit.Load
+        SET RowsStaged = ISNULL(RowsStaged, 0) + @staged, RowsAdded = ISNULL(RowsAdded, 0) + @added,
+            RowsAlreadyLoaded = ISNULL(RowsAlreadyLoaded, 0) + @already, RowsExcluded = ISNULL(RowsExcluded, 0) + @excluded,
+            RowsExpired = ISNULL(RowsExpired, 0) + @expired
+        WHERE LoadId = @loadId AND MergedUtc IS NULL;
+        IF @@ROWCOUNT = 0
+            THROW 50120, N'Merge refused: the load was merged by another run meanwhile.', 1;
+        COMMIT TRANSACTION;
+        SET @msg = CONCAT(N'Window merge: ', @roundWindows, N' window(s) of load ', @loadId, N' (', @source, N') merged during the download: ',
+                          FORMAT(@staged, 'N0'), N' record(s), ', FORMAT(@added, 'N0'), N' new, ', FORMAT(@already, 'N0'), N' already loaded, ',
+                          FORMAT(@excluded + @expired, 'N0'), N' left out, in ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s.');
+        RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        RETURN;
+    END;
 
     /* The searches the load took, kept past the windows emptied below: one row per submission, at the window's last
        submission time, for the next load's 24-hour count. */
@@ -298,16 +373,23 @@ BEGIN
     DELETE FROM audit.SearchSubmission WHERE SubmittedUtc < DATEADD(DAY, -2, SYSUTCDATETIME());
 
     UPDATE audit.Load
-    SET MergedUtc = SYSUTCDATETIME(), RowsStaged = @staged, RowsAdded = @added, RowsAlreadyLoaded = @already,
-        RowsExcluded = @excluded, RowsExpired = @expired, Searches = @searches, SearchesResubmitted = @resubmitted
+    SET MergedUtc = SYSUTCDATETIME(), RowsStaged = ISNULL(RowsStaged, 0) + @staged, RowsAdded = ISNULL(RowsAdded, 0) + @added,
+        RowsAlreadyLoaded = ISNULL(RowsAlreadyLoaded, 0) + @already, RowsExcluded = ISNULL(RowsExcluded, 0) + @excluded,
+        RowsExpired = ISNULL(RowsExpired, 0) + @expired, Searches = @searches, SearchesResubmitted = @resubmitted
     WHERE LoadId = @loadId AND MergedUtc IS NULL;
     IF @@ROWCOUNT = 0   -- cannot happen under the lock; if it ever does, nothing is appended twice
         THROW 50120, N'Merge refused: the load was merged by another run meanwhile.', 1;
+
+    /* The load's figures: this merge's and its rounds' during the download. */
+    SELECT @staged = RowsStaged, @added = RowsAdded, @already = RowsAlreadyLoaded, @excluded = RowsExcluded, @expired = RowsExpired
+    FROM audit.Load WHERE LoadId = @loadId;
 
     COMMIT TRANSACTION;
 
     TRUNCATE TABLE audit.LoadStage;
     TRUNCATE TABLE audit.LoadWindow;
+    TRUNCATE TABLE audit.LoadFieldScan;
+    TRUNCATE TABLE audit.LoadFieldPath;
 
     SET @msg = CONCAT(N'Load ', @loadId, N' (', @source, N') merged: ', FORMAT(@staged, 'N0'), N' record(s) in ',
                       CONVERT(NVARCHAR(16), @start, 120), N'Z -> ', CONVERT(NVARCHAR(16), @end, 120), N'Z; ',

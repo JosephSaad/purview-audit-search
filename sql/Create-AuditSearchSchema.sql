@@ -136,6 +136,12 @@ FROM (VALUES
 WHERE NOT EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey);
 GO
 
+/* Skip ahead: the source's next load starts no earlier than this (tools/Set-AuditSearchSource.ps1 -StartDaysBack),
+   leaving the time before it unloaded. It has no effect once the source's data reaches past it. */
+IF COL_LENGTH(N'audit.Source', N'SkipToUtc') IS NULL
+    ALTER TABLE audit.Source ADD SkipToUtc DATETIME2(0) NULL;
+GO
+
 /* A source key names its shredded tables (shred.<key>, shred.<key>__<list>): a letter, then letters, digits and single
    underscores, as tools/Set-AuditSearchSource.ps1 and the merge also require. Added where it is missing; a row that
    breaks it makes this fail with the constraint's name, before any load downloads what it could not merge. */
@@ -266,6 +272,60 @@ IF OBJECT_ID(N'audit.LoadStage', N'U') IS NULL
         AdministrativeUnits NVARCHAR(4000)  NULL,
         AuditDataGz         VARBINARY(MAX)  NULL,
         LoadedUtc           DATETIME2(0)    NOT NULL CONSTRAINT DF_LoadStage_Loaded DEFAULT (SYSUTCDATETIME())
+    );
+GO
+
+/* The fields the engine counted in a window's records as it downloaded them (FieldWalk in AuditSearchEngine.cs):
+   the rows audit.usp_DiscoverShredField's own walk of those records would count. The procedure reads them, and
+   does not walk the records, for a window whose FieldsAttempt is the attempt the merge keeps and whose FieldsDepth
+   is the depth it walks to. Emptied with audit.LoadStage. */
+IF OBJECT_ID(N'audit.LoadFieldPath', N'U') IS NULL
+    CREATE TABLE audit.LoadFieldPath
+    (
+        WindowId BIGINT         NOT NULL,
+        Attempt  INT            NOT NULL,
+        TList    NVARCHAR(2000) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        TEl      NVARCHAR(1000) NOT NULL,
+        Path     NVARCHAR(1000) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        El       NVARCHAR(1000) NOT NULL,
+        Kind     CHAR(1)        NOT NULL,
+        Times    BIGINT         NOT NULL
+    );
+GO
+IF COL_LENGTH(N'audit.LoadWindow', N'FieldsAttempt') IS NULL
+    ALTER TABLE audit.LoadWindow ADD FieldsAttempt INT NULL, FieldsDepth INT NULL;
+GO
+/* The attempt of the window whose records are in the record table, and when: set by the merge, which takes the
+   windows that have landed in rounds while the load still downloads, and the rest when it ends. */
+IF COL_LENGTH(N'audit.LoadWindow', N'MergedAttempt') IS NULL
+    ALTER TABLE audit.LoadWindow ADD MergedAttempt INT NULL, MergedUtc DATETIME2(0) NULL;
+GO
+
+/* What audit.fnShredAuditRecord would read from the record's JSON, read by the engine as it downloads
+   (FieldExtractor in AuditSearchEngine.cs), so the merge does not decompress and parse every record for it.
+   Extracted = 1: the seven values are the function's. NULL: the engine left the record to the function. */
+IF COL_LENGTH(N'audit.LoadStage', N'Extracted') IS NULL
+    ALTER TABLE audit.LoadStage ADD
+        JsonService  NVARCHAR(128)  NULL,
+        JsonUserId   NVARCHAR(512)  NULL,
+        JsonClientIp NVARCHAR(128)  NULL,
+        JsonObjectId NVARCHAR(4000) NULL,
+        ItemName     NVARCHAR(400)  NULL,
+        Location     NVARCHAR(1000) NULL,
+        ResultStatus NVARCHAR(64)   NULL,
+        Extracted    BIT            NULL;
+GO
+
+/* The windows of the load in progress whose records were already looked through for new fields
+   (audit.usp_DiscoverShredField), by the attempt that was: the loader scans each window as it lands, during the
+   download, and the merge scans only what is left. Emptied with audit.LoadStage. */
+IF OBJECT_ID(N'audit.LoadFieldScan', N'U') IS NULL
+    CREATE TABLE audit.LoadFieldScan
+    (
+        WindowId   BIGINT       NOT NULL,
+        Attempt    INT          NOT NULL,
+        ScannedUtc DATETIME2(0) NOT NULL CONSTRAINT DF_LoadFieldScan_Scanned DEFAULT (SYSUTCDATETIME()),
+        CONSTRAINT PK_LoadFieldScan PRIMARY KEY (WindowId, Attempt)
     );
 GO
 
