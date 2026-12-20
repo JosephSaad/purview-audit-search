@@ -330,7 +330,7 @@ CREATE TABLE shred.SharePoint (CreatedUtc DATETIME2(7) NOT NULL, RecordId VARCHA
 
     # ---- Windows merged in rounds while the load downloads ----------------------------------------------
     # Three windows: two landed (one downloaded twice, its first attempt stale), one still downloading.
-    $t5 = $t0.AddHours(3)
+    $t5 = $t0.AddHours(-8)     # all of it in the past: the site searches up to now
     $dupFirst = "{$sp,`"UserId`":`"gale@contoso.com`",`"Tags`":`"plain`",`"Tags`":[`"never`"]}"      # a key twice: the first counts, as JSON_QUERY reads it
     $dupList  = "{$sp,`"UserId`":`"hale@contoso.com`",`"Tags`":[`"first`"],`"Tags`":[`"second`"]}"
     Invoke-TestSql -Sql @'
