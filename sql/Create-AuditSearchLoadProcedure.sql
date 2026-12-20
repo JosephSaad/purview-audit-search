@@ -75,6 +75,10 @@ BEGIN
         EXEC audit.usp_DiscoverShredField @SourceKey = @preSource, @LoadId = @preLoad;
     END;
 
+    /* Where the records are split by day: a partition for each day of the load, before the transaction (adding
+       one inside it would hold every search off the record table until the merge commits). */
+    EXEC audit.usp_EnsureDayPartition;
+
     BEGIN TRANSACTION;
     /* Another merge holding the lock (a run started by hand beside the scheduled one) is waited for, and said. */
     EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
@@ -293,10 +297,24 @@ BEGIN
 
     /* ---- 4. Skip what is already there ------------------------------------ */
 
-    DELETE c
-    FROM #cand AS c
-    WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.RecordId = c.RecordId);
-    DECLARE @already BIGINT = @@ROWCOUNT;
+    /* Split by day, a record is its RecordId at its time: the index on RecordId holds the day too, and looking a
+       RecordId up without its time would read every day's partition for every record. */
+    DECLARE @already BIGINT;
+    IF EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+               WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.type = 'PS')
+    BEGIN
+        DELETE c
+        FROM #cand AS c
+        WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.CreatedUtc = c.CreatedDateTime AND a.RecordId = c.RecordId);
+        SET @already = @@ROWCOUNT;
+    END
+    ELSE
+    BEGIN
+        DELETE c
+        FROM #cand AS c
+        WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.RecordId = c.RecordId);
+        SET @already = @@ROWCOUNT;
+    END;
     DECLARE @added BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
 
     SET @step = CONCAT(N'Merge step 4 of 5: adding ', FORMAT(@added, 'N0'), N' new record(s) (', FORMAT(@already, 'N0'),

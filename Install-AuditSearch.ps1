@@ -45,7 +45,12 @@ param(
     # The cores one query in this database may use (ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP), over the
     # server's max degree of parallelism; 0 hands it back to the server. Only this database: a server kept at 1 for
     # SharePoint keeps its other databases at 1. Kept as it is when not given.
-    [ValidateRange(0, 64)] [int] $DatabaseMaxDop
+    [ValidateRange(0, 64)] [int] $DatabaseMaxDop,
+    # Splits the record table and the field tables by the day of the record, once, so the purge empties whole days
+    # at once in place of deleting their rows. For a database that takes in millions of records a day. One way:
+    # there is no switch to undo it. Every index is rebuilt (online on Enterprise and Developer; elsewhere
+    # searches wait). After it a record is its RecordId at its time: see docs/DECISIONS.md.
+    [switch] $PartitionByDay
 )
 
 Set-StrictMode -Version Latest
@@ -262,6 +267,15 @@ function Invoke-Main {
         }
         $cores = Get-DatabaseMaxDop
         Write-Step $cores.Text
+
+        $byDay = [int] (Invoke-InstallSql -Scalar -Sql "SELECT COUNT(*) FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay'")
+        if ($PartitionByDay) {
+            if ($PSCmdlet.ShouldProcess($Database, 'Split the record table and the field tables by day (cannot be undone)')) {
+                Write-Step 'Splitting the records by day (-PartitionByDay). Run again if it is stopped: it carries on.'
+                Invoke-InstallSql -Sql 'EXEC audit.usp_PartitionByDay;'
+            }
+        }
+        elseif ($byDay -gt 0) { Write-Step 'Records are split by day: the purge empties whole days at once.' }
 
         # The scheduled load runs the schema scripts at every start and bulk loads: it owns the build.
         if ($ServiceAccount) { Grant-DatabaseAccess -Account $ServiceAccount -Role 'db_owner' }
