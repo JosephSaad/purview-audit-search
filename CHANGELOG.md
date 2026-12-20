@@ -16,7 +16,7 @@ Seen on a server loading 12 million records a day with MAXDOP 8: the merge of on
 
 ### Known limits
 
-- **Why that merge deadlocks with itself is not known.** It could not be made to happen here, so the statement at fault is not fixed: the merge of such a load is run a second time, on one core, and that merge is slower. Tested with a deadlock made on purpose (two sessions taking two rows in opposite order), which raises the same error, 1205; that the one-core merge gets past the server's deadlock is expected, not shown.
+- **Why that merge deadlocks with itself is not known.** It could not be made to happen here, so the statement at fault is not fixed: the merge of such a load is run a second time, on one core, and that merge is slower. On that server the merge went through once the database was set to MAXDOP 1 by hand, which is what the load now does by itself. The load doing it was tested with a deadlock made on purpose (two sessions taking two rows in opposite order), which raises the same error, 1205.
 - **While such a merge runs, searches run on one core too**: the setting is the database's.
 - **An account that may not change the database's MAXDOP** has the merge repeated as it was, with a warning. docs/OPERATIONS.md has the two lines to run by hand.
 - **A search that loses a deadlock to the merge fails** with the site's usual reference; run it again.
