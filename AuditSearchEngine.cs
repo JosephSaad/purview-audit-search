@@ -81,6 +81,12 @@ namespace AuditSearch
         // what a big first load waits for: a search is sized to hold a million records, not half of it.
         public long     TargetRecordsPerWindow  { get; set; } = 1000000;
         public long     AssumedRecordCap        { get; set; } = 1000000;
+        // The share of a search's reported count that this source's downloads usually come to, when the caller knows
+        // it from the source's earlier loads (0: not known; the count is taken as it is, and each lane loads one
+        // search before it sends the rest). Microsoft's count is approximate and for some sources runs high by a
+        // steady share: a download is held against that share of the count, not the count itself, before its hours
+        // are searched again.
+        public double   ReportedCountRatio      { get; set; }
 
         // Service limits (documented floors: 200 submissions per rolling 24h and
         // 50 queued/running queries, both tenant-wide; the portal allows 10 per user).
@@ -1053,6 +1059,9 @@ namespace AuditSearch
         public DateTime? OldestSearchSubmittedUtc { get; set; }
         public DateTime? CursorUtc { get; set; }
         public int Lanes { get; set; } = 1;   // record types searched each on its own; HoursTotal counts the range once for each
+        // The share of the searches' reported counts that was downloaded, over the searches loaded so far (0: none
+        // large enough to tell yet). The caller keeps it for the source's next load.
+        public double ReportedCountRatio { get; set; }
         public DateTime  RangeStartUtc { get; set; }
         public DateTime  RangeEndUtc { get; set; }
     }
@@ -1103,6 +1112,15 @@ namespace AuditSearch
             public double Density = -1;    // records/hour, most recent observation; -1 not known yet
             public double LastPlannedHours;
             public int InFlight;           // its searches Purview is running
+            // What the lane's loaded searches reported and what was downloaded of it, and the share that makes: the
+            // caller's until the lane has loaded a search of its own.
+            public long CountedReported, CountedRows;
+            public double CountRatio = 1.0;
+            // A search of the lane came back short and is being searched again as two halves: nothing more is planned
+            // for the lane until what it has in hand is loaded, so the halves say what the lane's share is before a
+            // dozen more searches are judged by the wrong one and searched twice.
+            public volatile bool VerifyingShort;
+            public volatile bool LoadedAny;   // a search of the lane has been downloaded and kept
         }
         readonly List<LaneState> _lanes = new List<LaneState>();
         LaneState LaneOf(AuditWindow w) => _lanes.FirstOrDefault(l => l.Name == w.Lane) ?? _lanes[0];
@@ -1230,6 +1248,7 @@ namespace AuditSearch
                                               .Select(w => (DateTime?)DateTime.SpecifyKind(w.SubmittedUtc.Value, DateTimeKind.Utc)).Min(),
                 CursorUtc        = _lanes.Count == 0 ? (DateTime?)null : _lanes.Max(l => l.Cursor),   // the lane furthest behind
                 Lanes            = Math.Max(1, _lanes.Count),
+                ReportedCountRatio = RatioOf(_lanes.Sum(l => Interlocked.Read(ref l.CountedRows)), _lanes.Sum(l => Interlocked.Read(ref l.CountedReported))),
                 RangeStartUtc    = _o.RangeStartUtc,
                 RangeEndUtc      = _o.RangeEndUtc,
             };
@@ -1386,7 +1405,14 @@ namespace AuditSearch
                 if (lastLoaded != null && lastLoaded.Hours > 0)
                     lane.Density = (double)(lastLoaded.ApproxRecords ?? lastLoaded.RowsLoaded ?? 0) / lastLoaded.Hours;
                 if (lane.Density < 0 && lane.Name == null && _o.SeedRecordsPerHour >= 0) lane.Density = _o.SeedRecordsPerHour;
+                lane.CountRatio = ClampRatio(_o.ReportedCountRatio);
+                foreach (var w in existing.Where(w => w.Lane == lane.Name && w.Status == WindowStatus.Loaded && w.RowsLoaded.HasValue))
+                    { ObserveCount(lane, w, w.RowsLoaded.Value); lane.LoadedAny = true; }
             }
+            if (_o.ReportedCountRatio > 0 && _o.ReportedCountRatio < 0.95)
+                Log("INFO", string.Format(CultureInfo.InvariantCulture,
+                    "Microsoft's record count runs high for this source: its downloads have come to about {0:N0}% of it. A search's hours are searched again only when its download is under {1:N0}% of its count.",
+                    100 * ClampRatio(_o.ReportedCountRatio), 100 * ClampRatio(_o.ReportedCountRatio) * ShortShare));
             foreach (var w in inFlight) LaneOf(w).InFlight++;
             if (_lanes.Count > 1)
                 Log("INFO", string.Format(CultureInfo.InvariantCulture, "Each record type is searched on its own, with windows sized for its own volume: {0}.",
@@ -1594,6 +1620,14 @@ namespace AuditSearch
             foreach (var l in _lanes)
             {
                 if (l.Cursor <= _o.RangeStartUtc) continue;
+                if (l.VerifyingShort)
+                {
+                    if (l.InFlight > 0 || Measuring(l) || !_resplitShort.IsEmpty) continue;
+                    l.VerifyingShort = false;
+                }
+                // Nothing known of how the source's counts run: one search is downloaded before the rest are sent. Sent
+                // a dozen at once, a source whose counts run high had every one of them searched again as two halves.
+                if (!l.LoadedAny && _o.ReportedCountRatio <= 0 && (l.InFlight > 0 || Measuring(l))) continue;
                 double density = Volatile.Read(ref l.Density);
                 if (density < 0)
                 {
@@ -2016,7 +2050,8 @@ namespace AuditSearch
 
             // Fallback truncation check when the service did not report the cap flag.
             long cap = w.RecordCap > 0 ? w.RecordCap : _o.AssumedRecordCap;
-            if (IsAtCapUnreported(w, st.Rows, cap) && w.Hours > _o.MinWindowHours * 2)
+            double usual = Volatile.Read(ref LaneOf(w).CountRatio);
+            if (IsAtCapUnreported(w, st.Rows, cap, usual) && w.Hours > _o.MinWindowHours * 2)
             {
                 Log("WARN", string.Format(CultureInfo.InvariantCulture,
                     "{0}: {1:N0} rows is at the ~{2:N0} record cap and the service did not report truncation - discarding this attempt and splitting.",
@@ -2030,11 +2065,12 @@ namespace AuditSearch
             // million reported): the search is run again as two halves, which come back smaller and are checked the
             // same way. Microsoft's count is approximate, so only a large gap does this, only above the minimum window,
             // and records already downloaded are not lost: the halves bring them back and the merge keeps one of each.
-            if (IsShortDownload(w, st.Rows) && w.Hours > _o.MinWindowHours * 2 && !HalfOfShortSplit(w))
+            if (IsShortDownload(w, st.Rows, usual) && w.Hours > _o.MinWindowHours * 2 && !HalfOfShortSplit(w))
             {
                 Log("WARN", string.Format(CultureInfo.InvariantCulture,
                     "{0}: {1:N0} records downloaded of ~{2:N0} the search reported ({3:N0}%) - searching these hours again as two halves.",
                     w, st.Rows, w.ApproxRecords, 100.0 * st.Rows / w.ApproxRecords.Value));
+                LaneOf(w).VerifyingShort = true;
                 _resplitShort.Enqueue(w);                     // enqueue before decrement (planner termination check)
                 Interlocked.Decrement(ref _windowsInDownload);
                 return;
@@ -2061,12 +2097,38 @@ namespace AuditSearch
         /// that reported its count is judged by that count instead (IsShortDownload): one that found a million records
         /// and downloaded a million is whole, and is not thrown away to be searched again as two.
         /// </summary>
-        internal static bool IsAtCapUnreported(AuditWindow w, long rows, long cap) =>
-            w.CapExceeded == null && rows >= (long)(cap * 0.98) && !(w.ApproxRecords.HasValue && w.ApproxRecords.Value > 0 && rows >= w.ApproxRecords.Value * 0.85);
+        internal static bool IsAtCapUnreported(AuditWindow w, long rows, long cap, double usualRatio = 1.0) =>
+            w.CapExceeded == null && rows >= (long)(cap * 0.98) && !(w.ApproxRecords.HasValue && w.ApproxRecords.Value > 0 && rows >= w.ApproxRecords.Value * ShortShare * ClampRatio(usualRatio));
 
-        /// <summary>Downloaded under 85% of a reported count of at least 50,000, from a search Microsoft did not mark failed.</summary>
-        internal static bool IsShortDownload(AuditWindow w, long rows) =>
-            !w.FromFailedSearch && w.ApproxRecords.HasValue && w.ApproxRecords.Value >= 50000 && rows < w.ApproxRecords.Value * 0.85;
+        /// <summary>
+        /// Downloaded under 85% of what a reported count of at least 50,000 usually comes to for the source, from a
+        /// search Microsoft did not mark failed. usualRatio is the share of the count the source's downloads have come
+        /// to (1: the count itself): where the count runs 30% high, a download of 70% of it is whole.
+        /// </summary>
+        internal static bool IsShortDownload(AuditWindow w, long rows, double usualRatio = 1.0) =>
+            !w.FromFailedSearch && w.ApproxRecords.HasValue && w.ApproxRecords.Value >= MinCountToJudge && rows < w.ApproxRecords.Value * ShortShare * ClampRatio(usualRatio);
+
+        const double ShortShare = 0.85;
+        const long MinCountToJudge = 50000;
+        const long MinCountToLearn = 20000;   // the halves of the smallest search judged short are counted
+
+        /// <summary>A usual share is believed between 40% and 100%: under that, a download is taken as short whatever the source's history.</summary>
+        internal static double ClampRatio(double r) => double.IsNaN(r) || r <= 0 ? 1.0 : Math.Max(0.4, Math.Min(1.0, r));
+
+        /// <summary>Downloaded of reported, as a share; 0 when too little was reported to tell.</summary>
+        internal static double RatioOf(long rows, long reported) => reported < MinCountToLearn ? 0 : ClampRatio((double)rows / reported);
+
+        // A loaded search teaches the lane what share of a count its downloads come to. Only searches that were kept
+        // count: one whose download was short was searched again as two halves, and it is the halves, which bring the
+        // same hours back, that say whether records were missing (their share is near 1) or the count ran high (it is
+        // the same as the parent's).
+        void ObserveCount(LaneState lane, AuditWindow w, long rows)
+        {
+            if (w.FromFailedSearch || !w.ApproxRecords.HasValue || w.ApproxRecords.Value < MinCountToLearn) return;
+            long reported = Interlocked.Add(ref lane.CountedReported, w.ApproxRecords.Value);
+            long got = Interlocked.Add(ref lane.CountedRows, Math.Min(rows, w.ApproxRecords.Value));
+            Volatile.Write(ref lane.CountRatio, ClampRatio((double)got / reported));
+        }
 
         static RowBatch NewBatch(AttemptState st) => new RowBatch { State = st, Rows = new List<object[]>() };
 
@@ -2327,11 +2389,14 @@ namespace AuditSearch
             // search, Copilot and Entra alike. Without this, a fresh run plans every
             // window at InitialWindowHours and only a restart (which reads the last
             // loaded window) lets them grow.
+            double usual = Volatile.Read(ref LaneOf(w).CountRatio);
+            ObserveCount(LaneOf(w), w, st.Rows);
+            LaneOf(w).LoadedAny = true;
             if (!w.ApproxRecords.HasValue) ObserveDensity(w, st.Rows);
             // Far fewer rows than the search reported: Microsoft's count is approximate, but a download that stopped
             // early looks the same. Said in the log and kept in the window's row, with both numbers, to be checked.
             // Short even at the smallest window, or again after one search in halves: loaded, with both numbers kept in the window's row and said in the log.
-            else if (IsShortDownload(w, st.Rows))
+            else if (IsShortDownload(w, st.Rows, usual))
             {
                 w.LastError = string.Format(CultureInfo.InvariantCulture, "~{0:N0} records reported, {1:N0} downloaded", w.ApproxRecords.Value, st.Rows);
                 Log("WARN", w + ": " + w.LastError + " (" + (100.0 * st.Rows / w.ApproxRecords.Value).ToString("N0", CultureInfo.InvariantCulture) +
