@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.10 - 2026-12-20
+
+A merge stopped by a deadlock is run again by the load, in place of failing the run.
+
+Seen on a server loading 12 million records a day with MAXDOP 8: the merge of a load ended with "Transaction was deadlocked on lock | communication buffer resources with another process and has been chosen as the deadlock victim", and the run failed. Nothing was lost (the merge is one transaction, and the next run resumed it), but the run stopped there and the sources behind it waited for the next one.
+
+**Install over 1.1.2 to 1.1.9:** the upgrade guide has the steps. Stop the load, run the database installer, copy the site.
+
+### Fixed
+
+- **A merge that is the victim of a deadlock is run again.** Up to four times in all, after 30, 60 and 90 seconds, with a warning in the log each time. Any other error fails the run at once, as before.
+- **The merge asks to win a deadlock** (`SET DEADLOCK_PRIORITY HIGH` in `audit.usp_MergeAuditSearchLoad`): SQL Server stops the other side first, a search or a page of the site, which is run again in seconds where a merge of millions of records is not.
+- **A deadlock during the download no longer turns off the work done during it.** A field scan or a round of windows stopped by a deadlock is done again, up to three times in a load; before, the first one left all the rest to the merge at the end.
+
+### Known limits
+
+- **Tested with a deadlock made on purpose** (two sessions taking two rows in opposite order), not with the parallel-query deadlock the server showed, which could not be made to happen here. The error is the same one, 1205.
+- **A search that loses a deadlock to the merge fails** with the site's usual reference; run it again.
+- **The retry is not in the purge or the installer.** A deadlock there fails the step as before; the next run does it again.
+
 ## 1.1.9 - 2026-12-19
 
 Fixes a fault in 1.1.8 that stopped every run that found a load left unfinished. And the record table can be split by day, so the purge empties whole days at once in place of deleting their rows. A choice, for a database that takes in millions of records a day; nothing changes for a database that does not ask for it.

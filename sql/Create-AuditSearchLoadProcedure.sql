@@ -45,6 +45,9 @@ AS
 BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
+    -- A deadlock with a search or a page of the site stops that, not the merge: a search is run again in seconds,
+    -- a merge of millions of records is not. The setting ends with the procedure.
+    SET DEADLOCK_PRIORITY HIGH;
     IF @MaxRoundRows IS NULL OR @MaxRoundRows < 1 SET @MaxRoundRows = 500000;
 
     DECLARE @msg NVARCHAR(800), @loadId INT, @source VARCHAR(32), @start DATETIME2(0), @end DATETIME2(0),

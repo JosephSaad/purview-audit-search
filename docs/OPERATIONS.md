@@ -86,6 +86,12 @@ process's database session and is released when the process ends, however it end
 **A load failed.** Admin > Health shows the source and the message. Run the pipeline again: it resumes. Windows
 already downloaded are not downloaded again.
 
+**"Chosen as the deadlock victim" in the log.** SQL Server stopped the merge because it and another piece of
+work each held what the other needed. Nothing of that merge was kept. The load runs the merge again by itself,
+up to four times, waiting a little longer each time, and the merge asks SQL Server to stop the other side first
+(a search or a page of the site, which is simply run again). Only if all four are stopped does the load fail;
+run the pipeline again and it resumes at the merge.
+
 **"Submission budget reached" in the log.** The load used its allowance of audit searches (100 in any 24 hours
 unless changed). It waits until the oldest search is 24 hours old, then carries on; the log gives the time. The
 scheduled task is stopped after 20 hours and the next run resumes. While a load waits, the purge step behind it

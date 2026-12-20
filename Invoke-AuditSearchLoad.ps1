@@ -739,7 +739,7 @@ function New-FieldScan {
     #>
     param([Parameter(Mandatory)][string] $SourceKey, [int] $LoadId, [int] $IdleSeconds = 5)
     $scan = @{ SourceKey = $SourceKey; LoadId = $LoadId; Run = $null; Kind = $null; Window = $null; Next = [datetime]::MinValue; IdleSeconds = $IdleSeconds
-               Off = $false; Merge = $true; Scanned = 0; Records = 0L; Rounds = 0 }
+               Off = $false; Merge = $true; Scanned = 0; Records = 0L; Rounds = 0; Deadlocks = 0 }
     try {
         $rcsi = [int] (Invoke-Sql -As Scalar -Sql 'SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE database_id = DB_ID()')
         if ($rcsi -ne 1) {
@@ -764,8 +764,16 @@ function Step-FieldScan {
         if (-not $Scan.Run.Task.IsCompleted) { return }
         if ($Scan.Run.Task.IsFaulted) {
             $what = if ($Scan.Kind -eq 'scan') { 'Field scan of window {0}' -f $Scan.Window.WindowId } else { 'Merging windows during the download' }
-            Write-Log ('{0} failed, left to the merge at the end: {1}' -f $what, $Scan.Run.Task.Exception.GetBaseException().Message) -Level WARN
-            $Scan.Off = $true
+            $ex = $Scan.Run.Task.Exception.GetBaseException()
+            if ((Test-DeadlockError $ex) -and $Scan.Deadlocks -lt 3) {
+                # A deadlock's victim left nothing behind: the same window or round is picked up again by the next look.
+                $Scan.Deadlocks++
+                Write-Log ('{0} was stopped by SQL Server as the victim of a deadlock ({1} of 3 allowed in this load); it is done again. {2}' -f $what, $Scan.Deadlocks, $ex.Message) -Level WARN
+            }
+            else {
+                Write-Log ('{0} failed, left to the merge at the end: {1}' -f $what, $ex.Message) -Level WARN
+                $Scan.Off = $true
+            }
         }
         elseif ($Scan.Kind -eq 'scan') {
             $Scan.Scanned++; $Scan.Records += $Scan.Window.Rows
@@ -870,11 +878,39 @@ function Invoke-MergeWithProgress {
         The merge, with its steps logged as it reaches them and a line every HeartbeatSeconds while one runs, so a
         merge of millions of records never looks like a hung run. Each step is also written to the load's row for
         Admin > Health. Its errors are thrown as Invoke-Sql throws them.
+
+        A merge that SQL Server stops as the victim of a deadlock is run again, after a wait that grows, up to
+        MaxAttempts times in all: the merge is one transaction, so a stopped one has left nothing behind, and
+        running it again is what the next run would do anyway.
     #>
-    param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15)
+    param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15, [int] $MaxAttempts = 4, [int] $RetryWaitSeconds = 30,
+          [string] $Sql = 'EXEC audit.usp_MergeAuditSearchLoad;')
     Write-Log 'Merging the load into the record table...'
     Write-MergeCoreCount
-    $run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, 'EXEC audit.usp_MergeAuditSearchLoad;', 0)
+    for ($attempt = 1; ; $attempt++) {
+        $ex = Invoke-MergeAttempt -LoadId $LoadId -HeartbeatSeconds $HeartbeatSeconds -Sql $Sql
+        if (-not $ex) { return }
+        if ($attempt -ge $MaxAttempts -or -not (Test-DeadlockError $ex)) { throw $ex }
+        $wait = $RetryWaitSeconds * $attempt
+        Write-Log ('The merge was stopped by SQL Server as the victim of a deadlock (attempt {0} of {1}); nothing of it was kept. Running it again in {2} s. {3}' -f $attempt, $MaxAttempts, $wait, $ex.Message) -Level WARN
+        Start-Sleep -Seconds $wait
+    }
+}
+
+function Test-DeadlockError {
+    <# True for SQL Server's error 1205, the deadlock victim, as itself or as the cause of another error. Pure. #>
+    param($Exception)
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e.PSObject.Properties['Number'] -and $e.Number -eq 1205) { return $true }
+        if ("$($e.Message)" -match 'chosen as the deadlock victim') { return $true }
+    }
+    return $false
+}
+
+function Invoke-MergeAttempt {
+    <# One run of the merge with its progress logged. Returns the error it ended with, or nothing when it finished. #>
+    param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15, [Parameter(Mandatory)][string] $Sql)
+    $run = [AuditSearch.SqlProgressRun]::Start($script:SqlConnStr, $Sql, 0)
     $step = 'starting'
     $stepAt = $run.StartedUtc
     $rows0 = Get-MergeRowCount     # before the merge writes: what it adds is counted from here
@@ -899,10 +935,7 @@ function Invoke-MergeWithProgress {
         }
     }
     foreach ($m in $run.Drain()) { Write-Log ('SQL: ' + $m) }
-    if ($run.Task.IsFaulted) {
-        $ex = $run.Task.Exception.GetBaseException()
-        throw $ex
-    }
+    if ($run.Task.IsFaulted) { return $run.Task.Exception.GetBaseException() }
     Write-Log ('Merge finished in {0}.' -f (Format-Duration ([datetime]::UtcNow - $run.StartedUtc)))
 }
 
