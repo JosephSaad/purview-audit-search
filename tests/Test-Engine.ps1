@@ -320,6 +320,20 @@ Assert-That ($w -eq '412,000 of 1,029,024 record(s) written so far') "while reco
 $w = Format-MergeWritten -Step 'Merge step 5 of 5: making every field of the new records searchable (102 s so far).' -Before @{ Records = 100; Fields = 100; Lists = 7 } -Now @{ Records = 1029124; Fields = 250100; Lists = 3007 } -Adding 1029024
 Assert-That ($w -eq '3,000 list row(s), then 250,000 of 1,029,024 record(s) made searchable so far') "and counts the field rows of the last step ($w)"
 Assert-That ($null -eq (Format-MergeWritten -Step 'Merge step 5 of 5: x' -Before $null -Now $null)) 'with no counts to read it says nothing'
+$dead = [pscustomobject]@{ Number = 1205; Message = 'x'; InnerException = $null }
+Assert-That (Test-DeadlockError $dead) 'SQL Server error 1205 is a deadlock the merge is run again after'
+Assert-That (Test-DeadlockError ([Exception]::new('Transaction (Process ID 57) was deadlocked on lock | communication buffer resources with another process and has been chosen as the deadlock victim. Rerun the transaction.'))) 'so is its message, whatever carries it'
+Assert-That (Test-DeadlockError ([Exception]::new('wrapped', [Exception]::new('... has been chosen as the deadlock victim. Rerun the transaction.')))) 'and a deadlock that is the cause of another error'
+Assert-That (-not (Test-DeadlockError ([Exception]::new('Merge refused: the load was merged by another run meanwhile.')))) 'another error is not, and is thrown at once'
+Assert-That (-not (Test-DeadlockError ([pscustomobject]@{ Number = 1222; Message = 'Lock request time out period exceeded.'; InnerException = $null }))) 'nor is a lock timeout'
+Assert-That (-not (Test-DeadlockError $null)) 'nor is no error'
+$mergeFn = (Get-Command Invoke-MergeWithProgress).Definition
+Assert-That ($mergeFn -match 'Test-DeadlockError' -and $mergeFn -match 'MaxAttempts' -and $mergeFn -match 'Start-Sleep') 'the merge is run again after a deadlock, a limited number of times, after a wait'
+Assert-That ($mergeFn -match 'Enter-SerialMerge' -and $mergeFn -match 'finally \{ if \(\$serial\) \{ Restore-DatabaseMaxDop \} \}') 'on one core, and the database gets its MAXDOP back however the merge ends'
+$serialFn = (Get-Command Enter-SerialMerge).Definition
+Assert-That ($serialFn.IndexOf('MaxDopToRestore') -ge 0 -and $serialFn.IndexOf('MaxDopToRestore') -lt $serialFn.IndexOf('SET MAXDOP = 1')) 'the value to put back is noted before MAXDOP is changed'
+Assert-That ((Get-Command Invoke-Main).Definition -match 'Initialize-AuditSearchDatabase\s+Restore-DatabaseMaxDop') 'and every run starts by putting back what a killed run left'
+Assert-That ((Get-Content -Raw (Join-Path $root 'sql/Create-AuditSearchLoadProcedure.sql')) -match 'SET DEADLOCK_PRIORITY HIGH;') 'the merge asks SQL Server to stop the other side of a deadlock first'
 $sourceReads = @(Select-String -Path (Join-Path $root 'Invoke-AuditSearchLoad.ps1') -Pattern 'SELECT SourceKey, .* FROM audit\.Source\b')
 Assert-That ($sourceReads.Count -ge 2 -and @($sourceReads | Where-Object { $_.Line -notmatch 'SkipToUtc' }).Count -eq 0) 'every read of the sources by the loader reads where a source skips to (a run with a load left unfinished failed without it)'
 $hb = Format-MergeHeartbeat -Elapsed ([timespan]::FromSeconds(400)) -InStep ([timespan]::FromSeconds(200)) -Step 'Merge step 5 of 5: making every field of the new records searchable (210 s so far).' -Written $w
