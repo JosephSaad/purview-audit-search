@@ -292,7 +292,57 @@ $loaderText = Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchLoad.
 $pipelineText = Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -Raw
 Assert-That ([AuditSearch.EngineOptions]::new().TargetRecordsPerWindow -eq 1000000) 'the engine sizes a search for 1,000,000 records'
 Assert-That ($loaderText -match '\$TargetRecordsPerWindow\s*=\s*1000000,') 'so does the loader, unless told otherwise'
-Assert-That ($pipelineText -match "TargetRecordsPerWindow = \[long\] \(Get-PipelineSetting -Name 'RecordsPerSearch' -Default 1000000\)") 'the pipeline passes the RecordsPerSearch setting, 1,000,000 when it is not set'
+Assert-That ($pipelineText -match "TargetRecordsPerWindow = \[long\] \(Get-PipelineNumber -Name 'RecordsPerSearch' -Default 1000000 -Min 10000 -Max 5000000\)") 'the pipeline passes the RecordsPerSearch setting, 1,000,000 when it is not set, held to what the load takes'
+
+# A setting outside what the load takes is brought inside and said, not left to fail the run.
+$num = & { . (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -SqlServer none -Database none
+           @((Resolve-SettingNumber -Name RecordsPerSearch -Value '6000000' -Default 1000000 -Min 10000 -Max 5000000),
+             (Resolve-SettingNumber -Name RecordsPerSearch -Value '2,000,000' -Default 1000000 -Min 10000 -Max 5000000),
+             (Resolve-SettingNumber -Name RecordsPerSearch -Value 'lots' -Default 1000000 -Min 10000 -Max 5000000),
+             (Resolve-SettingNumber -Name MaxSubmissionsPer24h -Value '0' -Default 100 -Min 1 -Max 200),
+             (Resolve-SettingNumber -Name MaxRunHours -Value $null -Default 5 -Min 0 -Max 168)) }
+Assert-That ($num[0].Value -eq 5000000 -and $num[0].Note -match 'RecordsPerSearch is 6,000,000 .* over the most the load takes: 5,000,000 is used') 'RecordsPerSearch 6,000,000 runs as 5,000,000, and the log says so'
+Assert-That ($num[1].Value -eq 2000000 -and -not $num[1].Note) 'a value written with commas is read'
+Assert-That ($num[2].Value -eq 1000000 -and $num[2].Note -match 'not a number') 'a value that is not a number runs as the default'
+Assert-That ($num[3].Value -eq 1 -and $num[3].Note -match 'under the least') 'a value under the least runs as the least'
+Assert-That ($num[4].Value -eq 5 -and -not $num[4].Note) 'a setting not stored is its default, with nothing to say'
+$params = (Get-Command (Join-Path $root 'Invoke-AuditSearchLoad.ps1')).Parameters
+foreach ($pair in @(@('LookbackHours', 0, 168), @('MaxSubmissionsPer24h', 1, 200), @('TargetRecordsPerWindow', 10000, 5000000), @('MaxRunHours', 0, 168))) {
+    $range = $params[$pair[0]].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateRangeAttribute] }
+    Assert-That ([double] $range.MinRange -eq $pair[1] -and [double] $range.MaxRange -eq $pair[2]) "the pipeline's limits for $($pair[0]) are the load's own ($($pair[1]) to $($pair[2]))"
+}
+
+# A stop is asked for by a row, and looked for where stopping loses nothing.
+Assert-That ($params.ContainsKey('RequestStop')) 'the load takes -RequestStop'
+$pipelineText = Get-Content (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -Raw
+Assert-That ($pipelineText -match 'is_read_committed_snapshot_on' -and $pipelineText -match 'SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE') 'the pipeline turns read-committed snapshot on at its start, under its run lock'
+$loadSql = Get-Content (Join-Path $root 'sql/Create-AuditSearchLoadProcedure.sql') -Raw
+Assert-That ($loadSql -match 'COALESCE\(NULLIF\(CASE WHEN s\.Extracted = 1 THEN s\.JsonUserId ELSE x\.JsonUserId END') 'the merge takes the person from the UserId inside the record first'
+Assert-That ($loaderText -match "(?s)function Complete-Load.*?if \(\`$script:StopNow\) \{.*?return\s*\}.*?DownloadedUtc = SYSUTCDATETIME") 'a download stopped as asked is not marked downloaded, so it is not merged part-way'
+Assert-That ($loaderText -match 'Clear-StopRequest -AtStart') 'a stop request left from before is cleared when a run starts'
+$script:StopNow = $false; $script:SqlConnStr = $null
+Assert-That (-not (Test-StopRequested)) 'with no database to ask, no stop is seen'
+$script:StopNow = $true
+Assert-That (Test-StopRequested) 'a stop once seen stays seen'
+$script:StopNow = $false
+
+# Start-AuditSearch.ps1 keeps the server's values in production.settings.psd1.
+$startDir = Join-Path ([System.IO.Path]::GetTempPath()) ('auditsearch-start-' + [guid]::NewGuid().ToString('N'))
+[void] (New-Item -ItemType Directory -Path $startDir)
+try {
+    Copy-Item -LiteralPath (Join-Path $root 'Start-AuditSearch.ps1') -Destination $startDir
+    $start = Join-Path $startDir 'Start-AuditSearch.ps1'
+    $pwsh = (Get-Process -Id $PID).Path
+    & $pwsh -NoProfile -File $start *> $null
+    Assert-That ($LASTEXITCODE -eq 1 -and -not (Test-Path (Join-Path $startDir 'production.settings.psd1'))) 'with no settings file and no values, the start script stops and writes nothing'
+    & $pwsh -NoProfile -File $start -SqlServer "sql'01" -TrustServerCertificate -TenantId contoso.com -SaveOnly *> $null
+    $kept = Import-PowerShellDataFile -LiteralPath (Join-Path $startDir 'production.settings.psd1')
+    Assert-That ($LASTEXITCODE -eq 0 -and $kept.SqlServer -eq "sql'01" -and $kept.Database -eq 'PurviewAuditSearch' -and $kept.TrustServerCertificate -eq $true -and $kept.TenantId -eq 'contoso.com') 'given values once, it writes them to production.settings.psd1 (a quote in a name survives)'
+    & $pwsh -NoProfile -File $start -Database Other -SaveOnly *> $null
+    $kept = Import-PowerShellDataFile -LiteralPath (Join-Path $startDir 'production.settings.psd1')
+    Assert-That ($kept.Database -eq 'Other' -and $kept.SqlServer -eq "sql'01" -and $kept.TenantId -eq 'contoso.com') 'a value given later replaces that one and keeps the rest'
+}
+finally { Remove-Item -LiteralPath $startDir -Recurse -Force -ErrorAction SilentlyContinue }
 Assert-That ((Get-FirstWindowSpan -LastHours 24 -LastRecords 4000000) -eq 6) 'a source of 4 million records a day opens with a 6-hour search: 4 searches a day, not 8'
 Assert-That ((Get-LoadLane -RecordTypes @('A', 'B') -ExpectedRecords 1900000).Count -eq 0) 'a load of under two million records stays one search a window'
 $atCap = [AuditSearch.BackfillEngine].GetMethod('IsAtCapUnreported', [System.Reflection.BindingFlags] 'NonPublic, Static')

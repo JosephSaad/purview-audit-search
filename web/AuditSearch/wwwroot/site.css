@@ -95,8 +95,9 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); tex
 @media (max-width: 860px) { .results { grid-template-columns: 1fr; } }
 .facets { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; font-size: 13px; }
 .facets h3 { font-size: 12.5px; color: var(--muted); margin: 12px 0 4px; font-weight: 600; }
-.facets li { margin: 3px 0; display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
-.facets li .count { margin-left: auto; }
+.facets li { margin: 3px 0; display: flex; gap: 6px; align-items: baseline; }
+.facets li a { min-width: 0; overflow-wrap: anywhere; }
+.facets li .count { margin-left: auto; flex: none; }
 .sentences { list-style: none; margin: 0; padding: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 .sentences li { display: grid; grid-template-columns: 150px 1fr; gap: 12px; padding: 9px 14px; border-top: 1px solid var(--line); }
 .sentences li:first-child { border-top: 0; }

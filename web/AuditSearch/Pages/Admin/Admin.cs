@@ -24,15 +24,34 @@ public sealed class HealthModel(AdminData admin) : AdminPage
     public int RetentionDays { get; private set; }
     public DateTime? CertificateExpires => Runs.FirstOrDefault()?.CertificateExpiresUtc;
 
+    /// <summary>Parts of the page the database did not answer for in time, by name: the page is shown without them.</summary>
+    public List<string> Waiting { get; } = [];
+    public bool CountsWaiting { get; private set; }
+    /// <summary>False when the database makes readers wait for a merge: the page says how to change it.</summary>
+    public bool? SnapshotReads { get; private set; }
+
+    /// <summary>
+    /// One part of the page. While a merge writes the record table a read of it can wait until the merge is done;
+    /// the page then says which part is missing, in place of failing whole (it did, during a merge's fourth step).
+    /// </summary>
+    async Task<T> PartAsync<T>(string name, Func<Task<T>> read, T otherwise)
+    {
+        try { return await read(); }
+        catch (Microsoft.Data.SqlClient.SqlException) { Waiting.Add(name); return otherwise; }
+        catch (InvalidOperationException) { Waiting.Add(name); return otherwise; }   // the connection pool, when every connection waits
+    }
+
     public async Task OnGetAsync()
     {
-        Sources = await admin.SourcesAsync(withCounts: true);
-        Exclusions = await admin.LastExclusionsAsync();
-        Runs = await admin.RunsAsync();
-        Purges = await admin.PurgesAsync();
+        Sources = await admin.SourcesAsync(withCounts: false);
+        SnapshotReads = await PartAsync<bool?>("how the database reads during a load", admin.SnapshotReadsAsync, null);
+        CountsWaiting = !await PartAsync("the records held, oldest and newest of each source", async () => { await admin.AddCountsAsync(Sources, timeout: 10); return true; }, false);
+        Exclusions = await PartAsync("what the last loads left out", admin.LastExclusionsAsync, []);
+        Runs = await PartAsync("the pipeline runs", admin.RunsAsync, []);
+        Purges = await PartAsync("the purges", admin.PurgesAsync, []);
         Pending = await admin.PendingLoadAsync();
-        if (Pending is { DownloadedUtc: null } p) Progress = await admin.LoadProgressAsync(p.RangeStartUtc, p.RangeEndUtc);
-        Searches = await admin.SearchesLast24hAsync();
+        if (Pending is { DownloadedUtc: null } p) Progress = await PartAsync<LoadProgress?>("the download's progress", async () => await admin.LoadProgressAsync(p.RangeStartUtc, p.RangeEndUtc), null);
+        Searches = await PartAsync("the day's searches", admin.SearchesLast24hAsync, 0);
         Budget = await admin.SettingAsync("MaxSubmissionsPer24h", "100");
         RetentionDays = await admin.RetentionDaysAsync();
         await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Health", "viewed");

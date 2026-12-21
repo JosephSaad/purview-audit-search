@@ -234,6 +234,9 @@ public sealed class SearchTimeoutException(int seconds) : Exception($"The search
     public int Seconds { get; } = seconds;
 }
 
+/// <summary>A load holds the records the page asked for (lock time-out, 1222): the page says so within seconds in place of waiting.</summary>
+public sealed class SearchBusyException() : Exception("A load is writing the records now.");
+
 /// <summary>
 /// The one way the site reads audit records: app.usp_SearchAuditRecords and app.usp_GetAuditRecord. The results
 /// page and the CSV export call the same method with the same criteria, so they cannot disagree, and the procedures
@@ -251,6 +254,7 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         try
         {
             await using var conn = db.Connection();
+            await WaitBrieflyAsync(conn);
             await using var grid = await conn.QueryMultipleAsync(new CommandDefinition("app.usp_SearchAuditRecords", args, commandType: CommandType.StoredProcedure, commandTimeout: timeout));
             var rows = (await grid.ReadAsync<AuditRow>()).AsList();
             var (matches, cap, f, t) = await grid.ReadSingleAsync<(int, int, DateTime, DateTime)>();
@@ -261,11 +265,32 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         {
             throw new SearchTimeoutException(timeout);
         }
+        catch (SqlException ex) when (IsBusy(ex))
+        {
+            throw new SearchBusyException();
+        }
         catch (SqlException ex) when (ex.Number == 50140)
         {
             throw new SearchRefusedException(ex.Message);
         }
     }
+
+    /// <summary>How long a page waits for records a load is writing, before it says so.</summary>
+    public const int BusyWaitSeconds = 5;
+
+    /// <summary>
+    /// A page does not queue behind a load. With read-committed snapshot on (the installer and the pipeline turn
+    /// it on) a search reads the last committed records and never waits; with it off, a merge holds the record
+    /// table and a search would sit until its own time limit. This makes the wait short and the reason plain.
+    /// The setting lasts for this use of the connection: the pool resets it.
+    /// </summary>
+    static async Task WaitBrieflyAsync(SqlConnection conn)
+    {
+        await conn.OpenAsync();
+        await conn.ExecuteAsync($"SET LOCK_TIMEOUT {BusyWaitSeconds * 1000};");
+    }
+
+    static bool IsBusy(SqlException ex) => ex.Errors.Cast<SqlError>().Any(e => e.Number == 1222);
 
     /// <summary>
     /// The CSV export: the same search as the results page, its first <paramref name="maxRows"/> rows handed to
@@ -337,7 +362,15 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         await using var conn = db.Connection();
         var p = new DynamicParameters();
         p.Add("RecordId", recordId.Length > 64 ? recordId[..64] : recordId, DbType.AnsiString, size: 64);
-        return await conn.QuerySingleOrDefaultAsync<AuditRecordDetail>(new CommandDefinition("app.usp_GetAuditRecord", p, commandType: CommandType.StoredProcedure, commandTimeout: 30));
+        try
+        {
+            await WaitBrieflyAsync(conn);
+            return await conn.QuerySingleOrDefaultAsync<AuditRecordDetail>(new CommandDefinition("app.usp_GetAuditRecord", p, commandType: CommandType.StoredProcedure, commandTimeout: 30));
+        }
+        catch (SqlException ex) when (ex.Number == -2 || IsBusy(ex))
+        {
+            throw new SearchBusyException();
+        }
     }
 
     /// <summary>The record's JSON indented for reading. What cannot be parsed is shown as stored.</summary>

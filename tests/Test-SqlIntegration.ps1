@@ -86,7 +86,8 @@ try {
     Add-TestLoad -Start $t0 -End $t0.AddHours(1) -Records @(
         @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
         @{ Id = 'r1'; Operation = 'FileAccessed'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = $r1 }
-        @{ Id = 'r2'; Operation = 'FileAccessed'; User = 'blake@contoso.com'; Service = 'OneDrive';   Json = '{"Workload":"OneDrive","UserId":"blake@contoso.com","SourceFileName":"Private.docx"}' }
+        # The search names this person by a directory id; the record's own UserId is the account, and is what is held.
+        @{ Id = 'r2'; Operation = 'FileAccessed'; User = '1003200012345ABC'; Service = 'OneDrive';   Json = '{"Workload":"OneDrive","UserId":"blake@contoso.com","SourceFileName":"Private.docx"}' }
         @{ Id = 'r3'; Operation = 'FileModified'; User = 'app@sharepoint';    Service = 'SharePoint'; Json = "{$sp,`"UserId`":`"app@sharepoint`"}" }
         @{ Id = 'r4'; Operation = 'FileDeleted';  User = 'casey@contoso.com'; Service = 'SharePoint'; Json = $r4 }
     )
@@ -296,6 +297,25 @@ EXEC (@s);
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.OperationDaily WHERE Operation = 'GoneBeforeTheBoundary'") -eq 0) 'the purge counts the boundary day again from its records'
     Check ([long] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(Records), 0) FROM audit.OperationDaily WHERE Day = CAST(audit.RetentionCutoffUtc() AS DATE)") -eq [long] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE CreatedUtc >= audit.RetentionCutoffUtc() AND CreatedUtc < DATEADD(DAY, 1, CAST(CAST(audit.RetentionCutoffUtc() AS DATE) AS DATETIME2(0)))")) 'so that day counts only the records it still holds'
     Invoke-TestSql -Sql "INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records) VALUES (DATEADD(DAY, -1, CAST(audit.RetentionCutoffUtc() AS DATE)), 'Gone', 'X', 5);" | Out-Null
+    # The site index, the count the search page asks before a search that reads every record, and the index compression.
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Location'") -eq 1) 'the record table has its site index'
+    $inRange = [long] (Invoke-TestSql -Scalar -Sql 'EXEC app.usp_RecordsInRange @FromUtc = @f, @ToUtc = @t;' -Parameters @{ '@f' = [datetime]::UtcNow.AddDays(-30); '@t' = [datetime]::UtcNow })
+    $inRangeNone = [long] (Invoke-TestSql -Scalar -Sql "EXEC app.usp_RecordsInRange @FromUtc = @f, @ToUtc = @t, @SourceKey = 'NoSuchSource';" -Parameters @{ '@f' = [datetime]::UtcNow.AddDays(-30); '@t' = [datetime]::UtcNow })
+    Check ($inRange -gt 0 -and $inRangeNone -eq 0) "the records held in a time range are counted from the daily counts ($inRange), a service at a time"
+    $ok = $true; try { Invoke-TestSql -Sql 'EXEC audit.usp_CompressSearchIndex @MinOpenRows = 1; EXEC audit.usp_CompressSearchIndex;' | Out-Null } catch { $ok = $false; Write-Host $_.Exception.Message }
+    $open = [long] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(g.total_rows), 0) FROM sys.dm_db_column_store_row_group_physical_stats AS g WHERE g.object_id = OBJECT_ID(N'audit.AuditRecord') AND g.state_desc IN (N'OPEN', N'CLOSED')")
+    Check ($ok -and $open -eq 0) 'the search index is compressed after a load: no record waits uncompressed'
+    # A record held under the search's user value (the directory key) is given the UserId its own JSON names.
+    $who = [string] (Invoke-TestSql -Scalar -Sql "SELECT TOP (1) a.UserId FROM audit.AuditRecord AS a JOIN shred.SharePoint AS s ON s.CreatedUtc = a.CreatedUtc AND s.RecordId = a.RecordId WHERE s.UserId IS NOT NULL ORDER BY a.RecordId")
+    if ($who) {
+        Invoke-TestSql -Sql "UPDATE a SET UserId = N'i:0h.f|membership|1003@live.com' FROM audit.AuditRecord AS a JOIN shred.SharePoint AS s ON s.CreatedUtc = a.CreatedUtc AND s.RecordId = a.RecordId WHERE s.UserId IS NOT NULL;" | Out-Null
+        $would = [long] (@(Invoke-TestSql -Sql 'EXEC audit.usp_RepairRecordUser;'))[0].Records
+        $still = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE UserId LIKE N'i:0h.f|%'")
+        $did = [long] (@(Invoke-TestSql -Sql 'EXEC audit.usp_RepairRecordUser @WhatIf = 0;'))[0].Records
+        $left = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE UserId LIKE N'i:0h.f|%'")
+        Check ($would -gt 0 -and $still -eq $would -and $did -eq $would -and $left -eq 0) "records held under a directory key are given their own UserId ($did), and counted first without changing any"
+    }
+    else { Check $false 'the test records have a UserId in their field table' }
     $counts = @(Invoke-TestSql -Sql 'EXEC app.usp_RecordCounts;')
     Check (@($counts | Where-Object { $_.SourceKey -eq 'Gone' }).Count -eq 0) 'Health counts no day before the boundary, nor a source with no record'
     Invoke-TestSql -Sql "DELETE FROM audit.OperationDaily WHERE SourceKey = 'Gone';" | Out-Null

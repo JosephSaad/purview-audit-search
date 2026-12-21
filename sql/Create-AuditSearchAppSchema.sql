@@ -226,10 +226,17 @@ BEGIN
     DECLARE @pLocationAlt NVARCHAR(2100) = (SELECT CASE WHEN RIGHT(Value, 1) = N'/' THEN LEFT(Value, LEN(Value) - 1) ELSE Value + N'/' END
                                             FROM @esc WHERE Name = N'Location' AND IsPrefix = 0);
 
+    /* The site is written as a.<site> here and named further down, once it is known which way the look goes: by
+       the site index, whose key is LocationKey (the first 400 characters of Location: the same text for a site of
+       up to 400), or through the columnstore, which holds Location. */
+    DECLARE @locKey BIT = CASE WHEN COL_LENGTH(N'audit.AuditRecord', N'LocationKey') IS NOT NULL
+                                    AND EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Location')
+                                    AND EXISTS (SELECT 1 FROM @esc WHERE Name = N'Location' AND LEN(Value) <= 380) THEN 1 ELSE 0 END;
     SELECT @where += ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX),
-               CONCAT(N' AND a.', Name, CASE WHEN IsPrefix = 1 THEN N' LIKE @p' + Name + N' ESCAPE N''\'''
-                                             WHEN Name = N'Location' THEN N' IN (@pLocation, @pLocationAlt)'
-                                             ELSE N' = @p' + Name END)), N''), N'')
+               CONCAT(N' AND a.', CASE WHEN Name = N'Location' THEN N'<site>' ELSE Name END,
+                      CASE WHEN IsPrefix = 1 THEN N' LIKE @p' + Name + N' ESCAPE N''\'''
+                           WHEN Name = N'Location' THEN N' IN (@pLocation, @pLocationAlt)'
+                           ELSE N' = @p' + Name END)), N''), N'')
     FROM @esc;
 
     IF NULLIF(@SourceKey, '') IS NOT NULL SET @where += N' AND a.SourceKey = @SourceKey';
@@ -357,8 +364,13 @@ BEGIN
     IF @Probe IS NULL OR @Probe < 1 OR @Probe > 1000000 SET @Probe = 500000;
     IF @SortMax IS NULL OR @SortMax < @Probe OR @SortMax > 10000000 SET @SortMax = CASE WHEN @Probe > 500000 THEN @Probe ELSE 500000 END;
     DECLARE @CountTo INT = CASE WHEN @CountCap > @SortMax THEN @CountCap ELSE @SortMax END;   -- the count is right up to the larger of the two
+    /* A site has an index too (IX_AuditRecord_Location), which carries what the look takes: left to SQL Server
+       unless "contains" or a refine row is also asked, which that index does not hold. */
     DECLARE @cs NVARCHAR(100) = CASE WHEN NULLIF(@RecordId, '') IS NOT NULL OR @pUserId IS NOT NULL OR @pItemName IS NOT NULL OR @pClientIp IS NOT NULL
+                                          OR (@pLocation IS NOT NULL AND @locKey = 1 AND @pObject IS NULL AND NOT EXISTS (SELECT 1 FROM @flt))
                                      THEN N'' ELSE N' WITH (INDEX (CS_AuditRecord_Search))' END;
+    IF @locKey = 1 AND (@pObject IS NOT NULL OR EXISTS (SELECT 1 FROM @flt)) SET @locKey = 0;   -- that look goes through the columnstore
+    SET @where = REPLACE(@where, N'a.<site>', CASE WHEN @locKey = 1 THEN N'a.LocationKey' ELSE N'a.Location' END);
     /* Comparing text costs far more a record than SQL Server reckons, so it planned the look on one core ("contains":
        60 s on 30 million records, under 7 s on eight cores; one site: 4 s on 113 million, about 1 s). The hint that
        prefers a parallel plan is not one every version lists, so it is tried first on a statement that reads nothing,
@@ -531,6 +543,23 @@ BEGIN
 END;
 GO
 
+/* Records held between two times, for one service or all, from the daily counts: whole days, so a little over
+   for a range that starts or ends inside a day. The search page asks it before a search that has to read every
+   record of its range ("address contains", a refine row), to say so first when they are very many. */
+CREATE OR ALTER PROCEDURE app.usp_RecordsInRange
+    @FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32) = NULL
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT ISNULL(SUM(d.Records), 0) AS Records
+    FROM audit.OperationDaily AS d
+    WHERE d.Day >= CAST(@FromUtc AS DATE) AND d.Day <= CAST(@ToUtc AS DATE)
+      AND d.Day >= CAST(audit.RetentionCutoffUtc() AS DATE)
+      AND (NULLIF(@SourceKey, '') IS NULL OR d.SourceKey = @SourceKey);
+END;
+GO
+
 CREATE OR ALTER PROCEDURE app.usp_PurgeAccessLog
 AS
 BEGIN
@@ -552,6 +581,7 @@ GRANT EXECUTE ON app.usp_SearchAuditRecords TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_GetAuditRecord     TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_ListOperations     TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_RecordCounts       TO AuditSearchWebApp;
+GRANT EXECUTE ON app.usp_RecordsInRange     TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.SettingInt           TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.ReportingTimeZone    TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.RetentionCutoffUtc   TO AuditSearchWebApp;

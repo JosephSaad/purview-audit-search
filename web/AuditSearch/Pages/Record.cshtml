@@ -4,7 +4,13 @@
     ViewData["Title"] = "Record";
     var r = Model.Record;
 }
-@if (r is null)
+@if (Model.Busy)
+{
+    <h1>Record not shown yet</h1>
+    <p class="notice" role="status">A load is writing its records now, and this database makes the site wait until it is done. Try again in a few minutes. Admin &gt; Health shows the load.</p>
+    <p><a asp-page="/Index">Back to search</a></p>
+}
+else if (r is null)
 {
     <h1>Record not found</h1>
     <p class="empty">No record with that id is held. It may be older than the retention period, or left out as not relevant, or the id may be mistyped.</p>

@@ -289,7 +289,8 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
 
     public override Task<T?> ScalarAsync<T>(string sql, object? args = null, int timeout = 60) where T : default
     {
-        object? v = sql.Contains("RetentionCutoffUtc") ? 180 : sql.Contains("ReportingTimeZone") ? "UTC" : sql.Contains("SearchSubmission") ? 5 : null;
+        object? v = sql.Contains("RetentionCutoffUtc") ? 180 : sql.Contains("ReportingTimeZone") ? "UTC" : sql.Contains("SearchSubmission") ? 5
+                    : sql.Contains("usp_RecordsInRange") ? 300L : null;
         return Task.FromResult(v is T t ? t : default);
     }
 

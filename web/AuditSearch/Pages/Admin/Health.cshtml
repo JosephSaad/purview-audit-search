@@ -7,6 +7,14 @@
 <h1>Health</h1>
 <p class="lede">What is loaded, how far, and what the last runs did. Times are @Model.Zone.Name. Records are kept @Model.RetentionDays days.</p>
 
+@if (Model.Waiting.Count > 0)
+{
+    <p class="notice" role="status">Not shown this time: @string.Join("; ", Model.Waiting). The database did not answer for it in time, which happens while a load's merge is writing the records. The rest of the page is current; look again in a few minutes.</p>
+}
+@if (Model.SnapshotReads == false)
+{
+    <p class="notice" role="alert">This database makes the site wait while a load merges (read-committed snapshot is off), so searches and this page can stall or time out during a merge. The pipeline turns it on at its next start. To do it by hand, with no load running, a database owner runs: <code>ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;</code></p>
+}
 @if (Model.Pending is { } p)
 {
     <p class="notice">Load @p.LoadId (@p.SourceKey) is in progress or waiting to resume: @T(p.RangeStartUtc) to @T(p.RangeEndUtc), started @T(p.StartedUtc)@(p.DownloadedUtc is null ? "" : ", downloaded, waiting to merge"). The next run finishes it before any other source loads.</p>
@@ -34,9 +42,9 @@
         <tr>
             <td>@s.DisplayName</td>
             <td>@(s.Enabled ? "On" : "Off")</td>
-            <td class="num">@s.Records.ToString("N0")</td>
-            <td class="nowrap">@T(s.OldestUtc)</td>
-            <td class="nowrap">@T(s.NewestUtc)</td>
+            <td class="num">@(Model.CountsWaiting ? "busy" : s.Records.ToString("N0"))</td>
+            <td class="nowrap">@(Model.CountsWaiting ? "busy" : T(s.OldestUtc))</td>
+            <td class="nowrap">@(Model.CountsWaiting ? "busy" : T(s.NewestUtc))</td>
             <td class="nowrap">@T(s.DataEndsUtc)</td>
             <td class="nowrap">@T(s.LastMergedUtc)</td>
             <td class="num">@s.LastAdded?.ToString("N0")</td>

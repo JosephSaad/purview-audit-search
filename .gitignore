@@ -5,3 +5,4 @@ logs/
 appsettings.Production.json
 .vs/
 *.user
+production.settings.psd1

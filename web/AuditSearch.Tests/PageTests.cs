@@ -52,6 +52,24 @@ public class PageTests : IClassFixture<PreviewFactory>
     }
 
     [Fact]
+    public async Task A_search_that_reads_every_record_of_a_big_range_offers_the_background_first()
+    {
+        // The sample holds 300 records; with the limit at 100 a "contains" search is not run until the person says so.
+        using var small = _factory.WithWebHostBuilder(b => b.UseSetting("AuditSearch:BackgroundSearchRecords", "100"));
+        var c = small.CreateClient();
+        var page = await c.GetStringAsync("/?run=1&Range=7d&ObjectContains=sites");
+        Assert.Contains("This search was not run yet", page);
+        Assert.Contains("about 300 records", page);
+        Assert.Contains("Run it in the background", page);
+        Assert.DoesNotContain("class=\"results\"", page);
+        // Narrowed by a person it reads an index first, and runs; so does one the person chose to wait for.
+        Assert.DoesNotContain("This search was not run yet", await c.GetStringAsync("/?run=1&Range=7d&ObjectContains=sites&User=drew@contoso.com"));
+        Assert.DoesNotContain("This search was not run yet", await c.GetStringAsync("/?run=1&Range=7d&ObjectContains=sites&wait=true"));
+        // At the shipped limit the sample is far under it.
+        Assert.DoesNotContain("This search was not run yet", await Get("/?run=1&Range=7d&ObjectContains=sites"));
+    }
+
+    [Fact]
     public async Task Dates_typed_over_a_quick_range_are_searched_as_typed()
     {
         var page = await Get("/?run=1&Range=30d&From=2026-12-18T00:00&To=2026-12-19T00:00&From0=2026-11-21T00:05&To0=2026-12-21T00:05");
