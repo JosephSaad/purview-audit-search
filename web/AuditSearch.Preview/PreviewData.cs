@@ -326,6 +326,10 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
         return want.EndsWith('*') ? have.StartsWith(want[..^1], StringComparison.OrdinalIgnoreCase) : string.Equals(have, want, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>A place matches with or without its last "/", as the procedure matches it.</summary>
+    static bool Place(string? have, string? want) =>
+        want is null || want.EndsWith('*') ? Text(have, want) : Text(have?.TrimEnd('/'), want.TrimEnd('/'));
+
     static bool Refine(AuditRow r, FilterInput f)
     {
         var values = Plain.JsonValues(r.AuditData, f.Field!);
@@ -386,7 +390,7 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
                 && (c.Source is null || r.SourceKey == c.Source)
                 && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
                 && (c.Ops.Count == 0 || c.Ops.Contains(r.Operation!))
-                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Text(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
+                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
                 && (c.RecordId is null || r.RecordId == c.RecordId)
                 && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
                 && c.F.All(f => Refine(r, f)))

@@ -1055,6 +1055,9 @@ namespace AuditSearch
         // What the searches finished so far said they found (their approximate counts), for progress and an estimate
         // of the time left; and when the longest-running search still in flight was submitted.
         public long      RowsExpected { get; set; }
+        // Records of the searches this load had already downloaded when this run started: a load that is resumed
+        // counts RowsWritten from nothing again, and RowsExpected counts every search of the load.
+        public long      RowsLoadedBefore { get; set; }
         public int       SearchesDone { get; set; }
         public DateTime? OldestSearchSubmittedUtc { get; set; }
         public DateTime? CursorUtc { get; set; }
@@ -1124,6 +1127,18 @@ namespace AuditSearch
         }
         readonly List<LaneState> _lanes = new List<LaneState>();
         LaneState LaneOf(AuditWindow w) => _lanes.FirstOrDefault(l => l.Name == w.Lane) ?? _lanes[0];
+        long _rowsBefore;
+
+        /// <summary>
+        /// What a search is expected to bring, for the progress line: what it brought once it is loaded, and until then
+        /// the count Microsoft reported, brought down to the share of its counts the source's downloads come to.
+        /// </summary>
+        internal static long ExpectedRows(AuditWindow w, double usualRatio)
+        {
+            if (w.Status == WindowStatus.Loaded) return w.RowsLoaded ?? w.ApproxRecords ?? 0;
+            if (w.Status != WindowStatus.Ready && w.Status != WindowStatus.Downloading) return 0;
+            return (long)Math.Round((w.ApproxRecords ?? 0) * ClampRatio(usualRatio));
+        }
         bool _useTop = true;
         bool _useBeta;
         int _queriesInFlight;
@@ -1241,8 +1256,8 @@ namespace AuditSearch
                 SubmitBlockedUntilUtc = new DateTime(Interlocked.Read(ref _submitBlockedUntilTicks), DateTimeKind.Utc),
                 AuditBytesRaw    = Interlocked.Read(ref _auditBytesRaw),
                 AuditBytesCompressed = Interlocked.Read(ref _auditBytesPacked),
-                RowsExpected     = all.Where(w => w.Status == WindowStatus.Ready || w.Status == WindowStatus.Downloading || w.Status == WindowStatus.Loaded)
-                                      .Sum(w => w.ApproxRecords ?? w.RowsLoaded ?? 0),
+                RowsExpected     = all.Sum(w => ExpectedRows(w, _lanes.Count == 0 ? 1.0 : Volatile.Read(ref LaneOf(w).CountRatio))),
+                RowsLoadedBefore = Interlocked.Read(ref _rowsBefore),
                 SearchesDone     = all.Count(w => w.Status == WindowStatus.Ready || w.Status == WindowStatus.Downloading || w.Status == WindowStatus.Loaded),
                 OldestSearchSubmittedUtc = all.Where(w => w.Status == WindowStatus.Submitted && w.SubmittedUtc.HasValue)
                                               .Select(w => (DateTime?)DateTime.SpecifyKind(w.SubmittedUtc.Value, DateTimeKind.Utc)).Min(),
@@ -1374,6 +1389,8 @@ namespace AuditSearch
                 switch (w.Status)
                 {
                     case WindowStatus.Loaded:
+                        _rowsBefore += w.RowsLoaded ?? 0;
+                        break;
                     case WindowStatus.Split:
                         break;
                     case WindowStatus.Submitted:

@@ -199,3 +199,67 @@ public class FieldCriteriaTests
         Assert.False(c.RouteValues().ContainsKey("Field"));
     }
 }
+
+public class SearchDatesTests
+{
+    static readonly DateTime Shown = new(2026, 12, 20, 18, 36, 0);
+
+    [Fact]
+    public void A_quick_range_stands_when_the_dates_are_as_the_form_showed_them()
+    {
+        var q = new SearchCriteria { Range = "30d", From = Shown.AddDays(-30), To = Shown, From0 = Shown.AddDays(-30), To0 = Shown }.Normalized();
+        Assert.Equal("30d", q.Range);
+    }
+
+    [Fact]
+    public void Dates_typed_over_a_quick_range_are_the_ones_meant()
+    {
+        var q = new SearchCriteria { Range = "30d", From = new DateTime(2026, 11, 26), To = new DateTime(2026, 11, 28), From0 = Shown.AddDays(-30), To0 = Shown }.Normalized();
+        Assert.Equal("custom", q.Range);
+        Assert.Equal(new DateTime(2026, 11, 26), q.From);
+        Assert.Equal("2026-11-26T00:00", q.RouteValues()["From"]);   // and the links of the result keep them
+    }
+
+    [Fact]
+    public void A_link_with_a_quick_range_and_no_shown_dates_keeps_its_range()
+    {
+        Assert.Equal("7d", new SearchCriteria { Range = "7d" }.Normalized().Range);
+        Assert.Equal("7d", new SearchCriteria { Range = "7d", From = Shown }.Normalized().Range);
+    }
+}
+
+public class CoverageNoteTests
+{
+    static readonly ReportingZone Utc = ReportingZone.From("UTC");
+    static readonly List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> Held =
+    [
+        ("SharePoint", new DateTime(2026, 11, 26, 5, 0, 0), new DateTime(2026, 11, 28, 9, 0, 0)),
+        ("PowerBI", new DateTime(2026, 11, 26, 5, 0, 0), new DateTime(2026, 12, 20, 10, 0, 0)),
+    ];
+    static List<string> Notes(string? source, DateTime from, DateTime to) => AuditSearch.Pages.IndexModel.CoverageNotes(Held, source, from, to, k => k, Utc);
+
+    [Fact]
+    public void A_range_inside_what_is_held_says_nothing() =>
+        Assert.Empty(Notes("SharePoint", new DateTime(2026, 11, 26, 6, 0, 0), new DateTime(2026, 11, 28, 9, 30, 0)));
+
+    [Fact]
+    public void A_range_past_the_last_record_says_where_the_records_end()
+    {
+        var note = Assert.Single(Notes("SharePoint", new DateTime(2026, 11, 20, 18, 36, 0), new DateTime(2026, 12, 20, 18, 36, 0)));
+        Assert.Equal("SharePoint: only 2026-11-26 05:00 to 2026-11-28 09:00 of this time range is held. Nothing after 2026-11-28 09:00 is loaded yet.", note);
+    }
+
+    [Fact]
+    public void A_range_with_nothing_held_says_so_and_gives_the_dates_that_are()
+    {
+        var note = Assert.Single(Notes("SharePoint", new DateTime(2026, 12, 19, 18, 36, 0), new DateTime(2026, 12, 20, 18, 36, 0)));
+        Assert.Equal("SharePoint: nothing is held for this time range. Its records here run from 2026-11-26 05:00 to 2026-11-28 09:00.", note);
+    }
+
+    [Fact]
+    public void Every_service_is_checked_when_none_is_chosen_and_one_never_loaded_is_named()
+    {
+        Assert.Single(Notes(null, new DateTime(2026, 12, 1), new DateTime(2026, 12, 20)));   // SharePoint only: Power BI holds those days
+        Assert.Equal("Dataverse: no record is held yet.", Assert.Single(Notes("Dataverse", new DateTime(2026, 12, 1), new DateTime(2026, 12, 20))));
+    }
+}

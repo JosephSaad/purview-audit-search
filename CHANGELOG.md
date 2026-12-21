@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.1.13 - 2026-12-21
+
+A search that matches few records or none answers in seconds on a hundred million records; the search page says which dates each service holds; and a resumed load counts what it had already downloaded.
+
+Seen on a server holding SharePoint records by the hundred million: a search for one kind of activity on one site ran 60 seconds and timed out. The site had been typed without its last "/", so nothing matched, and a search that matches nothing read the whole record table to find that out. On the same page the From and To boxes looked like part of "Last 30 days", and nothing said that the service's records ended three weeks back. In the load's console a resumed load showed "1,019,212 of ~2,979,921 records found so far written" with nothing left to download: the first figure counted this run, the second every search of the load at Microsoft's count.
+
+**Install over 1.1.2 to 1.1.12:** the upgrade guide has the steps. Stop the load, run the database installer (the search procedure changed), rebuild and copy the site. Nothing has to be set.
+
+### Fixed
+
+- **A search finds its matches before it reads records.** It looks through the search index (`CS_AuditRecord_Search`) once; up to 500,000 matches answer the page, the count and the counts beside the results by themselves. Only a search with more matches than that reads the record table backward, as every search did before: that is instant when matches are everywhere and reads the whole table when they are few. Timed on 112.8 million SharePoint records over 94 days (a test copy; 8 cores, 31 GB, MAXDOP 8), a 120-day range: one kind of activity on one site with no match 3.5 s, a site with 188 to 56,000 matches 4.1 s, a busy site 1.3 s, everything in a service 1.0 s, one person 0.2 s, one IP address 0.1 s, page 200 of a busy site 1.2 s. On 30 million records the same no-match search took 0.2 s, and 22 to 24 s with the statements of 1.1.12.
+- **A site matches with or without its last "/".** Records hold a site as `https://.../sites/Name/`; typed without the "/" it matched nothing.
+- **"Address contains" is four times cheaper a record** (upper case compared byte by byte, the same matches) and runs on every core the database allows: 6.8 s on 30 million records where it took 60 s, 27 s on 112.8 million.
+- **The search page says what is held.** Under the title, "Held now" gives each service's first and last record; above the results a line says so when the time range reaches past what is held ("only ... of this time range is held. Nothing after ... is loaded yet."). An error, with the offer to run the search in the background, is shown above the form, not under it.
+- **From and To belong to "Custom".** The option reads "Custom: the From and To dates"; under any other choice the two boxes are greyed, cannot be clicked into, and show what the choice covers. Dates typed over a quick range all the same are the ones searched.
+- **The load's progress line counts the whole load.** "written" includes what the load had downloaded before this run, and "found" counts a finished search at what it brought and a waiting one at the source's usual share of Microsoft's count. The Health page's figures follow the same rule. The time left still goes by this run's own pace.
+
+### Known limits
+
+- **Not timed on a live tenant, nor above 112.8 million records.** The copy was synthetic SharePoint records, one service, on one PC with nothing else running; its indexes were rebuilt just before, so its search index was fully compressed. A server whose index has many rows not yet compressed by SQL Server's background task reads those more slowly.
+- **"Address contains" and the refine rows still read every record the other filters leave**: 27 s for 112.8 million with no match. Pair them with a person, a site or a shorter range, or run them in the background.
+- **A search of everything costs more than before**: about 1 s where it took 0.4 s, for the look that every search now starts with.
+- **Each search may use every core the database's MAXDOP allows** for a few seconds. Many people searching at once were not timed.
+- **The greyed From and To are a style sheet's doing** (the site sends no script, by design): the keyboard still reaches them, and what is typed there is used. A browser without `:has()` (before 2023) shows them as before.
+- **"Held now" is read once a minute**, from the first and last record of each service: a gap in the middle of a service's records is not shown.
+- **The Service list showing another service than the one searched**, seen once on a screenshot, was not reproduced; the form no longer lets the browser fill fields back in (`autocomplete="off"`).
+- **The progress line was tested with the mock of the audit API**, not on a live tenant.
+
 ## 1.1.12 - 2026-12-20
 
 A search is no longer searched again as two halves because Microsoft's record count for the source runs high.

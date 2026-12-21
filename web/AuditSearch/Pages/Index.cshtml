@@ -14,7 +14,17 @@
         : [];
 }
 <h1>Search audit records</h1>
-<p class="lede">What people did in SharePoint and Power Platform over the last @Model.RetentionDays days, in plain words. Times are @Model.Zone.Name.</p>
+<p class="lede">What people did in SharePoint and Power Platform, in plain words. Records are kept @Model.RetentionDays days. Times are @Model.Zone.Name.</p>
+@if (Model.Held.Count > 0)
+{
+    <p class="held">Held now:
+        @foreach (var h in Model.Held.OrderBy(h => Model.SourceName(h.SourceKey)))
+        {
+            <span class="nowrap"><strong>@Model.SourceName(h.SourceKey)</strong> @Model.Zone.ToLocal(h.OldestUtc).ToString("yyyy-MM-dd HH:mm") to @Model.Zone.ToLocal(h.NewestUtc).ToString("yyyy-MM-dd HH:mm")</span>
+        }
+        <span class="hint">A time range outside these dates finds nothing for that service.</span>
+    </p>
+}
 
 @if (Model.Message is not null)
 {
@@ -50,12 +60,29 @@ else
     </section>
 }
 
-<form method="get" class="filters" role="search">
+@foreach (var note in Model.CoverageNotes())
+{
+    <p class="notice" role="status">@note</p>
+}
+
+@if (Model.Error is not null)
+{
+    <p class="error" role="alert">@Model.Error</p>
+    @if (Model.TimedOut)
+    {
+        <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
+            <button type="submit">Export it in the background</button>
+            <span class="hint">It runs without the page's time limit; My exports has the file when it is done.</span>
+        </form>
+    }
+}
+
+<form method="get" class="filters" role="search" autocomplete="off">
     <input type="hidden" name="run" value="1" />
     <details class="formbody" open="@(!Model.Run || Model.Error is not null || Model.Result is null)">
     <summary class="change">Change this search</summary>
 
-    <fieldset class="band">
+    <fieldset class="band when">
         <legend>When</legend>
         <div class="row">
             <label>Time range
@@ -64,12 +91,15 @@ else
                     {
                         <option value="@r.Code" selected="@(q.Range == r.Code)">@r.Text</option>
                     }
-                    <option value="custom" selected="@(q.Range == "custom")">Between the dates below</option>
+                    <option value="custom" selected="@(q.Range == "custom")">Custom: the From and To dates</option>
                 </select>
             </label>
-            <label>From <input type="datetime-local" name="From" value="@Local(q.From)" /></label>
-            <label>To <input type="datetime-local" name="To" value="@Local(q.To)" /></label>
+            <label class="date">From <input type="datetime-local" name="From" value="@Local(q.From)" /></label>
+            <label class="date">To <input type="datetime-local" name="To" value="@Local(q.To)" /></label>
+            <input type="hidden" name="From0" value="@Local(q.From)" />
+            <input type="hidden" name="To0" value="@Local(q.To)" />
         </div>
+        <p class="hint">From and To show what the chosen time range covers. To set them yourself, choose "Custom: the From and To dates".</p>
     </fieldset>
 
     <fieldset class="band">
@@ -139,7 +169,7 @@ else
             <label>Site, workspace or environment <input name="Location" value="@q.Location" placeholder="https://contoso.sharepoint.com/sites/finance*" maxlength="1000" /></label>
             <label>IP address <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
         </div>
-        <p class="hint">These match exactly; end a value with * to match what starts with it.</p>
+        <p class="hint">These match exactly; end a value with * to match what starts with it. A site matches with or without its last "/".</p>
     </fieldset>
 
     <fieldset class="band">
@@ -222,18 +252,6 @@ else
             }
         </ul>
     </section>
-}
-
-@if (Model.Error is not null)
-{
-    <p class="error" role="alert">@Model.Error</p>
-    @if (Model.TimedOut)
-    {
-        <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
-            <button type="submit">Export it in the background</button>
-            <span class="hint">It runs without the page's time limit; My exports has the file when it is done.</span>
-        </form>
-    }
 }
 
 @if (Model.Result is { } res)

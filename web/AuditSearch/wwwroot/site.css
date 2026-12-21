@@ -27,6 +27,11 @@ footer { padding: 12px 24px; color: var(--muted); border-top: 1px solid var(--li
 h1 { font-size: 22px; margin: 0 0 6px; font-weight: 600; }
 h2 { font-size: 16px; margin: 28px 0 8px; font-weight: 600; }
 .lede { color: var(--muted); margin: 0 0 16px; max-width: 90ch; }
+/* From and To are set only under "Custom": with a quick range chosen they show its dates and cannot be clicked into.
+   No script: the list's own state greys them (the site's content security policy allows no script). */
+.when:has(select[name="Range"] option[value="custom"]:not(:checked)) .date { color: var(--muted); }
+.when:has(select[name="Range"] option[value="custom"]:not(:checked)) .date input { pointer-events: none; opacity: .55; background: var(--line); }
+.held { margin: -8px 0 16px; font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; }
 .muted { color: var(--muted); font-weight: 400; font-size: 14px; }
 .hint { color: var(--muted); font-size: 12.5px; max-width: 110ch; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

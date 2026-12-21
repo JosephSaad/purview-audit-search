@@ -568,10 +568,14 @@ function Format-LoadProgress {
         $parts.Add(('{0:N0} h not searched yet{1}' -f ([datetime] $s.CursorUtc - [datetime] $s.RangeStartUtc).TotalHours,
                     $(if ($lanes -gt 1) { " in the record type furthest behind (of $lanes searched each on its own)" } else { '' })))
     }
+    <# Written counts this run only; a load that was resumed had searches downloaded before it, and "found" counts
+       those too. Both are shown for the whole load; the time left is what this run still has to write, at its own pace. #>
+    $before = if ($s.PSObject.Properties['RowsLoadedBefore']) { [long] $s.RowsLoadedBefore } else { [long] 0 }
+    $written = [long] $s.RowsWritten + $before
     $found = [long] $s.RowsExpected
-    $left = [Math]::Max([long] 0, $found - [long] $s.RowsWritten)
+    $left = [Math]::Max([long] 0, $found - $written)
     $avg = if ($FirstRowUtc -and ($NowUtc - [datetime] $FirstRowUtc).TotalSeconds -ge 1) { $s.RowsWritten / ($NowUtc - [datetime] $FirstRowUtc).TotalSeconds } else { 0 }
-    $dl = '{0:N0} of ~{1:N0} records found so far written ({2:N0}/s now)' -f $s.RowsWritten, [Math]::Max($found, [long] $s.RowsWritten), $RecentRate
+    $dl = '{0:N0} of ~{1:N0} records found so far written ({2:N0}/s now)' -f $written, [Math]::Max($found, $written), $RecentRate
     if ($left -gt 0 -and $avg -gt 0) { $dl += ', ~' + (Format-Duration ([timespan]::FromSeconds($left / $avg))) + ' to download them' }
     $parts.Add($dl)
     $parts.Add(('{0} search(es) done, {1} downloading on {2} stream(s)' -f $s.SearchesDone, ($s.ReadyToDownload + $s.Downloading), $s.DownloadStreams))
