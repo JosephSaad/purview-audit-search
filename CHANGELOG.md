@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.1.14 - 2026-12-21
+
+The person shown is the account the record names, the site does not stall while a load merges, the load can be stopped without losing work, and one script starts it from a settings file.
+
+Seen on a server loading SharePoint, Power BI and Power Platform: the Person list showed `i:0h.f|membership|...@live.com` and bare directory ids, because the load kept the audit search's own user value and read the `UserId` inside the record only when that was empty; Admin > Health answered "Something went wrong" during a merge's fourth step; Ctrl+C during a merge threw hours of merge away; and a `RecordsPerSearch` typed as 6,000,000 failed every load.
+
+**Install over 1.1.2 to 1.1.13:** the upgrade guide has the steps. Stop the load, run the database installer (it builds the site index once: about a minute for each 25 million records), rebuild and copy the site. To put right the person of the records already held, run `EXEC audit.usp_RepairRecordUser @WhatIf = 0;` with no load running.
+
+### Fixed
+
+- **Person is the `UserId` inside the record**, as Purview shows it: an email address for nearly every record. The search's own value (a directory id, or SharePoint's `i:0h.f|membership|...@live.com` key) is used only when the record has none. On a database of real records the held value was an address in 257 of 94,466 records, and the record's own `UserId` in 93,427. Records already held are put right by `audit.usp_RepairRecordUser`: with nothing passed it counts what would change; with `@WhatIf = 0` it changes them a day at a time from each source's field table, and can be stopped and run again.
+- **The site answers while a load merges.** The pipeline turns read-committed snapshot on at its start when it is off (the installer leaves it off when it is run during a load, and every page that reads records then waits behind the merge). Where it is still off: a search or a record waits 5 seconds and says a load is writing, in place of 60 seconds or an error page; Admin > Health shows the rest of the page and names the part the database did not answer for, and says the setting is off and the statement that turns it on. Every page was requested while a writer held the record table: none stalls or fails.
+- **A setting out of range no longer fails the load.** `RecordsPerSearch`, `MaxSubmissionsPer24h`, `LookbackHours` and `MaxRunHours` in `audit.PipelineSetting` are brought to the nearest value the load takes, with a warning in the log saying what was set and what is used. The most for `RecordsPerSearch` stays 5,000,000.
+- **Long names in the lists beside the results wrap**, and their counts stay on the same line.
+
+### Added
+
+- **`Start-AuditSearch.ps1`: one command starts the pipeline.** The first time, give it the connection and sign-in values; it writes them to `production.settings.psd1` beside itself (no secret is in it: a certificate is named by its thumbprint). After that `./Start-AuditSearch.ps1` reads the file. `-SaveOnly` writes the file and starts nothing; a value given later replaces that one value; `-Status` shows where each source stands; `-Stop` asks the running load to stop.
+- **A safe stop.** `./Start-AuditSearch.ps1 -Stop` (or `Invoke-AuditSearchLoad.ps1 -RequestStop`) from another window: a download stops within seconds and is resumed by the next run; a merge finishes first, then the run stops. The console says, when a merge starts, that Ctrl+C would throw it away.
+- **The search index is compressed after each load** (`audit.usp_CompressSearchIndex`), so searches do not slow down as loads add records. Searches go on meanwhile. `CompressSearchIndex` = 0 in `audit.PipelineSetting` turns it off.
+- **A site has its own index** (`IX_AuditRecord_Location`), so a search for one site reads that site's records only. Its key is the first 400 characters of the site, which an index key can hold whatever the length of the address.
+- **A search that reads every record of a big range says so first.** "Address contains" or a refine row, with no person, site, item or IP address, over more records than `AuditSearch:BackgroundSearchRecords` (150,000,000; 0 for never): the page offers "Run it in the background" and "Run it here anyway" in place of running into its time limit.
+
+### Known limits
+
+- **Not tested on a live tenant.** The stop, the resumed load, the merge and the compression were run with the real loader against the mock of the audit API (a download stopped part-way, resumed, 822,858 records merged, none twice); the person fix on test records and on a database of real records, read only.
+- **The site index was not timed at scale.** The 112.8-million copy used for 1.1.13 was gone; there a site search took 1 to 4 s through the search index. What the new index adds to each merge, and its size, were not measured: expect the build to take minutes on a large table and each merge a little longer.
+- **The repair of records already held was run on test records only.** It updates every record whose person differs, a day at a time; on tens of millions of records expect it to take hours and to grow the log. Until it is run, older records keep the directory id or key, and a search by email finds only records loaded since.
+- **A record with no `UserId` inside** (14 of 84,844 SharePoint records on the database looked at) keeps the search's value, and system accounts keep the name Microsoft gives them (`app@sharepoint`).
+- **Turning read-committed snapshot on disconnects the site's sessions for a moment**, once, at the pipeline's start. The account the pipeline runs as needs the right to alter the database; without it the log says so and gives the statement.
+- **With snapshot still off, a search during a merge is refused after about 10 seconds**, not answered. A background export waits as before.
+- **A stop during a download** downloads again the searches that were part-way. **Ctrl+C during a merge still throws the merge away**: use `-Stop`.
+- **The heavy-search notice counts by whole days** from the daily counts, and does not start the background run by itself: a page that is only opened starts no work.
+- **`production.settings.psd1` is read as data, not run**, and is left out of source control. Whoever can edit it chooses the database the load writes to.
+
 ## 1.1.13 - 2026-12-21
 
 A search that matches few records or none answers in seconds on a hundred million records; the search page says which dates each service holds; and a resumed load counts what it had already downloaded.

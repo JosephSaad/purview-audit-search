@@ -53,7 +53,10 @@ are deleted after 30 days.
 | Task | Do this |
 |---|---|
 | See where each source stands | Admin > Health, or `./Invoke-AuditSearchLoad.ps1 -SqlServer sql01 -Database PurviewAuditSearch -Status` |
-| Run a load now | Start the scheduled task, or `./Invoke-AuditSearchPipeline.ps1 -SqlServer sql01 -Database PurviewAuditSearch` |
+| Run a load now | Start the scheduled task, or `./Start-AuditSearch.ps1` (the first time with the values, which it keeps in `production.settings.psd1`: `./Start-AuditSearch.ps1 -SqlServer sql01 -Database PurviewAuditSearch`), or `./Invoke-AuditSearchPipeline.ps1 -SqlServer sql01 -Database PurviewAuditSearch` |
+| Stop a running load without losing work | `./Start-AuditSearch.ps1 -Stop` from another window. A download stops within seconds and the next run resumes it; a merge finishes first. Ctrl+C during a merge throws the merge away |
+| Put right the person of records loaded before 1.1.14 | With no load running: `EXEC audit.usp_RepairRecordUser;` counts them, `EXEC audit.usp_RepairRecordUser @WhatIf = 0;` changes them, a day at a time |
+| Stop the site waiting for a merge | The pipeline turns read-committed snapshot on at its start. Admin > Health says when it is off, and the statement that turns it on |
 | Load one source | `./Invoke-AuditSearchLoad.ps1 -SqlServer sql01 -Database PurviewAuditSearch -Source PowerBI -TenantId … -ClientId … -CertificateThumbprint …` |
 | Give someone access | Admin > Access. Grant an AD group where you can: leavers lose access when they leave the group. |
 | Remove someone's access | Admin > Access > Revoke. It takes effect at their next click. |

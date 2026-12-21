@@ -118,6 +118,20 @@ Then run the first load yourself, so you see it:
 ./Invoke-AuditSearchPipeline.ps1 -SqlServer sql01 -Database PurviewAuditSearch
 ```
 
+Or keep the values in a file once and start with one word after that. `Start-AuditSearch.ps1` writes what it is
+given to `production.settings.psd1` beside itself (no secret: the certificate is named by its thumbprint) and reads
+it on every later run:
+
+```powershell
+./Start-AuditSearch.ps1 -SqlServer sql01 -Database PurviewAuditSearch -SaveOnly   # writes the file, starts nothing
+./Start-AuditSearch.ps1            # starts the pipeline
+./Start-AuditSearch.ps1 -Status    # where each source stands
+./Start-AuditSearch.ps1 -Stop      # from another window: stops the running load without losing work
+```
+
+Add `-TrustServerCertificate`, `-TenantId`, `-ClientId`, `-CertificateThumbprint` or `-LogFolder` to the first
+command when the job server installer has not stored them.
+
 The first load of each source starts 180 days back and takes days on a large tenant (the table above). You do
 not need to watch it:
 

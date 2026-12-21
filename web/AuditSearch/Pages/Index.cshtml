@@ -65,6 +65,16 @@ else
     <p class="notice" role="status">@note</p>
 }
 
+@if (Model.HeavyRecords is { } heavy)
+{
+    <p class="notice" role="status">This search was not run yet: it looks for text in every one of about @heavy.ToString("N0") records in this time range, which can take longer than the page waits. Run it in the background, or narrow it with a person, a site, an item name or a shorter time range.</p>
+    <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
+        <button type="submit">Run it in the background</button>
+        <span class="hint">My exports has the results as a file when it is done.</span>
+        <a asp-page="/Index" asp-all-route-data="Model.Route()" asp-route-run="1" asp-route-wait="true">Run it here anyway</a>
+    </form>
+}
+
 @if (Model.Error is not null)
 {
     <p class="error" role="alert">@Model.Error</p>

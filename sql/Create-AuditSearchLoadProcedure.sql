@@ -221,7 +221,9 @@ BEGIN
         (RecordId, CreatedDateTime, WindowId, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
          ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
     SELECT s.RecordId, s.CreatedDateTime, s.WindowId, s.RecordType, s.Operation, s.OrganizationId, s.UserType,
-           COALESCE(s.UserId, s.UserPrincipalName, CASE WHEN s.Extracted = 1 THEN s.JsonUserId ELSE x.JsonUserId END), s.UserPrincipalName,
+           /* The person is the UserId inside the record, as Purview shows it. The search's own userId can be SharePoint's
+              directory key instead (i:0h.f|membership|...@live.com, the record's UserKey), which names nobody. */
+           LEFT(COALESCE(NULLIF(CASE WHEN s.Extracted = 1 THEN s.JsonUserId ELSE x.JsonUserId END, N''), s.UserPrincipalName, s.UserId), 512), s.UserPrincipalName,
            COALESCE(s.Service, CASE WHEN s.Extracted = 1 THEN s.JsonService ELSE x.JsonService END),
            COALESCE(s.ObjectId, CASE WHEN s.Extracted = 1 THEN s.JsonObjectId ELSE x.JsonObjectId END),
            COALESCE(s.ClientIp, CASE WHEN s.Extracted = 1 THEN s.JsonClientIp ELSE x.JsonClientIp END),
@@ -420,5 +422,95 @@ BEGIN
 
     SELECT @loadId AS LoadId, @source AS SourceKey, @start AS RangeStartUtc, @end AS RangeEndUtc, @staged AS RowsStaged,
            @added AS RowsAdded, @already AS RowsAlreadyLoaded, @excluded AS RowsExcluded, @expired AS RowsExpired;
+END;
+GO
+
+/* ============================================================================================================
+   audit.usp_CompressSearchIndex: after a load, compresses the rows of the search columnstore that are not yet.
+
+   Every search first reads CS_AuditRecord_Search. Rows a merge adds sit in its uncompressed row groups until SQL
+   Server's background task gets to them, and those are read many times more slowly (30 million rows: 15 GB
+   uncompressed, 0.4 GB compressed). REORGANIZE is online: searches go on while it runs.
+
+   Does nothing when fewer than @MinOpenRows rows wait, when the index is not there, or when the setting
+   CompressSearchIndex is 0 in audit.PipelineSetting.
+   ============================================================================================================ */
+CREATE OR ALTER PROCEDURE audit.usp_CompressSearchIndex
+    @MinOpenRows BIGINT = 100000
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @msg NVARCHAR(400), @open BIGINT = 0, @t DATETIME2(7) = SYSUTCDATETIME();
+    IF audit.SettingInt(N'CompressSearchIndex', 1) = 0 RETURN;
+    IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'CS_AuditRecord_Search') RETURN;
+
+    SELECT @open = ISNULL(SUM(g.total_rows), 0)
+    FROM sys.dm_db_column_store_row_group_physical_stats AS g
+    JOIN sys.indexes AS i ON i.object_id = g.object_id AND i.index_id = g.index_id
+    WHERE g.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND g.state_desc IN (N'OPEN', N'CLOSED');
+    IF @open < @MinOpenRows RETURN;
+
+    SET @msg = CONCAT(N'Search index: compressing ', FORMAT(@open, 'N0'), N' record(s) not yet compressed (searches go on meanwhile)...');
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    ALTER INDEX CS_AuditRecord_Search ON audit.AuditRecord REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+    SET @msg = CONCAT(N'Search index: compressed in ', DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s.');
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+END;
+GO
+
+/* ============================================================================================================
+   audit.usp_RepairRecordUser: gives records loaded before 1.1.14 the person their own JSON names.
+
+   Until 1.1.14 a record's person was the audit search's userId, and the UserId inside the record only when that
+   was empty. For SharePoint the search's value can be the directory key (i:0h.f|membership|...@live.com), so the
+   site showed, and searched by, a name nobody has. New loads take the record's own UserId. This brings the records
+   already held into line, from the source's field table (shred.<source>.UserId), a day at a time, each day its own
+   transaction: it can be stopped and run again, and searches go on meanwhile.
+
+   @WhatIf = 1 (the default) counts what would change and changes nothing. Run it while no load runs.
+   ============================================================================================================ */
+CREATE OR ALTER PROCEDURE audit.usp_RepairRecordUser
+    @SourceKey VARCHAR(32) = NULL,
+    @WhatIf    BIT = 1
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @src VARCHAR(32), @table SYSNAME, @col SYSNAME, @sql NVARCHAR(MAX), @msg NVARCHAR(400), @day DATE, @last DATE, @n BIGINT, @total BIGINT = 0;
+    DECLARE c CURSOR LOCAL FAST_FORWARD FOR
+        SELECT f.SourceKey, t.TableName, f.ColumnName
+        FROM audit.ShredField AS f
+        JOIN audit.ShredTable AS t ON t.TableId = f.TableId
+        WHERE f.Element = N'UserId' AND f.Status = 'Column' AND t.Element = N'' AND t.Status = 'Table'
+          AND (NULLIF(@SourceKey, '') IS NULL OR f.SourceKey = @SourceKey)
+          AND OBJECT_ID(N'shred.' + QUOTENAME(t.TableName)) IS NOT NULL;
+    OPEN c;
+    FETCH NEXT FROM c INTO @src, @table, @col;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SELECT @day = CAST(MIN(CreatedUtc) AS DATE), @last = CAST(MAX(CreatedUtc) AS DATE) FROM audit.AuditRecord WHERE SourceKey = @src;
+        WHILE @day IS NOT NULL AND @day <= @last
+        BEGIN
+            SET @sql = CASE WHEN @WhatIf = 1 THEN N'SELECT @n = COUNT_BIG(*)' ELSE N'UPDATE a SET a.UserId = s.' + QUOTENAME(@col) END + N'
+FROM audit.AuditRecord AS a
+JOIN shred.' + QUOTENAME(@table) + N' AS s ON s.CreatedUtc = a.CreatedUtc AND s.RecordId = a.RecordId
+WHERE a.CreatedUtc >= @d AND a.CreatedUtc < DATEADD(DAY, 1, @d) AND a.SourceKey = @src
+  AND NULLIF(s.' + QUOTENAME(@col) + N', N'''') IS NOT NULL AND (a.UserId IS NULL OR a.UserId <> LEFT(s.' + QUOTENAME(@col) + N', 512));' +
+                CASE WHEN @WhatIf = 1 THEN N'' ELSE N' SET @n = @@ROWCOUNT;' END;
+            SET @n = 0;
+            EXEC sys.sp_executesql @sql, N'@d DATETIME2(0), @src VARCHAR(32), @n BIGINT OUTPUT', @d = @day, @src = @src, @n = @n OUTPUT;
+            IF @n > 0
+            BEGIN
+                SET @total += @n;
+                SET @msg = CONCAT(@src, N' ', CONVERT(NVARCHAR(10), @day, 120), N': ', FORMAT(@n, 'N0'), CASE WHEN @WhatIf = 1 THEN N' record(s) would be given their own UserId.' ELSE N' record(s) given their own UserId.' END);
+                RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            END;
+            SET @day = DATEADD(DAY, 1, @day);
+        END;
+        FETCH NEXT FROM c INTO @src, @table, @col;
+    END;
+    CLOSE c; DEALLOCATE c;
+    SET @msg = CONCAT(FORMAT(@total, 'N0'), CASE WHEN @WhatIf = 1 THEN N' record(s) would change. Run it with @WhatIf = 0 to change them.' ELSE N' record(s) changed.' END);
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    SELECT @total AS Records, @WhatIf AS WhatIf;
 END;
 GO

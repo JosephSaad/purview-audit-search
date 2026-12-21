@@ -49,6 +49,9 @@ param(
 
     [string[]] $Source,
     [switch]   $Status,
+    # Asks the run that is going to stop at its next safe point, and returns: at once while it downloads (the
+    # searches that have finished are kept), after the merge while it merges. Start-AuditSearch.ps1 -Stop does this.
+    [switch]   $RequestStop,
 
     [string]   $TenantId,
     [ValidateSet('Browser', 'DeviceCode')]
@@ -113,6 +116,8 @@ if (Test-Path -LiteralPath $script:BundledModules -PathType Container) {
 # ===========================================================================
 
 $script:LogFile = $null
+$script:StopNow = $false                       # a stop was asked for (audit.PipelineSetting StopRequested = 1)
+$script:StopChecked = [datetime]::MinValue
 
 function Write-LogLine {
     param([string] $Line)
@@ -185,6 +190,44 @@ function Invoke-Sql {
         }
     }
     finally { $conn.Dispose() }
+}
+
+function Test-StopRequested {
+    <#
+        Whether someone asked the run to stop at its next safe point: the row StopRequested = 1 in
+        audit.PipelineSetting, written by -RequestStop. Read every 10 seconds at most; once seen it stays seen.
+    #>
+    if ($script:StopNow) { return $true }
+    if (-not $script:SqlConnStr -or ([datetime]::UtcNow - $script:StopChecked).TotalSeconds -lt 10) { return $false }
+    $script:StopChecked = [datetime]::UtcNow
+    try {
+        $v = Invoke-Sql -As Scalar -TimeoutSeconds 5 -Sql "SELECT Value FROM audit.PipelineSetting WHERE Name = N'StopRequested'"
+        if ("$v" -eq '1') { $script:StopNow = $true }
+    }
+    catch { Write-Verbose "The stop request could not be read: $($_.Exception.Message)" }
+    return $script:StopNow
+}
+
+function Clear-StopRequest {
+    <# Takes the stop request away: when a run has stopped for it, and at the start of a run (one left from before would stop a run nobody asked to stop). #>
+    param([switch] $AtStart)
+    try {
+        $n = [int] (Invoke-Sql -As Scalar -Sql "DELETE FROM audit.PipelineSetting WHERE Name = N'StopRequested'; SELECT @@ROWCOUNT;")
+        if ($n -gt 0 -and $AtStart) { Write-Log 'A stop request left from before this run was cleared: it was for a run that had already ended.' }
+    }
+    catch { Write-Verbose "The stop request could not be cleared: $($_.Exception.Message)" }
+    if ($AtStart) { $script:StopNow = $false; $script:StopChecked = [datetime]::MinValue }
+}
+
+function Send-StopRequest {
+    <# -RequestStop: writes the row the running load looks for, and says what happens next. #>
+    Invoke-Sql -Sql @'
+MERGE audit.PipelineSetting WITH (HOLDLOCK) AS t USING (SELECT N'StopRequested' AS Name, N'1' AS Value) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = s.Value WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
+'@
+    Write-Log 'Stop requested. A run that is downloading stops within about a minute: the searches that have finished are kept, and one part-way is downloaded again next time.'
+    Write-Log 'A run that is merging finishes that merge first, then stops: nothing of the merge is lost. Its console says when it has stopped.'
+    Write-Log 'If no run is going, nothing happens: the next run clears the request and runs as usual.'
 }
 
 function Invoke-SqlScript {
@@ -642,6 +685,7 @@ function Wait-LoadEngine {
         [scriptblock] $OnTick
     )
     $task = $Engine.Start()
+    $stopping = $false
     $tracker = @{ Time = [datetime]::UtcNow; Rows = 0; FirstRow = $null; Label = $Label }
     $lastProgress = [datetime]::UtcNow
     $lastTokenAttempt = [datetime]::MinValue
@@ -677,6 +721,11 @@ function Wait-LoadEngine {
                 $lastProgress = $now
             }
             if ($OnTick) { & $OnTick }
+            if (-not $stopping -and (Test-StopRequested)) {
+                $stopping = $true
+                Write-Log 'Stop requested: stopping the download. The searches that have finished are kept; the next run resumes this load.' -Level WARN
+                $Engine.RequestStop()
+            }
         }
     }
     finally {
@@ -688,7 +737,7 @@ function Wait-LoadEngine {
         foreach ($line in $Engine.DrainLog()) { Write-LogLine $line }
         $script:CurrentGraphToken = $current
     }
-    if ($task.IsFaulted) {
+    if ($task.IsFaulted -and -not $stopping) {
         $ex = $task.Exception.GetBaseException()
         if ($ex.InnerException) { $ex = $ex.InnerException }
         throw $ex
@@ -749,9 +798,9 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     Save-ReportedCountRatio -SourceKey $SourceRow.SourceKey -Ratio $final.ReportedCountRatio
 
     $elapsed = [datetime]::UtcNow - $started
-    Write-Log ('{0}: download finished in {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,
+    Write-Log ('{0}: download {6} {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,
                (Format-Duration $elapsed), $final.RowsWritten, ($final.RowsWritten / [math]::Max(1, $elapsed.TotalSeconds)),
-               $final.Submissions, ($final.PageThrottles + $final.SubmitThrottles))
+               $final.Submissions, ($final.PageThrottles + $final.SubmitThrottles), $(if ($script:StopNow) { 'stopped as asked after' } else { 'finished in' }))
     if ($final.TruncatedValues -gt 0) { Write-Log "$($final.TruncatedValues) oversized field value(s) were cut to fit their columns. The raw JSON keeps them whole." -Level WARN }
     if ($final.SkippedRecords -gt 0)  { Write-Log "$($final.SkippedRecords) record(s) had no id or no time and were skipped." -Level WARN }
     return $final
@@ -875,12 +924,27 @@ function Complete-Load {
     if (-not $Load.Downloaded) {
         Initialize-GraphSession
         $final = Invoke-SourceDownload -SourceRow $SourceRow -Start $Load.Start -End $Load.End -Lanes $Load.Lanes -LoadId $Load.LoadId
+        if ($script:StopNow) {
+            Write-Log ('Load {0} ({1}) is stopped part-way through its download, as asked. The next run resumes it.' -f $Load.LoadId, $SourceRow.SourceKey) -Level WARN
+            return
+        }
         if ($final.WindowsFailed -gt 0) {
             throw "$($final.WindowsFailed) window(s) of load $($Load.LoadId) ($($SourceRow.SourceKey)) failed after retries. The next run resumes this load and retries them."
         }
         Invoke-Sql -Sql 'UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE LoadId = @id' -Parameters @{ '@id' = $Load.LoadId }
     }
     Invoke-MergeWithProgress -LoadId $Load.LoadId
+    Invoke-SearchIndexCompress
+}
+
+function Invoke-SearchIndexCompress {
+    <#
+        After a merge: the records it added are compressed in the search columnstore now, not when SQL Server's
+        background task gets to them, since every search reads that index first. Online, and never the reason a
+        load fails: an error is logged and the run goes on.
+    #>
+    try { Invoke-Sql -TimeoutSeconds 0 -Sql "IF OBJECT_ID(N'audit.usp_CompressSearchIndex', N'P') IS NOT NULL EXEC audit.usp_CompressSearchIndex;" }
+    catch { Write-Log ('The search index was not compressed after this load (searches work, more slowly, until SQL Server compresses it itself): ' + $_.Exception.GetBaseException().Message) -Level WARN }
 }
 
 function Format-MaxDop {
@@ -928,6 +992,7 @@ function Invoke-MergeWithProgress {
     param([int] $LoadId = 0, [int] $HeartbeatSeconds = 15, [int] $MaxAttempts = 4, [int] $RetryWaitSeconds = 30,
           [string] $Sql = 'EXEC audit.usp_MergeAuditSearchLoad;')
     Write-Log 'Merging the load into the record table...'
+    Write-Log 'Ctrl+C during a merge throws the merge away. To stop without losing it, run Start-AuditSearch.ps1 -Stop in another window: the run stops when this merge is done.'
     Write-MergeCoreCount
     $serial = $false
     try {
@@ -1008,9 +1073,14 @@ function Invoke-MergeAttempt {
     $adding = 0L
     if ($LoadId) { Set-MergeStep -LoadId $LoadId -Step $step -Started }
     $last = [datetime]::UtcNow
+    $told = $script:StopNow
     # Polled, not waited on: Task.Wait throws on a fault, which would skip the last messages and wrap the error.
     while (-not $run.Task.IsCompleted) {
         Start-Sleep -Milliseconds 1000
+        if (-not $told -and (Test-StopRequested)) {
+            $told = $true
+            Write-Log 'Stop requested: this merge finishes first (stopping it now would throw it away), then the run stops.' -Level WARN
+        }
         foreach ($m in $run.Drain()) {
             Write-Log ('SQL: ' + $m)
             if ($m -like 'Merge step*' -or $m -like 'Merge waiting*') {
@@ -1228,6 +1298,7 @@ TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE 
         if (-not $row) { throw "Load $($pending.LoadId) is of source '$($pending.SourceKey)', which audit.Source no longer has. Put the source back, or delete the load row and empty audit.LoadWindow and audit.LoadStage." }
         Write-Log ('Resuming load {0} ({1}): {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z{4}.' -f $pending.LoadId, $pending.SourceKey, $pending.Start, $pending.End,
                    $(if ($pending.Downloaded) { ', already downloaded - merging' } else { '' }))
+        if ($script:StopNow -or (Test-StopRequested)) { Write-Log 'Stopped as asked, before the unfinished load was taken up again.' -Level WARN; Clear-StopRequest; return }
         try { Complete-Load -SourceRow $row -Load $pending }
         catch {
             # Nothing else can load while this one holds the tables: stop here, loudly.
@@ -1240,9 +1311,12 @@ TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE 
     # after days off) is brought up oldest first in loads of bounded size, and the others are not kept waiting
     # behind it: each gets its turn every round.
     $todo = [System.Collections.ArrayList]::new(); [void] $todo.AddRange(@($sources))
-    $outOfTime = $false; $blocked = $false
-    while ($todo.Count -gt 0 -and -not $outOfTime -and -not $blocked) {
+    $outOfTime = $false; $blocked = $false; $stopped = [bool] $script:StopNow
+    while ($todo.Count -gt 0 -and -not $outOfTime -and -not $blocked -and -not $stopped) {
         foreach ($s in @($todo)) {
+            # Between loads is the safe place to stop: nothing is part-way.
+            $script:StopChecked = [datetime]::MinValue
+            if (Test-StopRequested) { $stopped = $true; break }
             if ($deadline -and [datetime]::UtcNow -ge $deadline) { $outOfTime = $true; break }
             try {
                 Assert-SourceFilter -SourceRow $s
@@ -1266,9 +1340,12 @@ TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE 
     if ($outOfTime) {
         Write-Log ("The run's time limit ($MaxRunHours h) is reached with more to load for: $(@($todo | ForEach-Object SourceKey) -join ', '). The next run carries on from where each ends.") -Level WARN
     }
+    if ($script:StopNow) { $stopped = $true }
+    if ($stopped) { Clear-StopRequest }
     Show-LoadState
     if ($failed.Count -gt 0) { throw "These sources did not load: $($failed -join ', '). Run the same command again; it resumes." }
-    Write-Log 'Load complete.'
+    if ($stopped) { Write-Log 'Stopped as asked. Nothing was lost: run the same command again and it carries on from here.' -Level WARN }
+    else { Write-Log 'Load complete.' }
 }
 
 function Invoke-Main {
@@ -1283,11 +1360,13 @@ function Invoke-Main {
         try { Show-LoadState } catch { throw "Could not read the load state: $($_.Exception.GetBaseException().Message)" }
         return
     }
+    if ($RequestStop) { Send-StopRequest; return }   # one row written: no lock, so it gets through while a run holds it
     # One run at a time: held to the end of the run, and let go in the finally below.
     $runLock = Enter-RunLock
     try {
         Initialize-AuditSearchDatabase
         Restore-DatabaseMaxDop
+        Clear-StopRequest -AtStart
         Invoke-Run
     }
     finally { if ($runLock) { $runLock.Dispose() } }

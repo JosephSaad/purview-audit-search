@@ -17,6 +17,21 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     [BindProperty(SupportsGet = true, Name = "run")] public string? RunFlag { get; set; }
     public bool Run => RunFlag is "1" or "true" or "True";
     [BindProperty(SupportsGet = true, Name = "raw")] public bool Raw { get; set; }
+    /// <summary>Run the search on the page even though it reads very many records: the person chose to wait.</summary>
+    [BindProperty(SupportsGet = true, Name = "wait")] public bool Wait { get; set; }
+    /// <summary>Set when the search was not run because it would read this many records; the page offers the background.</summary>
+    public long? HeavyRecords { get; private set; }
+
+    /// <summary>
+    /// A search that has to read every record of its time range: text anywhere in the address or a refine row, with
+    /// no person, item, site, IP address or record id to narrow it by an index first.
+    /// </summary>
+    public static bool ReadsEveryRecord(SearchCriteria q)
+    {
+        static bool Has(string? s) => !string.IsNullOrWhiteSpace(s);
+        var scans = Has(q.ObjectContains) || (Has(q.Field) && Has(q.FieldValue)) || q.F.Any(f => Has(f.Field) && Has(f.Value));
+        return scans && !Has(q.User) && !Has(q.Item) && !Has(q.Location) && !Has(q.ClientIp) && !Has(q.RecordId);
+    }
 
     public Catalog Cat { get; private set; } = Catalog.Empty;
     public List<(string SourceKey, string DisplayName)> Sources { get; private set; } = [];
@@ -298,6 +313,12 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (!Run) return Page();
         if (Check() is not { } range) return Page();
         Asked = range;
+        var limit = options.Value.BackgroundSearchRecords;
+        if (!Wait && limit > 0 && ReadsEveryRecord(Q))
+        {
+            var held = await admin.RecordsInRangeAsync(range.FromUtc, range.ToUtc, Q.Source);
+            if (held >= limit) { HeavyRecords = held; return Page(); }
+        }
         var result = await TrySearchAsync(range, P, SearchService.PageSize, raw: true, facets: true);
         if (result is null) return Page();
         /* Logged before it is shown: a search that cannot be logged is not answered (AccessLog). */
@@ -404,6 +425,10 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         {
             TimedOut = true;
             Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a person, an interaction, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave. Or export it in the background: it runs without this limit, and My exports has the file when it is done.";
+        }
+        catch (SearchBusyException)
+        {
+            Error = "The search was not run: a load is writing its records now, and this database makes searches wait until it is done. Try again in a few minutes. Admin > Health shows the load, and how to stop searches waiting for one.";
         }
         catch (SearchRefusedException ex)
         {

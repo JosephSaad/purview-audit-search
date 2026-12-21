@@ -19,6 +19,13 @@ public sealed class AppOptions
     /// <summary>The most rows one CSV export holds. The export says so when it stops there.</summary>
     public int MaxExportRows { get; set; } = 50000;
 
+    /// <summary>
+    /// A search for text anywhere in the address, or with a refine row, reads every record of its time range. When
+    /// the range holds this many records or more, the page says so first and offers to run it in the background,
+    /// in place of running it and timing out. 0: never; the search always runs on the page.
+    /// </summary>
+    public long BackgroundSearchRecords { get; set; } = 150_000_000;
+
     /// <summary>How long one background export may run (My exports). The page's own limit does not apply to it.</summary>
     public int BackgroundExportTimeoutSeconds { get; set; } = 3600;
 

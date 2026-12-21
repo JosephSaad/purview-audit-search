@@ -84,6 +84,32 @@ function Get-PipelineSetting {
     return [string] $v
 }
 
+function Resolve-SettingNumber {
+    <#
+        A numeric setting as the load can take it. A value that is not a number gives the default; one outside what
+        the load allows gives the nearest allowed value. Note says so, for the log; it is empty when the value
+        stands. Pure, for the tests.
+    #>
+    param([Parameter(Mandatory)][string] $Name, $Value, [Parameter(Mandatory)][double] $Default, [Parameter(Mandatory)][double] $Min, [Parameter(Mandatory)][double] $Max)
+    if ($null -eq $Value -or "$Value".Trim() -eq '') { return [pscustomobject]@{ Value = $Default; Note = $null } }
+    $n = 0.0
+    $styles = [Globalization.NumberStyles]::Float -bor [Globalization.NumberStyles]::AllowThousands
+    if (-not [double]::TryParse("$Value".Trim(), $styles, [cultureinfo]::InvariantCulture, [ref] $n)) {
+        return [pscustomobject]@{ Value = $Default; Note = ("{0} is '{1}' in audit.PipelineSetting, which is not a number: {2:N0} is used." -f $Name, $Value, $Default) }
+    }
+    if ($n -lt $Min) { return [pscustomobject]@{ Value = $Min; Note = ('{0} is {1:N0} in audit.PipelineSetting, under the least the load takes: {2:N0} is used.' -f $Name, $n, $Min) } }
+    if ($n -gt $Max) { return [pscustomobject]@{ Value = $Max; Note = ('{0} is {1:N0} in audit.PipelineSetting, over the most the load takes: {2:N0} is used.' -f $Name, $n, $Max) } }
+    return [pscustomobject]@{ Value = $n; Note = $null }
+}
+
+function Get-PipelineNumber {
+    <# A numeric setting from audit.PipelineSetting, held to what the load allows; a value it had to change is logged, and the run goes on. #>
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][double] $Default, [Parameter(Mandatory)][double] $Min, [Parameter(Mandatory)][double] $Max)
+    $r = Resolve-SettingNumber -Name $Name -Value (Get-PipelineSetting -Name $Name) -Default $Default -Min $Min -Max $Max
+    if ($r.Note) { Write-Log $r.Note -Level WARN }
+    return $r.Value
+}
+
 function Get-LogTail {
     param([string] $Path, [int] $Lines = 12)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
@@ -129,6 +155,24 @@ function Invoke-Main {
         }
         $env:AuditSearchRunLock = "$SqlServer/$Database"   # the load step runs under this lock and does not take its own
 
+        # Searches and Admin > Health read the last committed records while a merge writes, but only with
+        # read-committed snapshot on. The installer leaves it off when it is run during a load, and the site then
+        # waits behind every merge. Here nothing else runs (this session holds the run lock), so it is turned on now.
+        try {
+            $cmd.CommandText = 'SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE database_id = DB_ID();'
+            if ([int] $cmd.ExecuteScalar() -eq 0) {
+                $cmd.CommandText = 'ALTER DATABASE CURRENT SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;'
+                $cmd.CommandTimeout = 300
+                [void] $cmd.ExecuteNonQuery()
+                [System.Data.SqlClient.SqlConnection]::ClearAllPools()
+                Write-Log 'Read-committed snapshot was off and is now on: the site no longer waits while a load merges. Other sessions were disconnected for a moment.'
+            }
+        }
+        catch {
+            Write-Log "Read-committed snapshot is off and could not be turned on ($($_.Exception.GetBaseException().Message)). The site waits, and can time out, while a load merges. With no load running, a database owner runs: ALTER DATABASE [$Database] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;" 'WARN'
+        }
+        finally { $cmd.CommandTimeout = 30 }
+
         $tenant = Get-PipelineSetting -Name 'TenantId' -Given $TenantId
         $client = Get-PipelineSetting -Name 'ClientId' -Given $ClientId
         $thumb  = Get-PipelineSetting -Name 'CertificateThumbprint' -Given $CertificateThumbprint
@@ -152,10 +196,11 @@ function Invoke-Main {
             $loadArgs = @{
                 SqlServer = $SqlServer; Database = $Database; TrustServerCertificate = [bool] $TrustServerCertificate
                 TenantId = $tenant; ClientId = $client; CertificateThumbprint = $thumb; LogPath = $loadLog
-                LookbackHours = [int] (Get-PipelineSetting -Name 'LookbackHours' -Default 24)
-                MaxSubmissionsPer24h = [int] (Get-PipelineSetting -Name 'MaxSubmissionsPer24h' -Default 100)
-                TargetRecordsPerWindow = [long] (Get-PipelineSetting -Name 'RecordsPerSearch' -Default 1000000)
-                MaxRunHours = [double] (Get-PipelineSetting -Name 'MaxRunHours' -Default 5)
+                # The limits are the load's own (its parameters' ranges): a row outside them is brought inside, not left to fail the run.
+                LookbackHours = [int] (Get-PipelineNumber -Name 'LookbackHours' -Default 24 -Min 0 -Max 168)
+                MaxSubmissionsPer24h = [int] (Get-PipelineNumber -Name 'MaxSubmissionsPer24h' -Default 100 -Min 1 -Max 200)
+                TargetRecordsPerWindow = [long] (Get-PipelineNumber -Name 'RecordsPerSearch' -Default 1000000 -Min 10000 -Max 5000000)
+                MaxRunHours = [double] (Get-PipelineNumber -Name 'MaxRunHours' -Default 5 -Min 0 -Max 168)
             }
             # A child process: the engine's compiled type and the Graph session stay out of this one, and its exit code is the step's.
             $argList = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Invoke-AuditSearchLoad.ps1'))

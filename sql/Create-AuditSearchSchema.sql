@@ -407,6 +407,33 @@ GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_ClientIp')
     CREATE INDEX IX_AuditRecord_ClientIp ON audit.AuditRecord (ClientIp, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
 GO
+/* A site and a date range are one seek, with the columns a search's first look takes carried in the index, so a
+   site of a few thousand records out of hundreds of millions is answered without reading the rest (4 s through the
+   columnstore on 113 million). Built once; on a large table that takes minutes, and the script says so first. On a
+   table split by day it is split the same way, as an index whose key holds CreatedUtc is by default.
+   Its key is the first 400 characters of the site (LocationKey, a column worked out from Location and stored only
+   in the index): an index key holds 1,700 bytes at most, and a Location may be 1,000 characters, so an index on
+   Location itself would fail the merge that met a very long one. The search uses it for a site of up to 400. */
+IF COL_LENGTH(N'audit.AuditRecord', N'LocationKey') IS NULL
+    ALTER TABLE audit.AuditRecord ADD LocationKey AS CAST(LEFT(Location, 400) AS NVARCHAR(400));
+GO
+IF EXISTS (SELECT 1 FROM sys.indexes AS i
+           JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal = 1
+           JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+           WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'IX_AuditRecord_Location' AND c.name = N'Location')
+    DROP INDEX IX_AuditRecord_Location ON audit.AuditRecord;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Location')
+BEGIN
+    DECLARE @lrows BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1);
+    IF ISNULL(@lrows, 0) > 1000000
+    BEGIN
+        DECLARE @lm NVARCHAR(300) = CONCAT(N'Building the site index over ', FORMAT(@lrows, 'N0'), N' record(s); about a minute for each 25 million.');
+        RAISERROR(@lm, 0, 1) WITH NOWAIT;
+    END;
+    CREATE INDEX IX_AuditRecord_Location ON audit.AuditRecord (LocationKey, CreatedUtc) INCLUDE (SourceKey, Operation, UserId, Location) WITH (DATA_COMPRESSION = PAGE);
+END;
+GO
 /* The searched columns as a columnstore, for the searches that read a whole range: see the design notes above.
    Built once; on a large table that takes minutes, and the script says so first. */
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'CS_AuditRecord_Search')
@@ -650,6 +677,7 @@ BEGIN
         (N'IX_AuditRecord_Source',    N'CREATE INDEX IX_AuditRecord_Source ON audit.AuditRecord (SourceKey, CreatedUtc) WITH (' + @with + N')' + @on),
         (N'IX_AuditRecord_Item',      N'CREATE INDEX IX_AuditRecord_Item ON audit.AuditRecord (ItemName, CreatedUtc) WITH (' + @with + N')' + @on),
         (N'IX_AuditRecord_ClientIp',  N'CREATE INDEX IX_AuditRecord_ClientIp ON audit.AuditRecord (ClientIp, CreatedUtc) WITH (' + @with + N')' + @on),
+        (N'IX_AuditRecord_Location',  N'CREATE INDEX IX_AuditRecord_Location ON audit.AuditRecord (LocationKey, CreatedUtc) INCLUDE (SourceKey, Operation, UserId, Location) WITH (' + @with + N')' + @on),
         (N'CS_AuditRecord_Search',    N'CREATE NONCLUSTERED COLUMNSTORE INDEX CS_AuditRecord_Search ON audit.AuditRecord (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, UserType, UserId, ObjectId, ClientIp, ItemName, Location, ResultStatus, LoadId) WITH (DROP_EXISTING = ON'
                                           + CASE WHEN @Online = 1 THEN N', ONLINE = ON' ELSE N'' END + N')' + @on);
     DECLARE @n INT = 1, @name SYSNAME, @t DATETIME2(7);

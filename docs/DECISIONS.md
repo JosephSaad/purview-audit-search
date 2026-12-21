@@ -97,3 +97,12 @@ DEPLOYMENT.md, and each can be corrected in `audit.Source` without a code change
 5. The JSON field names the search columns are read from (`ObjectId`, `SourceFileName`, `SiteUrl`, `ClientIP`,
    and the Power Platform equivalents) in `audit.fnShredAuditRecord`. A field read from the wrong name leaves a
    search column empty; the raw record is still stored whole and still found by record id, user, operation and date.
+
+## Decided in 1.1.14 (2026-12-21)
+
+1. **Person is the `UserId` inside the record.** The audit search's own user value is a directory id for most services and SharePoint's membership key for SharePoint; the record's `UserId` is what Purview shows and what people search by. The search's value is the fallback.
+2. **A stop is asked through the database** (`StopRequested` in `audit.PipelineSetting`), not by a signal to the process: it works from another window or server, and the load honors it only where nothing is lost. A request left by a run that had ended is cleared at the next start.
+3. **The site never queues behind a load.** Read-committed snapshot is turned on by the installer and, since it can be left off, by the pipeline at its start; where it is off, a page waits 5 seconds for records and then says why.
+4. **A heavy search is offered to the background, not sent there.** Opening a page starts no work: the person presses the button.
+5. **The site index is keyed on the first 400 characters of the site** (`LocationKey`, a computed column): an index key holds 1,700 bytes and a Location may be 1,000 characters.
+6. **`production.settings.psd1` holds no secret** and is not in source control; it is read as data (`Import-PowerShellDataFile`), never run.

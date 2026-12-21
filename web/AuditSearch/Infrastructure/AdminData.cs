@@ -62,6 +62,10 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
 
     public async Task<ReportingZone> ZoneAsync() => ReportingZone.From(await db.ScalarAsync<string?>("SELECT audit.ReportingTimeZone()"));
 
+    /// <summary>Whether reads see the last committed records while a merge writes (read-committed snapshot): null when not known.</summary>
+    public async Task<bool?> SnapshotReadsAsync() =>
+        await db.ScalarAsync<int?>("SELECT CAST(is_read_committed_snapshot_on AS INT) FROM sys.databases WHERE database_id = DB_ID()", timeout: 5) is { } on ? on == 1 : null;
+
     public Task<int> RetentionDaysAsync() => db.ScalarAsync<int>("SELECT DATEDIFF(DAY, audit.RetentionCutoffUtc(), SYSUTCDATETIME())");
 
     /// <summary>
@@ -83,6 +87,13 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         catch (Microsoft.Data.SqlClient.SqlException) { return kept.Rows; }
     }
     static (DateTime At, List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> Rows) _held = (DateTime.MinValue, []);
+
+    /// <summary>Records held in a time range, for one service or all, from the daily counts. 0 when it cannot be read: the search then runs as asked.</summary>
+    public async Task<long> RecordsInRangeAsync(DateTime fromUtc, DateTime toUtc, string? source)
+    {
+        try { return await db.ScalarAsync<long>("EXEC app.usp_RecordsInRange @fromUtc, @toUtc, @source", new { fromUtc, toUtc, source }, timeout: 5); }
+        catch (Microsoft.Data.SqlClient.SqlException) { return 0; }
+    }
 
     public Task<List<(string SourceKey, string DisplayName)>> SourceNamesAsync() =>
         db.QueryAsync<(string, string)>("SELECT SourceKey, DisplayName FROM audit.Source ORDER BY SortOrder, SourceKey");
@@ -116,16 +127,19 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
             OUTER APPLY (SELECT TOP (1) * FROM audit.Load AS x WHERE x.SourceKey = s.SourceKey AND x.MergedUtc IS NOT NULL ORDER BY x.LoadId DESC) AS l
             ORDER BY s.SortOrder, s.SourceKey
             """);
-        if (withCounts)
-        {
-            var counts = await db.QueryAsync<(string SourceKey, long Records, DateTime? OldestUtc, DateTime? NewestUtc)>("EXEC app.usp_RecordCounts", timeout: 120);
-            foreach (var r in rows)
-            {
-                var c = counts.FirstOrDefault(x => x.SourceKey == r.SourceKey);
-                (r.Records, r.OldestUtc, r.NewestUtc) = (c.Records, c.OldestUtc, c.NewestUtc);
-            }
-        }
+        if (withCounts) await AddCountsAsync(rows, timeout: 120);
         return rows;
+    }
+
+    /// <summary>Fills in each source's records held, oldest and newest. Throws when the database does not answer in time.</summary>
+    public async Task AddCountsAsync(List<SourceRow> rows, int timeout)
+    {
+        var counts = await db.QueryAsync<(string SourceKey, long Records, DateTime? OldestUtc, DateTime? NewestUtc)>("EXEC app.usp_RecordCounts", timeout: timeout);
+        foreach (var r in rows)
+        {
+            var c = counts.FirstOrDefault(x => x.SourceKey == r.SourceKey);
+            (r.Records, r.OldestUtc, r.NewestUtc) = (c.Records, c.OldestUtc, c.NewestUtc);
+        }
     }
 
     public Task SetSourceEnabledAsync(string key, bool enabled, string by) =>

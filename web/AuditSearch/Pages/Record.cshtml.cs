@@ -7,6 +7,8 @@ namespace AuditSearch.Pages;
 public sealed class RecordModel(SearchService search, CatalogService catalogs) : AppPage
 {
     public AuditRecordDetail? Record { get; private set; }
+    /// <summary>The record could not be read because a load is writing the records: the page says so.</summary>
+    public bool Busy { get; private set; }
     public string Json { get; private set; } = "";
     public Catalog Cat { get; private set; } = Catalog.Empty;
     public string Name { get; private set; } = "";
@@ -17,7 +19,15 @@ public sealed class RecordModel(SearchService search, CatalogService catalogs) :
     public async Task<IActionResult> OnGetAsync(string? id)
     {
         id = id?.Trim() ?? "";
-        var record = id.Length == 0 ? null : await search.GetAsync(id);
+        AuditRecordDetail? record;
+        try { record = id.Length == 0 ? null : await search.GetAsync(id); }
+        catch (SearchBusyException)
+        {
+            Busy = true;
+            await Log.WriteAsync(Viewer, AccessLog.View, "/Record", $"not shown, a load was writing: {id}", 0);
+            Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            return Page();
+        }
         await Log.WriteAsync(Viewer, AccessLog.View, "/Record", record is null ? $"not found: {id}" : id, record is null ? 0 : 1);
         Record = record;
         if (record is null) { Response.StatusCode = StatusCodes.Status404NotFound; return Page(); }

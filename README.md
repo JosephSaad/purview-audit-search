@@ -27,6 +27,7 @@ It is built on the framework of copilot-audit-backfill
 | `Install-AuditSearch.ps1`, `sql/` | Creates or upgrades the database |
 | `Invoke-AuditSearchLoad.ps1`, `AuditSearchEngine.cs` | Loads each source through the Microsoft Graph audit log query API |
 | `Invoke-AuditSearchPipeline.ps1` | The scheduled run: load, then purge |
+| `Start-AuditSearch.ps1` | Starts the pipeline by hand from `production.settings.psd1` (written on its first run); `-Stop` stops a running load safely, `-Status` shows where each source stands |
 | `tools/Install-AuditSearchJobServer.ps1` | Stores the sign-in settings and registers the scheduled task |
 | `web/AuditSearch/` | The search site: ASP.NET Core Razor Pages (`.cshtml`) on IIS, Windows sign-in. Search by what people did, in plain words |
 | `sql/Create-AuditSearchCatalog.sql` | The activities, their kinds and sentences, the refine rows each kind offers, and the labels for values |
