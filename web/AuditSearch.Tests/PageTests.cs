@@ -38,6 +38,28 @@ public class PageTests : IClassFixture<PreviewFactory>
     }
 
     [Fact]
+    public async Task The_search_page_says_which_dates_are_held_and_what_a_time_range_misses()
+    {
+        var page = await Get("/?run=1&Range=30d&Source=SharePoint");
+        Assert.Contains("Held now:", page);
+        Assert.Contains("of this time range is held. Nothing before", page);   // the sample records are a week old at most
+        Assert.Contains("Custom: the From and To dates", page);
+        Assert.Contains(@"name=""From0""", page);
+        // An error is shown above the form, not under it where it was missed.
+        var bad = await Get("/?run=1&Range=custom&From=2026-12-02T00:00&To=2026-12-01T00:00");
+        Assert.True(bad.IndexOf("The start of the time range must be before its end.", StringComparison.Ordinal) is var at and > 0
+                    && at < bad.IndexOf(@"<form method=""get""", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Dates_typed_over_a_quick_range_are_searched_as_typed()
+    {
+        var page = await Get("/?run=1&Range=30d&From=2026-12-18T00:00&To=2026-12-19T00:00&From0=2026-11-21T00:05&To0=2026-12-21T00:05");
+        Assert.Contains("2026-12-18 00:00 to 2026-12-19 00:00", page);
+        Assert.DoesNotContain("last 30 days", page);
+    }
+
+    [Fact]
     public async Task An_export_cut_at_its_limit_says_so_in_its_last_line()
     {
         // 300 sample records match; the limit is 100. Before 1.1.2 the count stopped at 10,000, so a file cut at

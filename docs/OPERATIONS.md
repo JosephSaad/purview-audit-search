@@ -144,8 +144,17 @@ again, 50,000 at a time. At volume this takes hours: it has not been measured.
 `audit.ShredField` say which path each table and column holds. Every column is text. The site's own account
 cannot read the tables: give a reporting account `SELECT` on the schema `shred`.
 
-**A search times out.** A search may run 60 seconds. Narrow the time range, or use a filter that starts a value
-(`report*`) in place of text anywhere in the object, which reads every record in the range.
+**A search times out.** A search may run 60 seconds (`SearchTimeoutSeconds` in the site's settings). A search by
+service, kind of activity, person, item, site or IP address reads the search index once and answers in seconds on
+hundreds of millions of records, whether it matches many records, few or none. Text anywhere in the address
+("address contains") and the refine rows have no index to use and read every record the other filters leave: pair
+them with a shorter time range, a person or a site. The page offers to run a search that timed out in the
+background, where the limit is an hour (`BackgroundExportTimeoutSeconds`).
+
+**A search finds nothing though the activity happened.** Look at "Held now" under the page's title: it gives the
+first and last record held for each service. A load that is still catching up holds nothing recent, and the page
+says so above the results when the time range reaches past what is held. A site is matched with or without its
+last "/"; a person, an item and an IP address match exactly unless they end in `*`.
 
 **A record was loaded that should not have been** (an account that should be excluded). Add the exclusion rule.
 Records already stored age out with retention; this version has no command to delete records by rule.

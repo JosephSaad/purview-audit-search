@@ -21,6 +21,39 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     public Catalog Cat { get; private set; } = Catalog.Empty;
     public List<(string SourceKey, string DisplayName)> Sources { get; private set; } = [];
     public SearchResult? Result { get; private set; }
+    /// <summary>The first and last record held for each service.</summary>
+    public List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> Held { get; private set; } = [];
+    /// <summary>The time range the search ran over, as UTC.</summary>
+    public (DateTime FromUtc, DateTime ToUtc)? Asked { get; private set; }
+
+    /// <summary>
+    /// What the search could not look at: for each service searched, the part of the time range it holds no record
+    /// for. A load that is behind holds nothing recent, and "0 records" would then read as "nothing happened".
+    /// </summary>
+    public List<string> CoverageNotes() => Asked is { } a ? CoverageNotes(Held, Q.Source, a.FromUtc, a.ToUtc, SourceName, Zone) : [];
+
+    public static List<string> CoverageNotes(List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> held, string? source,
+        DateTime fromUtc, DateTime toUtc, Func<string, string> name, ReportingZone zone)
+    {
+        var notes = new List<string>();
+        var slack = TimeSpan.FromHours(1);
+        string T(DateTime utc) => zone.ToLocal(utc).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+        foreach (var h in held.Where(h => source is null || h.SourceKey == source))
+        {
+            var early = fromUtc < h.OldestUtc - slack;
+            var late = toUtc > h.NewestUtc + slack;
+            if (!early && !late) continue;
+            var who = name(h.SourceKey);
+            if (toUtc <= h.OldestUtc || fromUtc >= h.NewestUtc)
+                notes.Add($"{who}: nothing is held for this time range. Its records here run from {T(h.OldestUtc)} to {T(h.NewestUtc)}.");
+            else
+                notes.Add($"{who}: only {T(early ? h.OldestUtc : fromUtc)} to {T(late ? h.NewestUtc : toUtc)} of this time range is held. "
+                          + (late ? $"Nothing after {T(h.NewestUtc)} is loaded yet." : $"Nothing before {T(h.OldestUtc)} is held."));
+        }
+        if (source is not null && held.Count > 0 && held.All(h => h.SourceKey != source))
+            notes.Add($"{name(source)}: no record is held yet.");
+        return notes;
+    }
     /// <summary>The values with a column, by source: what a refine row can name.</summary>
     public List<(string SourceKey, string Element)> Fields { get; private set; } = [];
     public List<SavedSearchRow> Saved { get; private set; } = [];
@@ -164,6 +197,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         Fields = await admin.SearchableFieldsAsync();
         RetentionDays = await admin.RetentionDaysAsync();
         Saved = await admin.SavedSearchesAsync(Viewer.Sid);
+        Held = await admin.HeldAsync();
         if (P < 1) P = 1;
         Q = Q.Normalized();
         /* A kind belongs to one source: a refine row needs a source, so the kind's source is taken. */
@@ -263,6 +297,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         await PrepareAsync();
         if (!Run) return Page();
         if (Check() is not { } range) return Page();
+        Asked = range;
         var result = await TrySearchAsync(range, P, SearchService.PageSize, raw: true, facets: true);
         if (result is null) return Page();
         /* Logged before it is shown: a search that cannot be logged is not answered (AccessLog). */

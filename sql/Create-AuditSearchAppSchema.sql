@@ -181,7 +181,9 @@ CREATE OR ALTER PROCEDURE app.usp_SearchAuditRecords
     @Page           INT             = 1,
     @PageSize       INT             = 50,
     @CountCap       INT             = 10000,
-    @IncludeRaw     BIT             = 0
+    @IncludeRaw     BIT             = 0,
+    @Probe          INT             = 500000,   -- matches kept from the first look; when that is all of them, they answer the search
+    @SortMax        INT             = 500000    -- up to this many matches the newest are found by a sort; above it the table is read backward
 WITH EXECUTE AS OWNER
 AS
 BEGIN
@@ -219,8 +221,15 @@ BEGIN
            @pClientIp  = MAX(CASE WHEN Name = N'ClientIp'  THEN Value END)
     FROM @esc;
 
+    /* A site is stored as its records give it, most with a last "/" (https://contoso.sharepoint.com/sites/finance/).
+       Typed without it, or with one the records lack, it matched nothing; an exact place matches either way. */
+    DECLARE @pLocationAlt NVARCHAR(2100) = (SELECT CASE WHEN RIGHT(Value, 1) = N'/' THEN LEFT(Value, LEN(Value) - 1) ELSE Value + N'/' END
+                                            FROM @esc WHERE Name = N'Location' AND IsPrefix = 0);
+
     SELECT @where += ISNULL(STRING_AGG(CONVERT(NVARCHAR(MAX),
-               CONCAT(N' AND a.', Name, CASE WHEN IsPrefix = 1 THEN N' LIKE @p' + Name + N' ESCAPE N''\''' ELSE N' = @p' + Name END)), N''), N'')
+               CONCAT(N' AND a.', Name, CASE WHEN IsPrefix = 1 THEN N' LIKE @p' + Name + N' ESCAPE N''\'''
+                                             WHEN Name = N'Location' THEN N' IN (@pLocation, @pLocationAlt)'
+                                             ELSE N' = @p' + Name END)), N''), N'')
     FROM @esc;
 
     IF NULLIF(@SourceKey, '') IS NOT NULL SET @where += N' AND a.SourceKey = @SourceKey';
@@ -230,7 +239,11 @@ BEGIN
     IF NULLIF(LTRIM(RTRIM(@ObjectContains)), N'') IS NOT NULL
     BEGIN
         SET @pObject = N'%' + REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(@ObjectContains)), N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%';
-        SET @where += N' AND a.ObjectId LIKE @pObject ESCAPE N''\''';
+        /* Upper case compared byte by byte: the same matches as the column's own case-blind comparison for the
+           addresses records hold, at a quarter of the cost (30 million records: 8 s against 35 s). "Contains" has no
+           index to use and reads every record the other filters leave. */
+        SET @pObject = UPPER(@pObject);
+        SET @where += N' AND UPPER(a.ObjectId) COLLATE Latin1_General_100_BIN2 LIKE @pObject ESCAPE N''\''';
     END;
 
     /* ---- What happened ----------------------------------------------------- */
@@ -324,28 +337,120 @@ BEGIN
             @k7 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 7), @k8 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 8),
             @k9 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 9), @k10 NVARCHAR(900) = (SELECT KeyValue FROM @flt WHERE N = 10);
 
-    DECLARE @sql NVARCHAR(MAX) = N'
-SELECT a.CreatedUtc, a.RecordId, a.SourceKey, a.RecordType, a.Operation, a.Service, a.UserId, a.UserType, a.ItemName, a.Location,
-       a.ObjectId, a.ClientIp, a.ResultStatus'
-     + CASE WHEN @IncludeRaw = 1 THEN N', CAST(DECOMPRESS(a.AuditDataGz) AS NVARCHAR(MAX)) AS AuditData' ELSE N', CAST(NULL AS NVARCHAR(MAX)) AS AuditData' END + N'
-FROM audit.AuditRecord AS a
-WHERE ' + @where + N'
-ORDER BY a.CreatedUtc DESC, a.RecordId DESC
-OFFSET (@Page - 1) * @PageSize ROWS FETCH NEXT @PageSize ROWS ONLY
-OPTION (RECOMPILE, IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX);   -- the newest rows first: read back from the end of the table and stop, not scanned
-                                                            -- whole (on 4 million records, "contains": 0.35 s, against 21 s through the columnstore)
+    /*  How the rows are found depends on how many match, which nothing tells beforehand:
 
-SELECT COUNT(*) AS Matches, @CountCap AS CountCap, @FromUtc AS FromUtc, @ToUtc AS ToUtc
-FROM (SELECT TOP (@CountCap + 1) 1 AS One FROM audit.AuditRecord AS a WHERE ' + @where + N') AS c
-OPTION (RECOMPILE);'
+        few     Reading the record table backward from the newest record and stopping at a page is instant when
+                matches are everywhere, and reads the whole table when there are few or none: a search for one site
+                that matched nothing read every record of the time range (23 s on 30 million, a time-out on 200
+                million). So the matches are first looked for through the columnstore index, which reads the range
+                once in seconds whatever matches: up to @Probe of them are kept, and when that is all of them the
+                page, the count and the facets come from those keys.
+        some    More than @Probe but no more than @SortMax: counted, and the page's keys are the newest by a sort
+                of the matches, again through the columnstore.
+        many    More than @SortMax (the count stops there): matches are dense, so the table is read backward as
+                before, from the service's newest record (not from the end of the range: a service whose data ends
+                weeks back has nothing there).
+
+        The look and the count go through the columnstore unless a filter names a person, an item, an IP address
+        or a record, which have indexes of their own to seek: left to choose, SQL Server read the table row by row
+        for "contains" (60 s on 30 million, against 8 s).  */
+    IF @Probe IS NULL OR @Probe < 1 OR @Probe > 1000000 SET @Probe = 500000;
+    IF @SortMax IS NULL OR @SortMax < @Probe OR @SortMax > 10000000 SET @SortMax = CASE WHEN @Probe > 500000 THEN @Probe ELSE 500000 END;
+    DECLARE @CountTo INT = CASE WHEN @CountCap > @SortMax THEN @CountCap ELSE @SortMax END;   -- the count is right up to the larger of the two
+    DECLARE @cs NVARCHAR(100) = CASE WHEN NULLIF(@RecordId, '') IS NOT NULL OR @pUserId IS NOT NULL OR @pItemName IS NOT NULL OR @pClientIp IS NOT NULL
+                                     THEN N'' ELSE N' WITH (INDEX (CS_AuditRecord_Search))' END;
+    /* Comparing text costs far more a record than SQL Server reckons, so it planned the look on one core ("contains":
+       60 s on 30 million records, under 7 s on eight cores; one site: 4 s on 113 million, about 1 s). The hint that
+       prefers a parallel plan is not one every version lists, so it is tried first on a statement that reads nothing,
+       and left out where it is refused. */
+    DECLARE @par NVARCHAR(100) = N'';
+    BEGIN TRY
+        EXEC (N'DECLARE @one INT; SELECT @one = 1 OPTION (USE HINT (''ENABLE_PARALLEL_PLAN_PREFERENCE''));');
+        SET @par = N', USE HINT (''ENABLE_PARALLEL_PLAN_PREFERENCE'')';
+    END TRY
+    BEGIN CATCH
+        SET @par = N'';
+    END CATCH;
+    DECLARE @cols NVARCHAR(MAX) = N'a.CreatedUtc, a.RecordId, a.SourceKey, a.RecordType, a.Operation, a.Service, a.UserId, a.UserType, a.ItemName, a.Location,
+       a.ObjectId, a.ClientIp, a.ResultStatus'
+     + CASE WHEN @IncludeRaw = 1 THEN N', CAST(DECOMPRESS(a.AuditDataGz) AS NVARCHAR(MAX)) AS AuditData' ELSE N', CAST(NULL AS NVARCHAR(MAX)) AS AuditData' END;
+
+    DECLARE @sql NVARCHAR(MAX) = N'
+CREATE TABLE #k (CreatedUtc DATETIME2(7) NOT NULL, RecordId VARCHAR(64) NOT NULL, SourceKey VARCHAR(32) NOT NULL, Operation VARCHAR(128) NULL,
+                 UserId NVARCHAR(512) NULL, Location NVARCHAR(1000) NULL);
+CREATE TABLE #p (CreatedUtc DATETIME2(7) NOT NULL, RecordId VARCHAR(64) NOT NULL);
+DECLARE @found BIGINT, @newest DATETIME2(7), @tier CHAR(1) = ''F'';
+
+INSERT INTO #k (CreatedUtc, RecordId, SourceKey, Operation, UserId, Location)
+SELECT TOP (@Probe + 1) a.CreatedUtc, a.RecordId, a.SourceKey, a.Operation, a.UserId, a.Location
+FROM audit.AuditRecord AS a' + @cs + N'
+WHERE ' + @where + N'
+OPTION (RECOMPILE, USE HINT (''DISABLE_OPTIMIZER_ROWGOAL'')' + @par + N');   -- planned for all the matches, not for "the first few are near"
+SET @found = @@ROWCOUNT;
+
+IF @found > @Probe
+BEGIN
+    /* Counted again only where the count has to go further than the look did (the limit of an export, say). */
+    IF @CountTo > @Probe
+    SELECT @found = COUNT_BIG(*)
+    FROM (SELECT TOP (@CountTo + 1) 1 AS One
+          FROM audit.AuditRecord AS a' + @cs + N'
+          WHERE ' + @where + N') AS c
+    OPTION (RECOMPILE, USE HINT (''DISABLE_OPTIMIZER_ROWGOAL'')' + @par + N');
+    SET @tier = CASE WHEN @found <= @SortMax THEN ''S'' ELSE ''M'' END;
+    /* Where the backward read starts: the newest record of the service searched, one seek of its index. */
+    SET @newest = ISNULL((SELECT TOP (1) x.CreatedUtc FROM audit.AuditRecord AS x
+                          WHERE x.SourceKey = @SourceKey AND x.CreatedUtc < @ToUtc ORDER BY x.CreatedUtc DESC), @ToUtc);
+END;
+
+IF @tier = ''F''
+    INSERT INTO #p (CreatedUtc, RecordId)
+    SELECT k.CreatedUtc, k.RecordId FROM #k AS k
+    ORDER BY k.CreatedUtc DESC, k.RecordId DESC
+    OFFSET (@Page - 1) * CAST(@PageSize AS BIGINT) ROWS FETCH NEXT @PageSize ROWS ONLY;
+ELSE IF @tier = ''S''
+    INSERT INTO #p (CreatedUtc, RecordId)
+    SELECT a.CreatedUtc, a.RecordId
+    FROM audit.AuditRecord AS a WITH (INDEX (CS_AuditRecord_Search))
+    WHERE ' + @where + N'
+    ORDER BY a.CreatedUtc DESC, a.RecordId DESC
+    OFFSET (@Page - 1) * CAST(@PageSize AS BIGINT) ROWS FETCH NEXT @PageSize ROWS ONLY
+    OPTION (RECOMPILE' + @par + N');
+
+IF @tier = ''M''
+    SELECT ' + @cols + N'
+    FROM audit.AuditRecord AS a
+    WHERE a.CreatedUtc <= @newest AND ' + @where + N'
+    ORDER BY a.CreatedUtc DESC, a.RecordId DESC
+    OFFSET (@Page - 1) * CAST(@PageSize AS BIGINT) ROWS FETCH NEXT @PageSize ROWS ONLY
+    OPTION (RECOMPILE, IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX);   -- the newest rows first: read back from the newest match and stop
+ELSE
+    SELECT ' + @cols + N'
+    FROM #p AS p
+    JOIN audit.AuditRecord AS a ON a.CreatedUtc = p.CreatedUtc AND a.RecordId = p.RecordId
+    ORDER BY a.CreatedUtc DESC, a.RecordId DESC
+    OPTION (RECOMPILE, LOOP JOIN, FORCE ORDER);                  -- one seek a row of the page
+
+SELECT CAST(CASE WHEN @found > @CountCap THEN @CountCap + 1 ELSE @found END AS INT) AS Matches, @CountCap AS CountCap, @FromUtc AS FromUtc, @ToUtc AS ToUtc;'
      + CASE WHEN @WithFacets = 1 THEN N'
 
-SELECT TOP (@FacetCap) a.SourceKey, a.Operation, a.UserId, a.Location
-INTO #facet
-FROM audit.AuditRecord AS a' + CASE WHEN @pObject IS NOT NULL OR EXISTS (SELECT 1 FROM @flt) THEN N' WITH (INDEX (CS_AuditRecord_Search))' ELSE N'' END + N'
-WHERE ' + @where + N'
-ORDER BY a.CreatedUtc DESC
-OPTION (RECOMPILE);
+CREATE TABLE #facet (SourceKey VARCHAR(32) NOT NULL, Operation VARCHAR(128) NULL, UserId NVARCHAR(512) NULL, Location NVARCHAR(1000) NULL);
+IF @tier = ''F''
+    INSERT INTO #facet SELECT TOP (@FacetCap) k.SourceKey, k.Operation, k.UserId, k.Location FROM #k AS k ORDER BY k.CreatedUtc DESC;
+ELSE IF @tier = ''S''
+    INSERT INTO #facet
+    SELECT TOP (@FacetCap) a.SourceKey, a.Operation, a.UserId, a.Location
+    FROM audit.AuditRecord AS a WITH (INDEX (CS_AuditRecord_Search))
+    WHERE ' + @where + N'
+    ORDER BY a.CreatedUtc DESC
+    OPTION (RECOMPILE' + @par + N');
+ELSE
+    INSERT INTO #facet
+    SELECT TOP (@FacetCap) a.SourceKey, a.Operation, a.UserId, a.Location
+    FROM audit.AuditRecord AS a
+    WHERE a.CreatedUtc <= @newest AND ' + @where + N'
+    ORDER BY a.CreatedUtc DESC
+    OPTION (RECOMPILE, IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX);
 DECLARE @sampled INT = (SELECT COUNT(*) FROM #facet);
 SELECT Dimension, SourceKey, Value, Records, @sampled AS Sampled, @FacetCap AS FacetCap
 FROM (
@@ -364,14 +469,14 @@ ORDER BY Dimension, Records DESC;' ELSE N'' END;
 
     EXEC sys.sp_executesql @sql,
         N'@FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32), @RecordId VARCHAR(64), @pOperation VARCHAR(300),
-          @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(2100), @pClientIp VARCHAR(300), @pObject NVARCHAR(900),
+          @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(2100), @pLocationAlt NVARCHAR(2100), @pClientIp VARCHAR(300), @pObject NVARCHAR(900),
           @pCategory NVARCHAR(100), @pOperations NVARCHAR(4000), @v1 NVARCHAR(900), @v2 NVARCHAR(900), @v3 NVARCHAR(900),
           @v4 NVARCHAR(900), @v5 NVARCHAR(900), @v6 NVARCHAR(900), @v7 NVARCHAR(900), @v8 NVARCHAR(900), @v9 NVARCHAR(900),
           @v10 NVARCHAR(900), @k1 NVARCHAR(900), @k2 NVARCHAR(900), @k3 NVARCHAR(900), @k4 NVARCHAR(900), @k5 NVARCHAR(900),
           @k6 NVARCHAR(900), @k7 NVARCHAR(900), @k8 NVARCHAR(900), @k9 NVARCHAR(900), @k10 NVARCHAR(900),
-          @Page INT, @PageSize INT, @CountCap INT, @FacetCap INT',
-        @FromUtc, @ToUtc, @SourceKey, @RecordId, @pOperation, @pUserId, @pItemName, @pLocation, @pClientIp, @pObject,
-        @pCategory, @pOperations, @v1, @v2, @v3, @v4, @v5, @v6, @v7, @v8, @v9, @v10, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9, @k10, @Page, @PageSize, @CountCap, @FacetCap;
+          @Page INT, @PageSize INT, @CountCap INT, @FacetCap INT, @Probe INT, @SortMax INT, @CountTo INT',
+        @FromUtc, @ToUtc, @SourceKey, @RecordId, @pOperation, @pUserId, @pItemName, @pLocation, @pLocationAlt, @pClientIp, @pObject,
+        @pCategory, @pOperations, @v1, @v2, @v3, @v4, @v5, @v6, @v7, @v8, @v9, @v10, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9, @k10, @Page, @PageSize, @CountCap, @FacetCap, @Probe, @SortMax, @CountTo;
 END;
 GO
 

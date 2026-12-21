@@ -240,6 +240,34 @@ try {
     $ex = Export @{ '@p' = 2147483647; '@s' = 5000000; '@cap' = 5000000 }
     Check ($ex.Tables.Count -ge 2 -and @($ex.Tables[0].Rows).Count -eq 0 -and [int] $ex.Tables[1].Rows[0].CountCap -eq 1000000) 'a page past the end at more than the ceiling returns nothing, and no INT overflow'
 
+    # The three ways the rows are found (few matches: kept from the first look; some: the newest by a sort; many: the
+    # table read backward) give the same rows, in the same order, the same count and the same facets.
+    function Find([string] $Arguments) {
+        $c = [System.Data.SqlClient.SqlConnection]::new($b.ConnectionString)
+        try {
+            $c.Open(); $cmd = $c.CreateCommand()
+            $cmd.CommandText = "EXEC app.usp_SearchAuditRecords @FromUtc = @f, @ToUtc = @t, @WithFacets = 1$Arguments;"
+            [void] $cmd.Parameters.AddWithValue('@f', $t0.AddDays(-1)); [void] $cmd.Parameters.AddWithValue('@t', $now)
+            $set = [System.Data.DataSet]::new(); [void] [System.Data.SqlClient.SqlDataAdapter]::new($cmd).Fill($set)
+            [pscustomobject]@{ Ids = (@($set.Tables[0].Rows | ForEach-Object { [string] $_.RecordId }) -join ',')
+                               Matches = [int] $set.Tables[1].Rows[0].Matches
+                               Facets = (@($set.Tables[2].Rows | ForEach-Object { '{0}/{1}/{2}' -f $_.Dimension, $_.Value, $_.Records }) -join ';') }
+        }
+        finally { $c.Dispose() }
+    }
+    $few = Find ''
+    foreach ($way in @(@('by a sort of the matches', ', @Probe = 1, @SortMax = 1000'), @('reading the table backward', ', @Probe = 1, @SortMax = 1'))) {
+        $other = Find $way[1]
+        Check ($few.Matches -eq 3 -and $other.Ids -eq $few.Ids -and $other.Matches -eq $few.Matches -and $other.Facets -eq $few.Facets) "found $($way[0]), a search returns the same rows, count and facets ($($other.Ids))"
+        $page2 = Find (', @PageSize = 2, @Page = 2' + $way[1])
+        Check ($page2.Ids -eq ($few.Ids -split ',')[2] -and $page2.Matches -eq 3) "and its second page is the same record ($($page2.Ids))"
+    }
+    Check ((Find ', @PageSize = 2, @Page = 2').Ids -eq ($few.Ids -split ',')[2]) 'as it is with few matches'
+    Check ((Find ", @Location = N'https://contoso.sharepoint.com/sites/a/'").Matches -eq (Find ", @Location = N'https://contoso.sharepoint.com/sites/a'").Matches -and (Find ", @Location = N'https://contoso.sharepoint.com/sites/a/'").Matches -gt 0) 'a site matches with or without its last "/"'
+    Check ((Find ", @Location = N'https://contoso.sharepoint.com/sites/a/*'").Matches -eq 0) 'a site ending in * is a prefix as typed, "/" included'
+    Check ((Find ", @ObjectContains = N'SITES/A/R'").Matches -eq (Find ", @ObjectContains = N'sites/a/r'").Matches -and (Find ", @ObjectContains = N'sites/a/r'").Matches -eq 3) '"address contains" matches whatever the case'
+    Check ((Find ", @ObjectContains = N'sites/b'").Matches -eq 0 -and (Find ", @ObjectContains = N'100%'").Matches -eq 0) 'and finds nothing where nothing matches, a % in it taken as typed'
+
     Invoke-TestSql -Sql "DELETE FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileDeleted'; UPDATE app.Interaction SET Name = N'Opened (ours)', Edited = 1 WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed';" | Out-Null
     $hit = & $search @{ '@cat' = '~other' }
     Check ((Ids $hit) -eq 'r4') 'an operation the catalog does not name is found under "not named"'

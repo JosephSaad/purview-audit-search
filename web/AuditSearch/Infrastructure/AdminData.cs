@@ -64,6 +64,26 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
 
     public Task<int> RetentionDaysAsync() => db.ScalarAsync<int>("SELECT DATEDIFF(DAY, audit.RetentionCutoffUtc(), SYSUTCDATETIME())");
 
+    /// <summary>
+    /// The first and last record held for each service, for the search page: a load that is days behind holds
+    /// nothing for "the last 24 hours", and the page has to say so. Two index seeks a service; kept a minute, and an
+    /// empty list when the database does not answer in time (the page then says nothing rather than fail).
+    /// </summary>
+    public async Task<List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)>> HeldAsync()
+    {
+        var kept = _held;
+        if (kept.At > DateTime.UtcNow.AddSeconds(-60)) return kept.Rows;
+        try
+        {
+            var rows = await db.QueryAsync<(string SourceKey, long Records, DateTime? OldestUtc, DateTime? NewestUtc)>("EXEC app.usp_RecordCounts", timeout: 10);
+            var held = rows.Where(r => r.OldestUtc is not null && r.NewestUtc is not null).Select(r => (r.SourceKey, r.OldestUtc!.Value, r.NewestUtc!.Value)).ToList();
+            _held = (DateTime.UtcNow, held);
+            return held;
+        }
+        catch (Microsoft.Data.SqlClient.SqlException) { return kept.Rows; }
+    }
+    static (DateTime At, List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> Rows) _held = (DateTime.MinValue, []);
+
     public Task<List<(string SourceKey, string DisplayName)>> SourceNamesAsync() =>
         db.QueryAsync<(string, string)>("SELECT SourceKey, DisplayName FROM audit.Source ORDER BY SortOrder, SourceKey");
 
@@ -158,13 +178,19 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         SELECT COUNT(CASE WHEN Status <> 'Split' THEN 1 END) AS Windows,
                COUNT(CASE WHEN Status = 'Submitted' THEN 1 END) AS Searching,
                COUNT(CASE WHEN Status IN ('Ready', 'Downloading', 'Loaded') THEN 1 END) AS Done,
-               ISNULL(SUM(CASE WHEN Status IN ('Ready', 'Downloading', 'Loaded') THEN ISNULL(ApproxRecords, RowsLoaded) END), 0) AS RecordsFound,
+               /* What a search brought once it is loaded; until then Microsoft's count, brought down to the share of its
+                  counts this source's downloads come to (the load keeps it), so "found" and "written" meet at the end. */
+               ISNULL(SUM(CASE WHEN Status = 'Loaded' THEN ISNULL(RowsLoaded, ApproxRecords)
+                               WHEN Status IN ('Ready', 'Downloading') THEN CAST(ROUND(ApproxRecords * r.Ratio, 0) AS BIGINT) END), 0) AS RecordsFound,
                ISNULL(SUM(CASE WHEN Status = 'Loaded' THEN RowsLoaded END), 0) AS RowsWritten,
                CAST(ISNULL(SUM(CASE WHEN Status = 'Loaded' THEN DATEDIFF(MINUTE, StartUtc, EndUtc) END), 0) / 60.0 AS DECIMAL(18, 2)) AS HoursLoaded,
                CAST(DATEDIFF(MINUTE, @s, @e) / 60.0 * (SELECT CASE WHEN COUNT(DISTINCT ISNULL(Lane, '')) > 0 THEN COUNT(DISTINCT ISNULL(Lane, '')) ELSE 1 END FROM audit.LoadWindow) AS DECIMAL(18, 2)) AS HoursTotal,   -- once for each record type searched on its own
                MIN(CASE WHEN Status = 'Submitted' THEN SubmittedUtc END) AS OldestSearchUtc,
                MAX(UpdatedUtc) AS LastChangeUtc
         FROM audit.LoadWindow
+        CROSS JOIN (SELECT ISNULL((SELECT TOP (1) CASE WHEN TRY_CAST(s.Value AS FLOAT) BETWEEN 0.4 AND 1 THEN TRY_CAST(s.Value AS FLOAT) END
+                                   FROM audit.PipelineSetting AS s
+                                   WHERE s.Name = N'ReportedCountRatio.' + (SELECT TOP (1) l.SourceKey FROM audit.Load AS l WHERE l.MergedUtc IS NULL ORDER BY l.LoadId)), 1.0) AS Ratio) AS r
         """, new { s = rangeStartUtc, e = rangeEndUtc });
 
     public Task<int> SearchesLast24hAsync() =>

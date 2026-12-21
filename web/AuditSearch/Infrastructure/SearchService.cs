@@ -37,6 +37,13 @@ public sealed class SearchCriteria
     public DateTime? To { get; set; }
     /// <summary>A quick range (24h, 7d...): From and To are then worked out from now. Empty or "custom" uses From and To.</summary>
     public string? Range { get; set; }
+    /// <summary>
+    /// The dates the form showed when it was sent. With a quick range chosen the form still shows dates, and a person
+    /// who types other dates over them means those dates: without this the quick range won, and the search ran over
+    /// a period the form no longer showed.
+    /// </summary>
+    public DateTime? From0 { get; set; }
+    public DateTime? To0 { get; set; }
     public string? Source { get; set; }
     /// <summary>A kind of interaction, as the form's list sends it: "SharePoint|Sharing and access", or "~other".</summary>
     public string? Kind { get; set; }
@@ -85,9 +92,12 @@ public sealed class SearchCriteria
             filters.Insert(0, fieldValue.EndsWith('*')
                 ? new FilterInput { Field = field, Op = "starts", Value = fieldValue.TrimEnd('*') }
                 : new FilterInput { Field = field, Op = "is", Value = fieldValue });
+        var range = Clean(Range, 8);
+        if (range is not null && range != "custom" && From0 is not null && To0 is not null && From is not null && To is not null && (From != From0 || To != To0))
+            range = "custom";   // the dates were typed over: they are what is meant
         return new()
         {
-            From = From, To = To, Range = Clean(Range, 8), Source = source, Kind = kind,
+            From = From, To = To, Range = range, Source = source, Kind = kind,
             Operation = Clean(Operation, 128),
             Ops = Ops.Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.Ordinal).Take(MaxOperations + 1).ToList(),
             User = Clean(User, 512), Item = Clean(Item, 400), Location = Clean(Location, 1000), ObjectContains = Clean(ObjectContains, 400),

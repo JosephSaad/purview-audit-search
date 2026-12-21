@@ -30,9 +30,10 @@ of the load (Admin > Health shows the records held by each source) before you fi
 
 - **Disk.** Create the data file at its full size on fast storage, and give the log 20 GB: each load is one
   transaction of about 5 million records. `tempdb` needs about the same.
-- **Memory.** A search by user, item, operation, IP or record id reads an index and stays fast at any size. A
-  search for text anywhere in the object, and the counts beside the results, read a columnstore index of the
-  searchable columns (`CS_AuditRecord_Search`), a fraction of the table's size: give SQL Server memory for it.
+- **Memory and cores.** Every search first reads a columnstore index of the searchable columns
+  (`CS_AuditRecord_Search`), a fraction of the table's size: give SQL Server memory for it, and let a query use
+  several cores (the database's MAXDOP; 8 is what the timings in the changelog were taken with). A search by user,
+  item, IP or record id seeks an index of its own and stays fast at any size.
 - **The installer's first run over existing data builds that index**, once: about a minute for each 5 million
   records, with searches waiting meanwhile. Stop the load first (the installer waits for it anyway).
 - **Read-committed snapshot.** The installer turns it on (`READ_COMMITTED_SNAPSHOT`), so searches and the Health

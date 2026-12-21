@@ -85,10 +85,17 @@ try {
     Assert-That $stopped 'the first run was stopped after some rows were written'
     Assert-That ($unfinished -gt 0) "it left $unfinished window(s) unfinished in the window table"
     $sink.DelayMs = 0
+    $loadedBefore = [long] 0   # none, when the first run was stopped before any search had loaded
+    foreach ($w in @($store.Snapshot() | Where-Object { $_.Status -eq 'Loaded' })) { $loadedBefore += [long] $w.RowsLoaded }
     $o2 = New-EngineOption -Mock $mock -Start $start -End $end -Overrides $overrides
     $o2.Services = [string[]] @('SharePoint')
     $second = Invoke-EngineRun -Mock $mock -Options $o2 -Store $store -Sink $sink -Log $log
     Assert-That (-not $second.Task.IsFaulted) 'the second run finished'
+    # The progress line of a resumed load: what was loaded before this run is counted as written, and "found" is what the searches brought.
+    $kept = [long] (@($store.Snapshot() | Where-Object { $_.Status -eq 'Loaded' }) | Measure-Object -Property RowsLoaded -Sum).Sum
+    Assert-That ($second.Status.RowsLoadedBefore -eq $loadedBefore) "the resumed run knows what the load had already downloaded ($($second.Status.RowsLoadedBefore) records in the searches loaded before it)"
+    Assert-That ($second.Status.RowsExpected -eq $kept) "and when it ends, the records found are the records its searches brought ($($second.Status.RowsExpected) of $kept)"
+    Assert-That ($second.Status.RowsLoadedBefore + $second.Status.RowsWritten -ge $second.Status.RowsExpected) 'so written reaches found, where it stopped far short of it before'
     $r = Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $end -Label 'C'
     Write-Host ("        {0:N0} rows of abandoned attempts are in the stage and ignored by the final-attempt rule." -f $r.Abandoned)
 }
@@ -426,6 +433,17 @@ $st = [pscustomobject]@{ HoursLoaded = 30; HoursTotal = 120; QueriesInFlight = 2
          RowsExpected = 900000; RowsWritten = 300000; SearchesDone = 3; ReadyToDownload = 1; Downloading = 2; DownloadStreams = 8; SubmissionsLast24h = 14; PageThrottles = 0; SubmitThrottles = 0
          PausedUntilUtc = [datetime]::MinValue; SubmitBlockedUntilUtc = [datetime]::MinValue; Lanes = 3 }
 $line = Format-LoadProgress -EngineStatus $st -NowUtc $nowUtc -RecentRate 1500 -FirstRowUtc $nowUtc.AddSeconds(-200) -Label 'SharePoint:'
+$resumed = $st.PSObject.Copy(); $resumed | Add-Member -NotePropertyName RowsLoadedBefore -NotePropertyValue ([long] 450000)
+$lineResumed = Format-LoadProgress -EngineStatus $resumed -NowUtc $nowUtc -RecentRate 1500 -FirstRowUtc $nowUtc.AddSeconds(-200) -Label 'SharePoint:'
+Assert-That ($lineResumed -like '*750,000 of ~900,000 records found so far written (1,500/s now), ~1m40s*') "a resumed load counts what it had downloaded before as written, and times only what is left ($lineResumed)"
+$expectedRows = [AuditSearch.BackfillEngine].GetMethod('ExpectedRows', [System.Reflection.BindingFlags] 'NonPublic, Static')
+function Get-ExpectedRow { param([string] $Status, $Approx, $Loaded, [double] $Usual = 1.0)
+    $w = [AuditSearch.AuditWindow]::new(); $w.Status = $Status
+    if ($null -ne $Approx) { $w.ApproxRecords = [long] $Approx }; if ($null -ne $Loaded) { $w.RowsLoaded = [long] $Loaded }
+    return [long] $expectedRows.Invoke($null, @($w, $Usual)) }
+Assert-That ((Get-ExpectedRow -Status Loaded -Approx 342060 -Loaded 272150 -Usual 0.7) -eq 272150) 'a search that is loaded counts what it brought, not what Microsoft said it would'
+Assert-That ((Get-ExpectedRow -Status Ready -Approx 1000000 -Usual 0.7) -eq 700000) 'one still to download counts the share of its count that the source usually brings'
+Assert-That ((Get-ExpectedRow -Status Downloading -Approx 1000000) -eq 1000000 -and (Get-ExpectedRow -Status Submitted -Approx 1000000) -eq 0 -and (Get-ExpectedRow -Status Split -Approx 1000000 -Loaded 5) -eq 0) 'with nothing known the count stands; a search not answered yet, or split, counts nothing'
 Assert-That ($line -like 'SharePoint: 25% of the range loaded | Purview is running 2 search(es), the longest for 42*') "the progress line leads with what is done and what Purview is still doing ($line)"
 Assert-That ($line -like '*30 h not searched yet in the record type furthest behind (of 3 searched each on its own)*' -and $line -like '*300,000 of ~900,000 records found so far written (1,500/s now), ~6m*') 'and says what is left and how long the download of it takes'
 
