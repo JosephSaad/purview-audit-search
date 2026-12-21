@@ -464,18 +464,24 @@ GO
    Until 1.1.14 a record's person was the audit search's userId, and the UserId inside the record only when that
    was empty. For SharePoint the search's value can be the directory key (i:0h.f|membership|...@live.com), so the
    site showed, and searched by, a name nobody has. New loads take the record's own UserId. This brings the records
-   already held into line, from the source's field table (shred.<source>.UserId), a day at a time, each day its own
-   transaction: it can be stopped and run again, and searches go on meanwhile.
+   already held into line, from the source's field table (shred.<source>.UserId), an hour of records at a time,
+   each hour its own transaction with its own line of progress: cancelling it undoes one hour at most, a run after
+   that carries on where it stopped, and searches go on meanwhile. A whole day in one transaction took half an hour
+   on a busy SharePoint day, and cancelling it took as long to undo.
 
-   @WhatIf = 1 (the default) counts what would change and changes nothing. Run it while no load runs.
+   @WhatIf = 1 (the default) counts what would change, a day at a time, and changes nothing.
+   @StopAfterMinutes ends the run by itself at the first hour that starts after that many minutes, so it can be
+   fitted into a load's download. Run it while no load merges: a merge and this write the same table.
    ============================================================================================================ */
 CREATE OR ALTER PROCEDURE audit.usp_RepairRecordUser
-    @SourceKey VARCHAR(32) = NULL,
-    @WhatIf    BIT = 1
+    @SourceKey        VARCHAR(32) = NULL,
+    @WhatIf           BIT = 1,
+    @StopAfterMinutes INT = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
-    DECLARE @src VARCHAR(32), @table SYSNAME, @col SYSNAME, @sql NVARCHAR(MAX), @msg NVARCHAR(400), @day DATE, @last DATE, @n BIGINT, @total BIGINT = 0;
+    DECLARE @src VARCHAR(32), @table SYSNAME, @col SYSNAME, @sql NVARCHAR(MAX), @msg NVARCHAR(400), @n BIGINT, @total BIGINT = 0;
+    DECLARE @from DATETIME2(0), @to DATETIME2(0), @last DATETIME2(0), @began DATETIME2(7) = SYSUTCDATETIME(), @stopped BIT = 0;
     DECLARE c CURSOR LOCAL FAST_FORWARD FOR
         SELECT f.SourceKey, t.TableName, f.ColumnName
         FROM audit.ShredField AS f
@@ -487,30 +493,40 @@ BEGIN
     FETCH NEXT FROM c INTO @src, @table, @col;
     WHILE @@FETCH_STATUS = 0
     BEGIN
-        SELECT @day = CAST(MIN(CreatedUtc) AS DATE), @last = CAST(MAX(CreatedUtc) AS DATE) FROM audit.AuditRecord WHERE SourceKey = @src;
-        WHILE @day IS NOT NULL AND @day <= @last
+        SELECT @from = MIN(CreatedUtc), @last = MAX(CreatedUtc) FROM audit.AuditRecord WHERE SourceKey = @src;
+        SET @from = CASE WHEN @WhatIf = 1 THEN CAST(CAST(@from AS DATE) AS DATETIME2(0)) ELSE DATEADD(HOUR, DATEDIFF(HOUR, '2000-01-01', @from), CAST('2000-01-01' AS DATETIME2(0))) END;
+        WHILE @from IS NOT NULL AND @from <= @last
         BEGIN
+            IF @StopAfterMinutes IS NOT NULL AND DATEDIFF(SECOND, @began, SYSUTCDATETIME()) >= @StopAfterMinutes * 60
+            BEGIN
+                SET @stopped = 1;
+                BREAK;
+            END;
+            SET @to = CASE WHEN @WhatIf = 1 THEN DATEADD(DAY, 1, @from) ELSE DATEADD(HOUR, 1, @from) END;
             SET @sql = CASE WHEN @WhatIf = 1 THEN N'SELECT @n = COUNT_BIG(*)' ELSE N'UPDATE a SET a.UserId = s.' + QUOTENAME(@col) END + N'
 FROM audit.AuditRecord AS a
 JOIN shred.' + QUOTENAME(@table) + N' AS s ON s.CreatedUtc = a.CreatedUtc AND s.RecordId = a.RecordId
-WHERE a.CreatedUtc >= @d AND a.CreatedUtc < DATEADD(DAY, 1, @d) AND a.SourceKey = @src
+WHERE a.CreatedUtc >= @d AND a.CreatedUtc < @e AND a.SourceKey = @src
   AND NULLIF(s.' + QUOTENAME(@col) + N', N'''') IS NOT NULL AND (a.UserId IS NULL OR a.UserId <> LEFT(s.' + QUOTENAME(@col) + N', 512));' +
                 CASE WHEN @WhatIf = 1 THEN N'' ELSE N' SET @n = @@ROWCOUNT;' END;
             SET @n = 0;
-            EXEC sys.sp_executesql @sql, N'@d DATETIME2(0), @src VARCHAR(32), @n BIGINT OUTPUT', @d = @day, @src = @src, @n = @n OUTPUT;
+            EXEC sys.sp_executesql @sql, N'@d DATETIME2(0), @e DATETIME2(0), @src VARCHAR(32), @n BIGINT OUTPUT', @d = @from, @e = @to, @src = @src, @n = @n OUTPUT;
             IF @n > 0
             BEGIN
                 SET @total += @n;
-                SET @msg = CONCAT(@src, N' ', CONVERT(NVARCHAR(10), @day, 120), N': ', FORMAT(@n, 'N0'), CASE WHEN @WhatIf = 1 THEN N' record(s) would be given their own UserId.' ELSE N' record(s) given their own UserId.' END);
+                SET @msg = CONCAT(@src, N' ', LEFT(CONVERT(NVARCHAR(16), @from, 120), CASE WHEN @WhatIf = 1 THEN 10 ELSE 16 END), N': ', FORMAT(@n, 'N0'),
+                    CASE WHEN @WhatIf = 1 THEN N' record(s) would be given their own UserId.' ELSE CONCAT(N' record(s) given their own UserId; ', FORMAT(@total, 'N0'), N' so far in ', DATEDIFF(MINUTE, @began, SYSUTCDATETIME()), N' min.') END);
                 RAISERROR(@msg, 0, 1) WITH NOWAIT;
             END;
-            SET @day = DATEADD(DAY, 1, @day);
+            SET @from = @to;
         END;
+        IF @stopped = 1 BREAK;
         FETCH NEXT FROM c INTO @src, @table, @col;
     END;
     CLOSE c; DEALLOCATE c;
-    SET @msg = CONCAT(FORMAT(@total, 'N0'), CASE WHEN @WhatIf = 1 THEN N' record(s) would change. Run it with @WhatIf = 0 to change them.' ELSE N' record(s) changed.' END);
+    SET @msg = CONCAT(FORMAT(@total, 'N0'), CASE WHEN @WhatIf = 1 THEN N' record(s) would change. Run it with @WhatIf = 0 to change them.' ELSE N' record(s) changed.' END,
+        CASE WHEN @stopped = 1 THEN CONCAT(N' Stopped after ', @StopAfterMinutes, N' minute(s) as asked: run it again to carry on.') ELSE N'' END);
     RAISERROR(@msg, 0, 1) WITH NOWAIT;
-    SELECT @total AS Records, @WhatIf AS WhatIf;
+    SELECT @total AS Records, @WhatIf AS WhatIf, @stopped AS Stopped;
 END;
 GO

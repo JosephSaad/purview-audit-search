@@ -311,6 +311,8 @@ EXEC (@s);
         Invoke-TestSql -Sql "UPDATE a SET UserId = N'i:0h.f|membership|1003@live.com' FROM audit.AuditRecord AS a JOIN shred.SharePoint AS s ON s.CreatedUtc = a.CreatedUtc AND s.RecordId = a.RecordId WHERE s.UserId IS NOT NULL;" | Out-Null
         $would = [long] (@(Invoke-TestSql -Sql 'EXEC audit.usp_RepairRecordUser;'))[0].Records
         $still = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE UserId LIKE N'i:0h.f|%'")
+        $cut = @(Invoke-TestSql -Sql 'EXEC audit.usp_RepairRecordUser @WhatIf = 0, @StopAfterMinutes = 0;')[0]
+        Check ([long] $cut.Records -eq 0 -and [bool] $cut.Stopped) 'the repair given a time limit stops at it, having changed nothing past it'
         $did = [long] (@(Invoke-TestSql -Sql 'EXEC audit.usp_RepairRecordUser @WhatIf = 0;'))[0].Records
         $left = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE UserId LIKE N'i:0h.f|%'")
         Check ($would -gt 0 -and $still -eq $would -and $did -eq $would -and $left -eq 0) "records held under a directory key are given their own UserId ($did), and counted first without changing any"

@@ -1,12 +1,29 @@
 # Changelog
 
+## 1.1.15 - 2026-12-21
+
+The person repair can be stopped within an hour's work and fitted into a download, and the installer's estimate for the site index is the measured one.
+
+**Install over 1.1.14:** run the database installer again (seconds: the site index is already built). The site and the job server's scripts are unchanged apart from the version number. Over 1.1.2 to 1.1.13 the upgrade guide has the steps.
+
+### Fixed
+
+- **The person repair works an hour of records at a time**, not a day. `audit.usp_RepairRecordUser` changed a whole day in one transaction: on a busy SharePoint day that was nearly nine million records and half an hour with no line of progress, and cancelling it took as long to undo. Each hour is now its own transaction with its own line and a running total, so cancelling loses an hour at most and the next run carries on. `@StopAfterMinutes` ends the run by itself, to fit it into a load's download. The count (`@WhatIf = 1`) still goes a day at a time. Measured on that server: about 13 million records an hour at MAXDOP 8.
+- **The installer's estimate for the site index was too short.** It said about a minute for each 25 million records; on a server holding 50 million records the build took six and a half minutes with the database at MAXDOP 8, so the installer and the 1.1.14 install note now say about 3 minutes for each 25 million.
+
+### Known limits
+
+- **The hourly repair was run only on test records.** The pace quoted comes from the daily version on a server holding 45 million SharePoint records; an hour at a time should not be slower, but it was not timed.
+- **The repair does not look for a running load.** Run during a download it is safe, since a download does not write the record table; overlapping a merge, the two wait on each other or one fails with a deadlock. `@StopAfterMinutes` is the way to keep it inside a download.
+- **`@StopAfterMinutes` is checked between hours**, so the run ends up to one hour's work after the limit: a minute or two on a busy source.
+
 ## 1.1.14 - 2026-12-21
 
 The person shown is the account the record names, the site does not stall while a load merges, the load can be stopped without losing work, and one script starts it from a settings file.
 
 Seen on a server loading SharePoint, Power BI and Power Platform: the Person list showed `i:0h.f|membership|...@live.com` and bare directory ids, because the load kept the audit search's own user value and read the `UserId` inside the record only when that was empty; Admin > Health answered "Something went wrong" during a merge's fourth step; Ctrl+C during a merge threw hours of merge away; and a `RecordsPerSearch` typed as 6,000,000 failed every load.
 
-**Install over 1.1.2 to 1.1.13:** the upgrade guide has the steps. Stop the load, run the database installer (it builds the site index once: about a minute for each 25 million records), rebuild and copy the site. To put right the person of the records already held, run `EXEC audit.usp_RepairRecordUser @WhatIf = 0;` with no load running.
+**Install over 1.1.2 to 1.1.13:** the upgrade guide has the steps. Stop the load, run the database installer (it builds the site index once: about 3 minutes for each 25 million records), rebuild and copy the site. To put right the person of the records already held, run `EXEC audit.usp_RepairRecordUser @WhatIf = 0;` with no load running.
 
 ### Fixed
 
