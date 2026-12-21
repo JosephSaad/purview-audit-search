@@ -428,7 +428,7 @@ BEGIN
     DECLARE @lrows BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1);
     IF ISNULL(@lrows, 0) > 1000000
     BEGIN
-        DECLARE @lm NVARCHAR(300) = CONCAT(N'Building the site index over ', FORMAT(@lrows, 'N0'), N' record(s); about a minute for each 25 million.');
+        DECLARE @lm NVARCHAR(300) = CONCAT(N'Building the site index over ', FORMAT(@lrows, 'N0'), N' record(s); about 3 minutes for each 25 million.');
         RAISERROR(@lm, 0, 1) WITH NOWAIT;
     END;
     CREATE INDEX IX_AuditRecord_Location ON audit.AuditRecord (LocationKey, CreatedUtc) INCLUDE (SourceKey, Operation, UserId, Location) WITH (DATA_COMPRESSION = PAGE);
