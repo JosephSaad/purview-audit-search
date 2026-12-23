@@ -341,6 +341,18 @@ try {
     & $pwsh -NoProfile -File $start -Database Other -SaveOnly *> $null
     $kept = Import-PowerShellDataFile -LiteralPath (Join-Path $startDir 'production.settings.psd1')
     Assert-That ($kept.Database -eq 'Other' -and $kept.SqlServer -eq "sql'01" -and $kept.TenantId -eq 'contoso.com') 'a value given later replaces that one and keeps the rest'
+    # -Stop and -Status end the load script without 'exit'. Stand-ins for it: one that ends so, and one that fails.
+    $load = Join-Path $startDir 'Invoke-AuditSearchLoad.ps1'
+    Set-Content -LiteralPath $load -Value 'param($SqlServer, $Database, [switch] $TrustServerCertificate, [switch] $RequestStop, [switch] $Status) Write-Host "asked: stop=$RequestStop status=$Status"'
+    foreach ($ask in 'Stop', 'Status') {
+        $said = (& $pwsh -NoProfile -File $start "-$ask" *>&1 | Out-String)
+        Assert-That ($LASTEXITCODE -eq 0 -and $said -match "asked: .*$ask=True" -and $said -notmatch 'LASTEXITCODE') "-$ask in a new window ends well, with no error after its message"
+    }
+    $said = (& $pwsh -NoProfile -Command "cmd /c exit 5; & '$start' -Stop; exit `$LASTEXITCODE" *>&1 | Out-String)
+    Assert-That ($LASTEXITCODE -eq 0) 'and an earlier command''s failure in the same window is not taken for its own'
+    Set-Content -LiteralPath $load -Value 'param($SqlServer, $Database, [switch] $TrustServerCertificate, [switch] $RequestStop, [switch] $Status) exit 1'
+    & $pwsh -NoProfile -File $start -Stop *> $null
+    Assert-That ($LASTEXITCODE -eq 1) 'a stop that could not be asked for still ends as failed'
 }
 finally { Remove-Item -LiteralPath $startDir -Recurse -Force -ErrorAction SilentlyContinue }
 Assert-That ((Get-FirstWindowSpan -LastHours 24 -LastRecords 4000000) -eq 6) 'a source of 4 million records a day opens with a 6-hour search: 4 searches a day, not 8'

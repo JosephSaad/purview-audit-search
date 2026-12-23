@@ -105,6 +105,8 @@ function Invoke-Start {
 
     $con = @{ SqlServer = [string] $set['SqlServer']; Database = [string] $set['Database'] }
     if ($set['TrustServerCertificate']) { $con['TrustServerCertificate'] = $true }
+    # A script that ends without 'exit' leaves this as it was: not set at all in a new window, or an earlier command's.
+    $global:LASTEXITCODE = 0
     if ($Stop)   { & (Join-Path $PSScriptRoot 'Invoke-AuditSearchLoad.ps1') @con -RequestStop; return $LASTEXITCODE }
     if ($Status) { & (Join-Path $PSScriptRoot 'Invoke-AuditSearchLoad.ps1') @con -Status; return $LASTEXITCODE }
     foreach ($n in 'TenantId', 'ClientId', 'CertificateThumbprint', 'LogFolder') {

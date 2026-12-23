@@ -4,7 +4,7 @@
 
 A leader and everyone under them can be granted access in one grant; exports reach a million rows, and 25,000 with the raw JSON; the search form takes typed dates under any time range, lists only the chosen service's kinds of activity, and folds "Refine by anything in the record" away.
 
-**Install over 1.1.15:** run the database installer again (seconds: the grants table's rules change, its grants are kept), then rebuild the site and install it over itself on each web server (minutes). The job server's scripts do not change. A settings file that names `MaxExportRows` keeps its value: to get the new limit, set it to 1000000 in `appsettings.Production.json` (or remove the line) and recycle the app pool. Over 1.1.2 to 1.1.14 the upgrade guide has the steps.
+**Install over 1.1.15:** run the database installer again (seconds: the grants table's rules change, its grants are kept), then rebuild the site and install it over itself on each web server (minutes). On the job server one script changes, `Start-AuditSearch.ps1`: copy it over the old one. A settings file that names `MaxExportRows` keeps its value: to get the new limit, set it to 1000000 in `appsettings.Production.json` (or remove the line) and recycle the app pool. Over 1.1.2 to 1.1.14 the upgrade guide has the steps.
 
 ### Added
 
@@ -16,6 +16,10 @@ A leader and everyone under them can be granted access in one grant; exports rea
 - **From and To can be typed into whatever the time range says.** Changing either one searches those dates, and the form then shows "Custom". Before, a style sheet kept them out of reach unless "Custom" was chosen first.
 - **Kind of activity lists only the chosen service's kinds**, as soon as the service is chosen. The page sends every service's kinds and the style sheet shows the chosen one's; the site still sends no script. Before, the list followed the service only after the next search. "Every service" lists them all.
 - **"Refine by anything in the record" folds away**, as "By Purview's own terms" does: folded until a refine row is in use.
+
+### Fixed
+
+- **`Start-AuditSearch.ps1 -Stop` and `-Status` ended with "The variable '$LASTEXITCODE' cannot be retrieved because it has not been set"** in a new window. The stop had been asked for and the status shown all the same; the red line only made it look as if they had failed. After another command had failed in the same window, they could also end with that command's exit code.
 
 ### Known limits
 
