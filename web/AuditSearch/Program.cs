@@ -73,7 +73,7 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapRazorPages();
-app.MapGet("/admin", () => Results.Redirect("/Admin/Health"));
+app.MapGet("/admin", () => Results.Redirect("~/Admin/Health"));
 
 app.Run();
 

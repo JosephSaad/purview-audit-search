@@ -19,6 +19,7 @@ A leader and everyone under them can be granted access in one grant; exports rea
 
 ### Fixed
 
+- **Saving a search, or opening a saved one, answered 404 where the site is an application under another IIS site** (an address such as `https://host/auditsearch/`): both went to the root of the host. So did `/admin`. A test now opens every page under such an address and checks that each link, form and redirect stays there.
 - **`Start-AuditSearch.ps1 -Stop` and `-Status` ended with "The variable '$LASTEXITCODE' cannot be retrieved because it has not been set"** in a new window. The stop had been asked for and the status shown all the same; the red line only made it look as if they had failed. After another command had failed in the same window, they could also end with that command's exit code.
 
 ### Known limits

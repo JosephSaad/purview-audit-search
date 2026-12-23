@@ -403,7 +403,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         await Log.WriteAsync(Viewer, AccessLog.Search, "/?handler=Save", $"saved search \"{name}\"");
         await admin.SaveSearchAsync(Viewer.Sid, name, query);
         Message = $"Saved as \"{name}\". It keeps its time range as you chose it: \"Last 7 days\" moves with today.";
-        return Redirect("/" + query);
+        return Redirect("~/" + query);   // ~: the site may be an application under another site
     }
 
     public async Task<IActionResult> OnPostDeleteSavedAsync(int id)

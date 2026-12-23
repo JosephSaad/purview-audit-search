@@ -256,7 +256,7 @@ else
             @foreach (var s in Model.Saved)
             {
                 <li>
-                    <a href="/@s.Query">@s.Name</a>
+                    <a href="~/@s.Query">@s.Name</a>
                     <form method="post" asp-page-handler="DeleteSaved" class="inline-form">
                         <input type="hidden" name="id" value="@s.SavedSearchId" />
                         <button type="submit" class="link">delete</button>
