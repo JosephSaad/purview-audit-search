@@ -15,6 +15,9 @@ builder.Services.AddAuthorization(o => o.FallbackPolicy = new AuthorizationPolic
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<Db>();
 builder.Services.AddScoped<ViewerService>();
+/* Who reports to whom, from Active Directory: asked only when an organization has been granted. */
+builder.Services.AddSingleton<IDirectorySource, ActiveDirectorySource>();
+builder.Services.AddSingleton<OrgDirectory>();
 builder.Services.AddScoped<AccessLog>();
 builder.Services.AddScoped<SearchService>();
 builder.Services.AddScoped<AdminData>();
@@ -70,7 +73,7 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapRazorPages();
-app.MapGet("/admin", () => Results.Redirect("/Admin/Health"));
+app.MapGet("/admin", () => Results.Redirect("~/Admin/Health"));
 
 app.Run();
 

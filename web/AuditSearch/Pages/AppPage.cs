@@ -31,7 +31,8 @@ public abstract class AppPage : PageModel
         var allowed = OpenToAll || (AdminOnly ? AccessRules.MayAdminister(Viewer.Roles) : AccessRules.MaySearch(Viewer.Roles));
         if (!allowed)
         {
-            await Log.WriteAsync(Viewer, AccessLog.Denied, PathAndQuery, AdminOnly ? "needs Admin" : "needs Searcher or Admin");
+            await Log.WriteAsync(Viewer, AccessLog.Denied, PathAndQuery, (AdminOnly ? "needs Admin" : "needs Searcher, Researcher or Admin")
+                + (Viewer.LineIncomplete ? "; Active Directory did not give everyone above this person, so a grant to an organization may be missed" : ""));
             context.Result = new RedirectToPageResult("/NoAccess");
             return;
         }

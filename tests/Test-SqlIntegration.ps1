@@ -472,7 +472,27 @@ UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE Filter = N'rounds';
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -PartitionByDay
     Check ([int] (Invoke-TestSql -Scalar -Sql $offSql) -eq 0) '-PartitionByDay puts every index of the record table and every field table on the day scheme'
     Check ([string] (Invoke-TestSql -Scalar -Sql $sumSql) -eq $sumBefore) "the split keeps every record and every field row ($sumBefore)"
+
+    # The grants table as it was before an organization could be granted, holding grants: the installer changes its rules and keeps its rows.
+    Invoke-TestSql -Sql @'
+ALTER TABLE app.RoleGrant DROP CONSTRAINT CK_RoleGrant_Org, CK_RoleGrant_Type, CK_RoleGrant_Role, UX_RoleGrant;
+ALTER TABLE app.RoleGrant ADD CONSTRAINT CK_RoleGrant_Role CHECK (Role IN ('Searcher', 'Admin'));
+ALTER TABLE app.RoleGrant ADD CONSTRAINT CK_RoleGrant_Type CHECK (PrincipalType IN ('User', 'Group'));
+ALTER TABLE app.RoleGrant ADD CONSTRAINT UX_RoleGrant UNIQUE (PrincipalSid, Role);
+INSERT INTO app.RoleGrant (PrincipalSid, PrincipalName, PrincipalType, Role, GrantedBy) VALUES ('S-1-5-21-1-2-3-3001', N'CONTOSO\rowan', 'User', 'Admin', N'test'), ('S-1-5-21-1-2-3-2001', N'CONTOSO\Reviewers', 'Group', 'Admin', N'test');
+'@ | Out-Null
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -PartitionByDay
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM app.RoleGrant WHERE GrantedBy = N'test'") -eq 2) 'the upgrade keeps the grants the table held'
+    $orgSql = "INSERT INTO app.RoleGrant (PrincipalSid, PrincipalName, PrincipalType, Role, GrantedBy) VALUES ('S-1-5-21-1-2-3-3001', N'Rowan', 'Org', '{0}', N'test');"
+    Invoke-TestSql -Sql ($orgSql -f 'Researcher') | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM app.RoleGrant WHERE PrincipalSid = 'S-1-5-21-1-2-3-3001'") -eq 2) 'an Admin can be a Researcher too, with all users under them'
+    foreach ($role in 'Admin', 'Searcher', 'Researcher') {
+        $refused = try { Invoke-TestSql -Sql ($orgSql -f $role) | Out-Null; $false } catch { $true }
+        Check $refused $(if ($role -eq 'Researcher') { 'all users under one person cannot be granted twice' } else { "all users under someone cannot be granted $role" })
+    }
+    $refused = try { Invoke-TestSql -Sql ($orgSql.Replace("'Org'", "'User'") -f 'Researcher') | Out-Null; $false } catch { $true }
+    Check $refused 'Researcher cannot be granted to one person alone'
+    Invoke-TestSql -Sql "DELETE FROM app.RoleGrant WHERE GrantedBy = N'test';" | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql $offSql) -eq 0 -and [string] (Invoke-TestSql -Scalar -Sql $sumSql) -eq $sumBefore) 'asking again changes nothing'
 
     $t6 = $t0.AddHours(-12)

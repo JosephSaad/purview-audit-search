@@ -109,7 +109,7 @@ else
             <input type="hidden" name="From0" value="@Local(q.From)" />
             <input type="hidden" name="To0" value="@Local(q.To)" />
         </div>
-        <p class="hint">From and To show what the chosen time range covers. To set them yourself, choose "Custom: the From and To dates".</p>
+        <p class="hint">From and To show what the chosen time range covers. Change either one and the search uses your dates: Time range becomes "Custom".</p>
     </fieldset>
 
     <fieldset class="band">
@@ -118,19 +118,22 @@ else
             <label>Service
                 <select name="Source">
                     <option value="">Every service</option>
-                    @foreach (var s in Model.Sources)
+                    @for (var si = 0; si < Model.Sources.Count; si++)
                     {
-                        <option value="@s.SourceKey" selected="@(s.SourceKey == q.Source)">@s.DisplayName</option>
+                        var s = Model.Sources[si];
+                        <option value="@s.SourceKey" data-n="@(si + 1)" selected="@(s.SourceKey == q.Source)">@s.DisplayName</option>
                     }
                 </select>
             </label>
+            @* Every service's kinds are sent; the style sheet shows only the chosen service's (no script), by data-n. *@
             <label>Kind of activity
                 <select name="Kind">
                     <option value="">Any activity</option>
-                    @foreach (var s in Model.Sources.Where(s => q.Source is null || s.SourceKey == q.Source))
+                    @for (var si = 0; si < Model.Sources.Count; si++)
                     {
+                        var s = Model.Sources[si];
                         var kinds = cat.Categories(s.SourceKey).ToList();
-                        <optgroup label="@s.DisplayName">
+                        <optgroup label="@s.DisplayName" data-n="@(si + 1)">
                             @foreach (var k in kinds)
                             {
                                 var code = s.SourceKey + "|" + k.Category;
@@ -182,8 +185,8 @@ else
         <p class="hint">These match exactly; end a value with * to match what starts with it. A site matches with or without its last "/".</p>
     </fieldset>
 
-    <fieldset class="band">
-        <legend>Refine by anything in the record</legend>
+    <details class="band refineband" open="@(q.F.Count > 0)">
+        <summary>Refine by anything in the record</summary>
         @if (q.Source is null)
         {
             <p class="hint">Choose a service or a kind of activity first: the list then offers every value its records hold, named in words, with the most useful for that kind first.</p>
@@ -224,7 +227,7 @@ else
             </div>
         }
         <p class="hint">Every row must hold. A value in a list (several people shared with, several details) matches when any item has it. "Is more than" and "is before" compare numbers, or dates such as 2026-03-01T14:00Z. Search again to get more empty rows, up to @SearchCriteria.MaxFilters.</p>
-    </fieldset>
+    </details>
 
     <details class="band" open="@(q.Operation is not null || q.ObjectContains is not null || q.RecordId is not null)">
         <summary>By Purview's own terms</summary>
@@ -253,7 +256,7 @@ else
             @foreach (var s in Model.Saved)
             {
                 <li>
-                    <a href="/@s.Query">@s.Name</a>
+                    <a href="~/@s.Query">@s.Name</a>
                     <form method="post" asp-page-handler="DeleteSaved" class="inline-form">
                         <input type="hidden" name="id" value="@s.SavedSearchId" />
                         <button type="submit" class="link">delete</button>

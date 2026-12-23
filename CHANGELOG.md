@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.1.16 - 2026-12-23
+
+A leader and everyone under them can be granted access in one grant; exports reach a million rows, and 25,000 with the raw JSON; the search form takes typed dates under any time range, lists only the chosen service's kinds of activity, and folds "Refine by anything in the record" away.
+
+**Install over 1.1.15:** run the database installer again (seconds: the grants table's rules change, its grants are kept), then rebuild the site and install it over itself on each web server (minutes). On the job server one script changes, `Start-AuditSearch.ps1`: copy it over the old one. A settings file that names `MaxExportRows` keeps its value: to get the new limit, set it to 1000000 in `appsettings.Production.json` (or remove the line) and recycle the app pool. Over 1.1.2 to 1.1.14 the upgrade guide has the steps.
+
+### Added
+
+- **A third kind of grant, "All users under", and its role, Researcher** (Admin > Access > Add a grant), beside Person and Group: the person you name can search, and so can everyone who reports to them, directly or through others. Give a name or an account, see how many people report to them, directly and in all, and make all of them Researchers at once. A Researcher may do what a Searcher does; Searcher and Admin are unchanged, and someone who holds one of them can be a Researcher too. Several can be granted. Reporting lines come from the Manager field in Active Directory, read over signed and encrypted LDAP as the site's own account: no list of people to keep, no Microsoft 365 permission, nothing to consent to. Someone who joins or leaves the organization is followed within about 10 minutes; a grant revoked stops at the next click. This kind cannot give Admin. The directory is asked only about people no other grant lets in, and not at all until an organization is granted.
+
+### Changed
+
+- **An export holds up to 1,000,000 rows** (`MaxExportRows`, 50,000 before; a million was already its ceiling) **and 25,000 with the raw JSON** (10,000 before). The raw JSON limit is a setting of its own, `MaxExportRawRows`, 1 to 25,000 and never more than `MaxExportRows`; a value out of range is brought into range, not refused. A file cut at its limit still says so in its last line. The rows still go to a temporary file as they arrive, not to memory: a million rows is a few hundred MB on the web server's disk, 25,000 with the raw JSON up to about 250 MB.
+- **From and To can be typed into whatever the time range says.** Changing either one searches those dates, and the form then shows "Custom". Before, a style sheet kept them out of reach unless "Custom" was chosen first.
+- **Kind of activity lists only the chosen service's kinds**, as soon as the service is chosen. The page sends every service's kinds and the style sheet shows the chosen one's; the site still sends no script. Before, the list followed the service only after the next search. "Every service" lists them all.
+- **"Refine by anything in the record" folds away**, as "By Purview's own terms" does: folded until a refine row is in use.
+
+### Fixed
+
+- **Saving a search, or opening a saved one, answered 404 where the site is an application under another IIS site** (an address such as `https://host/auditsearch/`): both went to the root of the host. So did `/admin`. A test now opens every page under such an address and checks that each link, form and redirect stays there.
+- **`Start-AuditSearch.ps1 -Stop` and `-Status` ended with "The variable '$LASTEXITCODE' cannot be retrieved because it has not been set"** in a new window. The stop had been asked for and the status shown all the same; the red line only made it look as if they had failed. After another command had failed in the same window, they could also end with that command's exit code.
+
+### Known limits
+
+- **Reading Active Directory was not run against a real domain.** The walk up the reporting line, the count and the pages were tested on a sample organization; the LDAP calls themselves need a domain-joined server. Try one leader on one web server first, and compare the count with what you expect.
+- **Everyone granted this way sees every record**, not only their own organization's.
+- **Reporting lines kept only in Microsoft Entra ID or an HR system are not seen**, nor is a second account whose Manager field is empty. The count before granting covers the leader's own domain; people in other domains of the forest get in but are not counted.
+- **Without a script, the Time range list does not change while dates are typed.** It shows "Custom" when the search has run. Dates typed and then a quick range chosen: the typed dates win.
+- **Hiding the other services' kinds is the browser's doing.** Checked in a Chromium browser (as Edge and Chrome are) by the styles it applied; the open list itself was not seen on screen, and Firefox and Safari were not tried. A browser that does not hide them shows every kind, as before. A kind of another service chosen all the same is dropped and the search runs over the whole service, as before. Past 30 services, every kind stays listed.
+- **A kind chosen before the service is changed** stays shown in the box until the search runs, and is then dropped.
+- **Exports of a million rows were not timed.** With the page's limit of 300 seconds a big export may time out on the page; "Export in the background" has an hour. The sample data used by the tests holds 300 records.
+
 ## 1.1.15 - 2026-12-21
 
 The person repair can be stopped within an hour's work and fitted into a download, and the installer's estimate for the site index is the measured one.

@@ -129,6 +129,69 @@ public class PageTests : IClassFixture<PreviewFactory>
         Assert.Equal(expected, Math.Clamp(configured, 1, AuditSearch.Pages.IndexModel.MaxExportCeiling));
 
     [Theory]
+    [InlineData(25000, 1000000, 25000)]
+    [InlineData(10000, 1000000, 10000)]   // a lower setting is kept
+    [InlineData(100000, 1000000, 25000)]  // never past its own ceiling
+    [InlineData(0, 1000000, 1)]           // out of range is brought into range, never refused
+    [InlineData(-5, 1000000, 1)]
+    [InlineData(25000, 5000, 5000)]       // never more than the summary export
+    public void The_raw_export_limit_is_25000_at_most(int configured, int maxExport, int expected) =>
+        Assert.Equal(expected, AuditSearch.Pages.IndexModel.RawLimit(configured, maxExport));
+
+    [Fact]
+    public async Task The_shipped_export_limits_are_a_million_rows_and_25000_with_the_raw_JSON()
+    {
+        var page = await Get("/?run=1&Range=7d");
+        Assert.Contains("(up to 1,000,000 rows; 25,000 with raw JSON)", page);
+    }
+
+    [Fact]
+    public async Task A_raw_JSON_export_cut_at_its_own_limit_says_so()
+    {
+        using var small = _factory.WithWebHostBuilder(b => b.UseSetting("AuditSearch:MaxExportRawRows", "100"));
+        var csv = await small.CreateClient().GetStringAsync("/?handler=Export&run=1&Range=7d&raw=true");
+        var lines = csv.TrimStart('﻿').Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("Stopped at 100 rows: more records match. Narrow the search and export again.", lines[^1]);
+        // The summary export of the same search is not cut by it.
+        var summary = (await small.CreateClient().GetStringAsync("/?handler=Export&run=1&Range=7d")).TrimStart('﻿').Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.DoesNotContain(summary, l => l.StartsWith("Stopped at"));
+    }
+
+    [Fact]
+    public async Task Every_services_kinds_are_sent_each_tied_to_its_service_for_the_style_sheet()
+    {
+        // With a service chosen the other services' kinds are still on the page, so choosing another service
+        // shows its kinds at once; the style sheet hides the groups whose number is not the chosen service's.
+        var page = await Get("/?run=1&Range=7d&Source=SharePoint");
+        var options = System.Text.RegularExpressions.Regex.Matches(page, @"<option value=""(\w+)"" data-n=""(\d+)""");
+        var groups = System.Text.RegularExpressions.Regex.Matches(page, @"<optgroup label=""[^""]+"" data-n=""(\d+)""");
+        Assert.True(options.Count > 1);
+        Assert.Equal(options.Select(m => m.Groups[2].Value), groups.Select(m => m.Groups[1].Value));
+        Assert.Contains(@"value=""PowerBI|", page);
+        var css = await Get("/site.css");
+        Assert.True(options.Count <= 30, "The style sheet ties up to 30 services to their kinds.");
+        foreach (System.Text.RegularExpressions.Match m in options)
+            Assert.Contains($@"option[data-n=""{m.Groups[2].Value}""]:checked) select[name=""Kind""] optgroup:not([data-n=""{m.Groups[2].Value}""])", css);
+    }
+
+    [Fact]
+    public async Task From_and_To_can_be_typed_into_under_any_time_range()
+    {
+        var css = await Get("/site.css");
+        Assert.DoesNotContain("pointer-events: none", css);
+        Assert.Contains("Time range becomes \"Custom\"", System.Net.WebUtility.HtmlDecode(await Get("/")));
+    }
+
+    [Fact]
+    public async Task Refine_by_anything_in_the_record_is_folded_until_a_row_is_used()
+    {
+        var folded = await Get("/?run=1&Range=7d&Source=SharePoint");
+        Assert.Matches(@"<details class=""band refineband"">\s*<summary>Refine by anything in the record</summary>", folded);
+        var open = await Get("/?run=1&Range=7d&Source=SharePoint&F%5B0%5D.Field=UserType&F%5B0%5D.Op=is&F%5B0%5D.Value=0");
+        Assert.Matches(@"<details class=""band refineband"" open=""open"">", open);
+    }
+
+    [Theory]
     [InlineData(null, 0)]
     [InlineData("", 0)]
     [InlineData("0", 0)]
