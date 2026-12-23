@@ -554,3 +554,4 @@ Assert-That ($ok -and (Get-SourceFilterText $src) -eq 'Services=SharePoint') 'th
 Write-Host ''
 if ($script:Failures.Count -gt 0) { Write-Host "$($script:Failures.Count) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'All passed.' -ForegroundColor Green
+exit 0   # said outright: a check above ends a child with 1 on purpose, and CI would take that for this script's result
