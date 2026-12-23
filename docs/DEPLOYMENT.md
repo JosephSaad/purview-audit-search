@@ -201,7 +201,10 @@ install it), copies the site, writes `appsettings.Production.json`, creates the 
 Windows authentication on and anonymous off. `-WhatIf` checks the inputs and changes nothing.
 
 `-BootstrapAdmins` are accounts as `DOMAIN\name`, not groups. They hold Admin whatever the database says. Name one
-or two, sign in, and grant everyone else, people or AD groups, in **Admin > Access**.
+or two, sign in, and grant everyone else, people, AD groups or all users under a leader, in **Admin > Access**.
+A grant to all users under someone needs the Manager field filled in in Active Directory, and each web server able to reach
+a domain controller of the people's domain on LDAP (TCP 389). Where people are in another forest, its trust must let
+the site's account read them.
 
 For single sign-on without a prompt, register the host name on the site's account once, as a domain
 administrator. The installer prints the command:

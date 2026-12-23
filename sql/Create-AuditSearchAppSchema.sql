@@ -3,7 +3,7 @@
     ------------------------------------------------------------------------
     Idempotent. Run after Create-AuditSearchSchema.sql.
 
-      app.RoleGrant               who holds Searcher or Admin: a Windows account or group, by SID
+      app.RoleGrant               who holds Searcher or Admin (a Windows account or group), or Researcher (a person and everyone who reports to them), by SID
       app.AccessLog               every search, record opened, export, refusal and admin change
       app.usp_SearchAuditRecords  the one search: the results page and the CSV export both call it
       app.usp_GetAuditRecord      one record, with its raw JSON
@@ -35,12 +35,28 @@ IF OBJECT_ID(N'app.RoleGrant', N'U') IS NULL
         GrantId       INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_RoleGrant PRIMARY KEY,
         PrincipalSid  VARCHAR(184)    NOT NULL,   -- S-1-5-21-...
         PrincipalName NVARCHAR(256)   NOT NULL,   -- DOMAIN\name as it was when granted: a label, not the key
-        PrincipalType VARCHAR(8)      NOT NULL CONSTRAINT CK_RoleGrant_Type CHECK (PrincipalType IN ('User', 'Group')),
-        Role          VARCHAR(16)     NOT NULL CONSTRAINT CK_RoleGrant_Role CHECK (Role IN ('Searcher', 'Admin')),
+        PrincipalType VARCHAR(8)      NOT NULL CONSTRAINT CK_RoleGrant_Type CHECK (PrincipalType IN ('User', 'Group', 'Org')),   -- Org, shown as "All users under": the person named and everyone who reports to them, directly or not
+        Role          VARCHAR(16)     NOT NULL CONSTRAINT CK_RoleGrant_Role CHECK (Role IN ('Searcher', 'Admin', 'Researcher')),
         GrantedBy     NVARCHAR(256)   NOT NULL,
         GrantedUtc    DATETIME2(0)    NOT NULL CONSTRAINT DF_RoleGrant_Utc DEFAULT (SYSUTCDATETIME()),
-        CONSTRAINT UX_RoleGrant UNIQUE (PrincipalSid, Role)
+        CONSTRAINT UX_RoleGrant UNIQUE (PrincipalSid, Role, PrincipalType),
+        CONSTRAINT CK_RoleGrant_Org CHECK ((PrincipalType = 'Org' AND Role = 'Researcher') OR (PrincipalType <> 'Org' AND Role <> 'Researcher'))   -- all users under someone are Researchers, and nobody else is
     );
+GO
+/* A table made before grants to an organization: it takes them now. Every grant it holds is kept. */
+IF OBJECT_ID(N'app.CK_RoleGrant_Org', N'C') IS NULL
+BEGIN
+    SET XACT_ABORT ON;
+    BEGIN TRANSACTION;
+    ALTER TABLE app.RoleGrant DROP CONSTRAINT CK_RoleGrant_Type;
+    ALTER TABLE app.RoleGrant ADD CONSTRAINT CK_RoleGrant_Type CHECK (PrincipalType IN ('User', 'Group', 'Org'));
+    ALTER TABLE app.RoleGrant DROP CONSTRAINT UX_RoleGrant;
+    ALTER TABLE app.RoleGrant ADD CONSTRAINT UX_RoleGrant UNIQUE (PrincipalSid, Role, PrincipalType);   -- a leader may hold a role alone, and through their organization
+    ALTER TABLE app.RoleGrant DROP CONSTRAINT CK_RoleGrant_Role;
+    ALTER TABLE app.RoleGrant ADD CONSTRAINT CK_RoleGrant_Role CHECK (Role IN ('Searcher', 'Admin', 'Researcher'));
+    ALTER TABLE app.RoleGrant ADD CONSTRAINT CK_RoleGrant_Org CHECK ((PrincipalType = 'Org' AND Role = 'Researcher') OR (PrincipalType <> 'Org' AND Role <> 'Researcher'));
+    COMMIT TRANSACTION;
+END;
 GO
 
 IF OBJECT_ID(N'app.AccessLog', N'U') IS NULL

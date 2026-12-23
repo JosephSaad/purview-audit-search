@@ -20,4 +20,8 @@
     <ProjectReference Include="..\AuditSearch\AuditSearch.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="AuditSearch.Tests" />
+  </ItemGroup>
+
 </Project>

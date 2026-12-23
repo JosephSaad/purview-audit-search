@@ -159,11 +159,12 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
     public Task<List<GrantRow>> GrantsAsync() =>
         db.QueryAsync<GrantRow>("SELECT GrantId, PrincipalSid, PrincipalName, PrincipalType, Role, GrantedBy, GrantedUtc FROM app.RoleGrant ORDER BY Role, PrincipalName");
 
-    /// <summary>Adds the grant unless that SID holds the role already. Returns whether a row was added.</summary>
+    /// <summary>Adds the grant unless that SID holds the role already; a leader's own grant and one to their organization are two things. Returns whether a row was added.</summary>
     public async Task<bool> AddGrantAsync(string sid, string name, string type, string role, string by) => await db.ExecuteAsync("""
         INSERT INTO app.RoleGrant (PrincipalSid, PrincipalName, PrincipalType, Role, GrantedBy)
         SELECT @sid, @name, @type, @role, @by
-        WHERE NOT EXISTS (SELECT 1 FROM app.RoleGrant WITH (UPDLOCK, HOLDLOCK) WHERE PrincipalSid = @sid AND Role = @role)
+        WHERE NOT EXISTS (SELECT 1 FROM app.RoleGrant WITH (UPDLOCK, HOLDLOCK) WHERE PrincipalSid = @sid AND Role = @role
+                          AND (PrincipalType = @type OR (PrincipalType <> 'Org' AND @type <> 'Org')))
         """, new { sid, name, type, role, by }) > 0;
 
     public Task<GrantRow?> GrantAsync(int id) => Single<GrantRow>("SELECT GrantId, PrincipalSid, PrincipalName, PrincipalType, Role, GrantedBy, GrantedUtc FROM app.RoleGrant WHERE GrantId = @id", new { id });

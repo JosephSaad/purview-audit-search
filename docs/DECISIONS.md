@@ -75,7 +75,7 @@ Each of these was chosen to keep the build moving. Say so if one is wrong; each 
 | An audit search is sized to hold 1 million records. The day's searches are what a big first load waits for, so a search carries as much as Microsoft's documented limit of a million a search allows; at half of that, the same records took twice the searches. The price: a search that turns out larger than planned is over the limit more often, and is then searched again as two halves, which costs three searches for its hours. Set `RecordsPerSearch` lower (500,000 is what it was) where the log shows many searches "split". | `RecordsPerSearch` |
 | A download is judged by what the source's record counts usually come to. Microsoft's count for a search is approximate, and for some sources runs high by a steady share (SharePoint on one tenant: downloads came to about 70% of it, search after search). A download under 85% of the source's usual share is searched again as two halves; the share is learned from the searches kept, starts from one search downloaded alone, and is never believed under 40%. The price: a source that truly lost the same share of every download would be taken as one whose count runs high. | `ReportedCountRatio.<source>` |
 | A search first looks for its matches through the columnstore index, and reads the record table backward only when it has found them to be many. Reading backward from the newest record is instant when matches are everywhere and reads the whole table when they are few or none, and nothing says beforehand which it is: a search for one site that matched nothing took 23 s on 30 million records and timed out on more. The look costs a busy search a few tenths of a second. | `@Probe`, `@SortMax` of `app.usp_SearchAuditRecords` |
-| The search form's From and To cannot be clicked into unless "Custom" is chosen, by style sheet alone (the site still sends no script). Dates typed there by keyboard all the same are used as typed. | `site.css` |
+| The search form's From and To can be typed into under any time range. Dates changed there are the ones searched, and the search shows "Custom" (decided in 1.1.16; before, a style sheet kept them out of reach unless "Custom" was chosen). | `SearchCriteria.Normalized` |
 | The access log is kept 365 days, and never less than 30. | `AccessLogRetentionDays` |
 | A separate app registration from the Copilot app's, with only `AuditLogsQuery.Read.All`. No script creates it; DEPLOYMENT.md has the steps. | docs |
 | Admin includes everything a Searcher does. An administrator's searches are logged like anyone's. | `AccessRules` |
@@ -106,3 +106,21 @@ DEPLOYMENT.md, and each can be corrected in `audit.Source` without a code change
 4. **A heavy search is offered to the background, not sent there.** Opening a page starts no work: the person presses the button.
 5. **The site index is keyed on the first 400 characters of the site** (`LocationKey`, a computed column): an index key holds 1,700 bytes and a Location may be 1,000 characters.
 6. **`production.settings.psd1` holds no secret** and is not in source control; it is read as data (`Import-PowerShellDataFile`), never run.
+
+## Asked and answered in 1.1.16 (2026-12-23)
+
+| # | Asked for | What it changes |
+|---|---|---|
+| 1 | **An export of up to 1,000,000 records, and 25,000 with the raw JSON.** | `MaxExportRows` ships at 1,000,000 (it was 50,000; 1,000,000 was already its ceiling). The raw JSON export has a setting of its own, `MaxExportRawRows`: 25,000, which is also its ceiling, and never more than `MaxExportRows`. A value out of range is brought into range. |
+| 2 | **Time range becomes "Custom" when From and To are set.** | From and To can be typed into under any time range; dates changed there are searched, and the search shows "Custom". With no script the list cannot change while the person types: it shows "Custom" once the search has run. |
+| 3 | **Kind of activity lists only the kinds of the service chosen.** | The page sends every service's kinds; the style sheet shows only the chosen service's, as it is chosen. A kind of another service sent all the same is dropped, as before. |
+| 4 | **"Refine by anything in the record" can be folded away**, like "By Purview's own terms". | It is folded until a refine row is used. |
+| 5 | **Access for everyone who reports to a leader, directly or through others.** | A third kind of grant, **All users under**, beside Person and Group (`Org` in `app.RoleGrant`), with one role of its own, **Researcher**: the person named and everyone who reports to them may do what a Searcher does. It never gives Admin. Person and Group keep the roles Searcher and Admin, and someone who holds one of those can be a Researcher too. |
+
+Assumed in building number 5, not asked:
+
+- **The reporting line is Active Directory's Manager field.** The site signs people in by their Windows SID, and the directory gives the SID of each manager, so nothing has to be matched by name or mail address. Microsoft Entra ID would have needed a second permission with admin consent (`User.Read.All`) and a secret or certificate on the web servers. If managers are kept only in Entra ID or an HR system, this does not see them.
+- **The line is walked upwards from the person at sign-in**, a few reads each, and remembered 10 minutes. The alternative, a stored list of everyone under each leader, would be out of date between runs.
+- **The leader is included**, and disabled accounts are not counted.
+- **When the directory does not answer, a grant to an organization lets nobody new in.** People with a grant of their own are not affected.
+- **A person let in this way sees every record**, as every Searcher does. Limiting a person to their own organization's records was not asked for and is not built.

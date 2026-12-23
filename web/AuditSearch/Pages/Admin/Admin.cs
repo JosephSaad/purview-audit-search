@@ -176,10 +176,19 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
     }
 }
 
-public sealed class AccessModel(AdminData admin, Microsoft.Extensions.Options.IOptions<AppOptions> options) : AdminPage
+public sealed class AccessModel(AdminData admin, OrgDirectory organization, Microsoft.Extensions.Options.IOptions<AppOptions> options) : AdminPage
 {
     public List<GrantRow> Grants { get; private set; } = [];
     public string[] Bootstrap => options.Value.BootstrapAdmins;
+
+    /// <summary>What was typed to find a leader, the people it matched, and the domain they are in.</summary>
+    public string Typed { get; private set; } = "";
+    public List<DirectoryPerson>? Found { get; private set; }
+    public string LeaderDomain { get; private set; } = "";
+    /// <summary>The leader chosen, and how many people a grant would reach: shown before anything is granted.</summary>
+    public DirectoryPerson? Leader { get; private set; }
+    public OrganizationSize? Size { get; private set; }
+    public string? LeaderProblem { get; private set; }
 
     public async Task OnGetAsync()
     {
@@ -189,7 +198,9 @@ public sealed class AccessModel(AdminData admin, Microsoft.Extensions.Options.IO
 
     public async Task<IActionResult> OnPostGrantAsync(string account, string role, string type)
     {
-        if (!Roles.All.Contains(role) || type is not ("User" or "Group")) { Problem = "Choose a role and whether the account is a person or a group."; return RedirectToPage(); }
+        /* All users under someone: one role, whatever the form's Role list said. Who it reaches is shown first. */
+        if (type == GrantTypes.Org) return await FindLeaderAsync(account);
+        if (!Roles.Direct.Contains(role) || type is not (GrantTypes.User or GrantTypes.Group)) { Problem = "Choose a role and what kind of account it is."; return RedirectToPage(); }
         if (string.IsNullOrWhiteSpace(account) || account.Length > 256) { Problem = "Give the account as DOMAIN\\name, or its SID."; return RedirectToPage(); }
         if (AdminData.Resolve(account) is not { } who)
         {
@@ -202,12 +213,70 @@ public sealed class AccessModel(AdminData admin, Microsoft.Extensions.Options.IO
         return RedirectToPage();
     }
 
+    /// <summary>Finds the person whose organization is to be granted. One match is shown with the size of their organization, several to choose from. Grants nothing.</summary>
+    async Task<IActionResult> FindLeaderAsync(string? leader)
+    {
+        Grants = await admin.GrantsAsync();
+        Typed = (leader ?? "").Trim();
+        if (Typed.Length is < 2 or > 100) { LeaderProblem = "Type at least two letters of the person's name, or their account."; return Page(); }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Access", $"looked for the person to grant all users under: {Typed}");
+        try
+        {
+            (LeaderDomain, Found) = await organization.FindAsync(Typed, Viewer.Name);
+            if (Found is [var only]) { Found = null; Leader = only; Size = await organization.SizeAsync(LeaderDomain, only); }
+        }
+        catch (DirectoryUnavailableException ex) { LeaderProblem = ex.Message; }
+        return Page();
+    }
+
+    /// <summary>Shows the leader and the size of their organization. Grants nothing.</summary>
+    public async Task<IActionResult> OnPostLeaderAsync(string? domain, string? sid)
+    {
+        Grants = await admin.GrantsAsync();
+        LeaderDomain = (domain ?? "").Trim();
+        try
+        {
+            Leader = await organization.PersonAsync(LeaderDomain, sid ?? "");
+            if (Leader is null) LeaderProblem = "That person is no longer in the directory. Find them again.";
+            else Size = await organization.SizeAsync(LeaderDomain, Leader);
+        }
+        catch (DirectoryUnavailableException ex) { LeaderProblem = ex.Message; }
+        return Page();
+    }
+
+    /// <summary>The leader is read from the directory again: only the SID and the domain come from the form. The role is always Researcher.</summary>
+    public async Task<IActionResult> OnPostGrantLeaderAsync(string? domain, string? sid)
+    {
+        domain = (domain ?? "").Trim();
+        DirectoryPerson? who;
+        try { who = await organization.PersonAsync(domain, sid ?? ""); }
+        catch (DirectoryUnavailableException ex) { Problem = ex.Message; return RedirectToPage(); }
+        if (who is not { Sid.Length: > 0 }) { Problem = "That person is no longer in the directory. Find them again."; return RedirectToPage(); }
+        var name = $"{who.Name} ({(domain.Length > 0 ? domain + "\\" : "")}{who.Account})";
+        if (name.Length > 256) name = name[..256];
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Access", $"grant {Roles.Researcher} to {name} ({who.Sid}) and everyone who reports to them, directly or not");
+        try
+        {
+            Message = await admin.AddGrantAsync(who.Sid, name, GrantTypes.Org, Roles.Researcher, Viewer.Name)
+                ? $"{name} and everyone who reports to them, directly or not, now hold {Roles.Researcher}. It works at their next click."
+                : $"{name} and everyone who reports to them hold {Roles.Researcher} already.";
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 547 or 2627)
+        {
+            /* The table's own rules refused the row: it was made before organizations could be granted. */
+            Problem = "Nothing was granted: the database does not take a grant to an organization yet. Run Install-AuditSearch.ps1 again, then grant it here.";
+        }
+        return RedirectToPage();
+    }
+
     public async Task<IActionResult> OnPostRevokeAsync(int id)
     {
         if (await admin.GrantAsync(id) is not { } g) { Problem = "That grant is no longer there."; return RedirectToPage(); }
-        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Access", $"revoke {g.Role} from {g.PrincipalName} ({g.PrincipalSid})");
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Access", $"revoke {g.Role} from {g.PrincipalName} ({g.PrincipalSid}{(g.PrincipalType == GrantTypes.Org ? ", and everyone who reports to them" : "")})");
         await admin.DeleteGrantAsync(id);
-        Message = $"{g.PrincipalName} no longer holds {g.Role}. It stops working at their next click.";
+        Message = g.PrincipalType == GrantTypes.Org
+            ? $"{g.PrincipalName} and everyone who reports to them no longer hold {g.Role}. Anyone among them with no other grant is stopped at their next click."
+            : $"{g.PrincipalName} no longer holds {g.Role}. It stops working at their next click.";
         return RedirectToPage();
     }
 }

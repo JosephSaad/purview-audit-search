@@ -190,7 +190,7 @@ sealed class PreviewData
         Records.SelectMany(r => Plain.Flatten(r.AuditData).Select(v => (r.SourceKey, v.Path))).Distinct().OrderBy(x => x.SourceKey).ThenBy(x => x.Path).ToList();
 }
 
-/// <summary>Answers the site's queries from the sample data, matched by what each query reads. Nothing is written but saved searches.</summary>
+/// <summary>Answers the site's queries from the sample data, matched by what each query reads. Nothing is written but saved searches and grants, in memory.</summary>
 sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(options)
 {
     static Task<List<T>> L<T>(System.Collections.IEnumerable items) => Task.FromResult(items.Cast<T>().ToList());
@@ -200,18 +200,20 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
     static readonly DateTime Started = DateTime.UtcNow;
     static readonly DateTime Today = Started.Date;
 
+    public List<GrantRow> Grants { get; } =
+    [
+        new(1, PreviewAuth.Sid, PreviewAuth.Name, "User", "Admin", "Install-AuditSearch.ps1", Today.AddDays(-20)),
+        new(2, "S-1-5-21-1-2-3-2101", @"CONTOSO\Compliance Investigators", "Group", "Searcher", PreviewAuth.Name, Today.AddDays(-19)),
+        new(3, "S-1-5-21-1-2-3-1002", @"CONTOSO\blake", "User", "Searcher", PreviewAuth.Name, Today.AddDays(-3)),
+    ];
+
     public override Task<List<T>> QueryAsync<T>(string sql, object? args = null, int timeout = 60)
     {
         var now = DateTime.UtcNow;
         /* The role check reads (SID, role) pairs; the Access page reads whole grants. */
-        if (sql.StartsWith("SELECT PrincipalSid, Role FROM app.RoleGrant")) return L<T>(new[] { (PreviewAuth.Sid, "Admin") });
+        if (sql.StartsWith("SELECT PrincipalSid, Role, PrincipalType FROM app.RoleGrant")) return L<T>(Grants.Select(g => (g.PrincipalSid, g.Role, g.PrincipalType)));
         if (sql.Contains("FROM app.RoleGrant"))
-            return L<T>(new[]
-            {
-                new GrantRow(1, PreviewAuth.Sid, PreviewAuth.Name, "User", "Admin", "Install-AuditSearch.ps1", Today.AddDays(-20)),
-                new GrantRow(2, "S-1-5-21-1-2-3-2101", @"CONTOSO\Compliance Investigators", "Group", "Searcher", PreviewAuth.Name, Today.AddDays(-19)),
-                new GrantRow(3, "S-1-5-21-1-2-3-1002", @"CONTOSO\blake", "User", "Searcher", PreviewAuth.Name, Today.AddDays(-3)),
-            });
+            return L<T>(Grants.Where(g => !sql.Contains("WHERE GrantId = @id") || Args(args).GetValueOrDefault("id") == g.GrantId.ToString()));
         if (sql.Contains("FROM audit.Source AS s"))
             return L<T>(PreviewData.Sources.Select((src, i) =>
             {
@@ -302,6 +304,13 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
             _log.Add(new LogRow(_log.Count + 1, DateTime.UtcNow, a.GetValueOrDefault("name") ?? "", a.GetValueOrDefault("action") ?? "", a.GetValueOrDefault("path") ?? "",
                 a.GetValueOrDefault("detail"), int.TryParse(a.GetValueOrDefault("records"), out var n) ? n : null, a.GetValueOrDefault("ip")));
         }
+        if (sql.Contains("INSERT INTO app.RoleGrant"))
+        {
+            var a = Args(args);
+            if (Grants.Any(g => g.PrincipalSid == a["sid"] && g.Role == a["role"] && g.PrincipalType == a["type"])) return Task.FromResult(0);
+            Grants.Add(new GrantRow(Grants.Max(g => g.GrantId) + 1, a["sid"]!, a["name"]!, a["type"]!, a["role"]!, a["by"]!, DateTime.UtcNow));
+        }
+        if (sql.Contains("DELETE FROM app.RoleGrant")) Grants.RemoveAll(g => g.GrantId.ToString() == Args(args).GetValueOrDefault("id"));
         if (sql.Contains("MERGE app.SavedSearch") && args is not null)
         {
             var a = JsonSerializer.Deserialize<Dictionary<string, string>>(JsonSerializer.Serialize(args))!;

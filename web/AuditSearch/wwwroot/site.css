@@ -27,10 +27,39 @@ footer { padding: 12px 24px; color: var(--muted); border-top: 1px solid var(--li
 h1 { font-size: 22px; margin: 0 0 6px; font-weight: 600; }
 h2 { font-size: 16px; margin: 28px 0 8px; font-weight: 600; }
 .lede { color: var(--muted); margin: 0 0 16px; max-width: 90ch; }
-/* From and To are set only under "Custom": with a quick range chosen they show its dates and cannot be clicked into.
-   No script: the list's own state greys them (the site's content security policy allows no script). */
-.when:has(select[name="Range"] option[value="custom"]:not(:checked)) .date { color: var(--muted); }
-.when:has(select[name="Range"] option[value="custom"]:not(:checked)) .date input { pointer-events: none; opacity: .55; background: var(--line); }
+/* Kind of activity lists only the kinds of the service chosen, as it is chosen. No script: the page sends every
+   service's kinds, each service's option and its group of kinds share a number (data-n), and the chosen option hides
+   the other groups. Past 30 services every group stays shown. "Every service" shows them all. */
+.filters:has(select[name="Source"] option[data-n="1"]:checked) select[name="Kind"] optgroup:not([data-n="1"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="2"]:checked) select[name="Kind"] optgroup:not([data-n="2"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="3"]:checked) select[name="Kind"] optgroup:not([data-n="3"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="4"]:checked) select[name="Kind"] optgroup:not([data-n="4"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="5"]:checked) select[name="Kind"] optgroup:not([data-n="5"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="6"]:checked) select[name="Kind"] optgroup:not([data-n="6"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="7"]:checked) select[name="Kind"] optgroup:not([data-n="7"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="8"]:checked) select[name="Kind"] optgroup:not([data-n="8"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="9"]:checked) select[name="Kind"] optgroup:not([data-n="9"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="10"]:checked) select[name="Kind"] optgroup:not([data-n="10"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="11"]:checked) select[name="Kind"] optgroup:not([data-n="11"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="12"]:checked) select[name="Kind"] optgroup:not([data-n="12"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="13"]:checked) select[name="Kind"] optgroup:not([data-n="13"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="14"]:checked) select[name="Kind"] optgroup:not([data-n="14"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="15"]:checked) select[name="Kind"] optgroup:not([data-n="15"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="16"]:checked) select[name="Kind"] optgroup:not([data-n="16"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="17"]:checked) select[name="Kind"] optgroup:not([data-n="17"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="18"]:checked) select[name="Kind"] optgroup:not([data-n="18"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="19"]:checked) select[name="Kind"] optgroup:not([data-n="19"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="20"]:checked) select[name="Kind"] optgroup:not([data-n="20"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="21"]:checked) select[name="Kind"] optgroup:not([data-n="21"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="22"]:checked) select[name="Kind"] optgroup:not([data-n="22"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="23"]:checked) select[name="Kind"] optgroup:not([data-n="23"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="24"]:checked) select[name="Kind"] optgroup:not([data-n="24"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="25"]:checked) select[name="Kind"] optgroup:not([data-n="25"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="26"]:checked) select[name="Kind"] optgroup:not([data-n="26"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="27"]:checked) select[name="Kind"] optgroup:not([data-n="27"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="28"]:checked) select[name="Kind"] optgroup:not([data-n="28"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="29"]:checked) select[name="Kind"] optgroup:not([data-n="29"]) { display: none; }
+.filters:has(select[name="Source"] option[data-n="30"]:checked) select[name="Kind"] optgroup:not([data-n="30"]) { display: none; }
 .held { margin: -8px 0 16px; font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; }
 .muted { color: var(--muted); font-weight: 400; font-size: 14px; }
 .hint { color: var(--muted); font-size: 12.5px; max-width: 110ch; }
@@ -125,3 +154,10 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); tex
 .catalog-edit button { grid-row: 1 / 3; grid-column: 3; align-self: center; }
 .logpair { display: inline-block; margin: 0 12px 2px 0; }
 .logpair b { font-weight: 600; color: var(--muted); margin-right: 4px; }
+
+/* Admin > Access: all users under someone hold one role, so the Role list gives way to its name. A browser without
+   :has() keeps the list; the site gives Researcher all the same. */
+.grantform .onerole { display: none; }
+.grantform output { font-size: 14px; color: var(--ink); min-height: 32px; padding: 6px 0; }
+.grantform:has(select[name="type"] option[value="Org"]:checked) .onerole { display: flex; }
+.grantform:has(select[name="type"] option[value="Org"]:checked) .rolelist { display: none; }

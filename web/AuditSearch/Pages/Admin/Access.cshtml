@@ -5,7 +5,7 @@
 }
 <h1>Access</h1>
 <partial name="_Messages" />
-<p class="lede">Who may use this site. A grant is to a Windows account or group and is stored against its SID, so a renamed account keeps it. Changes work at the person's next click.</p>
+<p class="lede">Who may use this site. A grant is to a Windows account or group and is stored against a SID, so a renamed account keeps it. Changes work at the person's next click.</p>
 
 <dl class="fields">
     @foreach (var r in Roles.All)
@@ -28,7 +28,7 @@ else
         @foreach (var g in Model.Grants)
         {
             <tr>
-                <td>@g.PrincipalName</td><td>@(g.PrincipalType == "Group" ? "Group" : "Person")</td><td>@g.Role</td><td class="mono">@g.PrincipalSid</td>
+                <td>@g.PrincipalName</td><td>@GrantTypes.Describe(g.PrincipalType)</td><td>@g.Role</td><td class="mono">@g.PrincipalSid</td>
                 <td class="nowrap">@Model.Zone.Show(g.GrantedUtc) by @g.GrantedBy</td>
                 <td>
                     <form method="post" asp-page-handler="Revoke">
@@ -44,20 +44,73 @@ else
 }
 
 <h2>Add a grant</h2>
-<form method="post" asp-page-handler="Grant" class="filters">
+<dl class="fields">
+    <dt>Person</dt><dd>Only the person you name.</dd>
+    <dt>Group</dt><dd>Everyone in the Windows group you name.</dd>
+    <dt>All users under</dt><dd>The person you name and everyone who reports to them, directly or through others, as Researchers. Give their name or account. You see how many people that is before anything is granted. It follows the Manager field in Active Directory, within about 10 minutes of a change.</dd>
+</dl>
+<form method="post" asp-page-handler="Grant" class="filters grantform">
     <div class="row">
-        <label>Account <input name="account" placeholder="CONTOSO\ann or CONTOSO\Audit Reviewers" maxlength="256" required /></label>
+        <label>Account <input name="account" value="@Model.Typed" placeholder="CONTOSO\ann or CONTOSO\Audit Reviewers" maxlength="256" required /></label>
         <label>Kind
-            <select name="type"><option value="User">Person</option><option value="Group">Group</option></select>
+            <select name="type"><option value="User">Person</option><option value="Group">Group</option><option value="@GrantTypes.Org" selected="@(Model.Typed.Length > 0)">All users under</option></select>
         </label>
-        <label>Role
+        <label class="onerole">Role <output>@Roles.Researcher</output></label>
+        <label class="rolelist">Role
             <select name="role">
-                @foreach (var r in Roles.All) { <option>@r</option> }
+                @foreach (var r in Roles.Direct) { <option>@r</option> }
             </select>
         </label>
         <span class="actions"><button type="submit">Grant</button></span>
     </div>
 </form>
+
+@if (Model.LeaderProblem is { } problem) { <p class="error" role="alert">@problem</p> }
+@if (Model.Found is { Count: 0 })
+{
+    <p class="empty">Nobody enabled in @Model.LeaderDomain matches "@Model.Typed".</p>
+}
+else if (Model.Found is { } found)
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Name</th><th scope="col">Account</th><th scope="col">Title</th><th scope="col">Department</th><th scope="col"><span class="sr">Choose</span></th></tr></thead>
+        <tbody>
+        @foreach (var p in found)
+        {
+            <tr>
+                <td>@p.Name</td><td>@p.Account</td><td>@p.Title</td><td>@p.Department</td>
+                <td>
+                    <form method="post" asp-page-handler="Leader">
+                        <input type="hidden" name="domain" value="@Model.LeaderDomain" />
+                        <input type="hidden" name="sid" value="@p.Sid" />
+                        <button type="submit" class="quiet">Choose</button>
+                    </form>
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+    @if (found.Count >= OrgDirectory.MaxMatches) { <p class="hint">Only the first @OrgDirectory.MaxMatches are listed. Type more of the name.</p> }
+}
+@if (Model.Leader is { } leader && Model.Size is { } size)
+{
+    <p class="notice" role="status">
+        <strong>@leader.Name</strong> (@leader.Account@(leader.Title is null ? "" : $", {leader.Title}")):
+        @size.Direct.ToString("N0") report directly and @(size.Complete ? "" : "at least ")@size.Total.ToString("N0") in all, counting enabled accounts in @Model.LeaderDomain.
+        Each of them, and @leader.Name, will be able to search every record this site holds, not only their own organization's.
+    </p>
+    @if (size.Total == 0)
+    {
+        <p class="error" role="alert">Nobody in the directory names this person as their manager. A grant would reach only them, until the Manager field is filled in.</p>
+    }
+    <form method="post" asp-page-handler="GrantLeader">
+        <input type="hidden" name="domain" value="@Model.LeaderDomain" />
+        <input type="hidden" name="sid" value="@leader.Sid" />
+        <button type="submit">Grant Researcher to all of them</button>
+    </form>
+}
 
 <h2>Administrators in the configuration file</h2>
 @if (Model.Bootstrap.Length == 0)

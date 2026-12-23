@@ -20,25 +20,27 @@ for most services and up to 24 hours for some.
 
 | Page | Who | What |
 |---|---|---|
-| Search | Searcher, Admin | When, What happened (service, kind of activity, the activities to tick), Who and where, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by kind, activity, person and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
-| My exports | Searcher, Admin | The viewer's own background exports: waiting, running, ready to download (kept 24 hours), or why one did not finish. Download, cancel or delete. |
-| Record | Searcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
+| Search | Searcher, Researcher, Admin | When, What happened (service, kind of activity, the activities to tick), Who and where, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by kind, activity, person and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
+| My exports | Searcher, Researcher, Admin | The viewer's own background exports: waiting, running, ready to download (kept 24 hours), or why one did not finish. Download, cancel or delete. |
+| Record | Searcher, Researcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
 | Admin > Activities and labels | Admin | What each activity is called, its kind and its sentence; the refine rows each kind offers; the label of each value and coded value. Lists operations held but not named. Changes are kept when the installer runs again |
 | Admin > Health | Admin | Each source's last load and position, rows per source, what was left out and why, the last runs and purges; while a load runs, how far its searches and download have reached |
 | Admin > Sources | Admin | Turn a source on or off; exclusion rules; retention; how far back a first load starts; the reporting time zone |
 | Admin > Fields | Admin | Every value found in each source's JSON at any depth, by table: its path, its column, and when it was first seen |
-| Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group |
+| Admin > Access | Admin | Grant or revoke Searcher and Admin, for an account or an AD group; or Researcher to all users under a person |
 | Admin > Log | Admin | Who searched for what (how many it found, which page they saw), opened which record, exported how many rows, and who was refused |
 
 Every search, record opened and export is logged before the result is served. The log holds what was asked for
 and how many records it found and showed, not the records themselves. When the log cannot be written the site answers 503 and shows nothing.
 
-A CSV export holds at most 50,000 rows (10,000 with the raw JSON) and says so in its last line when it stops there.
-To allow more, set `MaxExportRows` in the site's `appsettings.Production.json` (up to 1,000,000) and recycle the app
-pool; the raw JSON export stays at 10,000. The rows are written to a temporary file in the app pool's temp folder as
-they arrive, the export is logged, and the file is sent and then deleted, so a large export needs free disk space there
-(a million rows is a few hundred MB), not memory. An export may run five times `SearchTimeoutSeconds` (300 seconds by
-default); raise that for exports that time out.
+A CSV export holds at most 1,000,000 rows (25,000 with the raw JSON) and says so in its last line when it stops there.
+The limits are `MaxExportRows` (1 to 1,000,000) and `MaxExportRawRows` (1 to 25,000, and never more than
+`MaxExportRows`) in the site's `appsettings.Production.json`; recycle the app pool after a change. A value out of range
+is brought to the nearest allowed. The rows are written to a temporary file in the app pool's temp folder as they
+arrive, the export is logged, and the file is sent and then deleted, so a large export needs free disk space there (a
+million rows is a few hundred MB; 25,000 with the raw JSON up to about 250 MB), not memory. An export may run five
+times `SearchTimeoutSeconds` (300 seconds by default): a big one is better run in the background (below), where the
+limit is an hour.
 
 **Background exports.** "Export in the background" (beside the export links, and offered when a search runs out of
 time) runs the same search and the same CSV on the server, without the page's time limit: up to
@@ -59,6 +61,7 @@ are deleted after 30 days.
 | Stop the site waiting for a merge | The pipeline turns read-committed snapshot on at its start. Admin > Health says when it is off, and the statement that turns it on |
 | Load one source | `./Invoke-AuditSearchLoad.ps1 -SqlServer sql01 -Database PurviewAuditSearch -Source PowerBI -TenantId … -ClientId … -CertificateThumbprint …` |
 | Give someone access | Admin > Access. Grant an AD group where you can: leavers lose access when they leave the group. |
+| Give a person and everyone under them access | Admin > Access > Add a grant, kind **All users under** (its one role is Researcher): give the leader's name or account, choose them if several match, check how many people it reaches, grant. For another domain put it in front (`CONTOSO\Avery Lee`). The leader and everyone who reports to them, directly or through others, may then search **every** record, not only their own organization's. Add as many as needed. An Admin or a Searcher can be a Researcher too. Reporting lines come from the Manager field in Active Directory, read as the site's own account, which needs nothing granted. A change there is followed within about 10 minutes. Whoever can edit that field can bring someone under someone granted |
 | Remove someone's access | Admin > Access > Revoke. It takes effect at their next click. |
 | Change retention | Admin > Sources. Shortening it hides the older records from search at once; the next run deletes them. Lengthening it does not bring back what was deleted: the load carries on from where each source's data ends. |
 | Start a first load less far back | Admin > Sources > First load, or `Install-AuditSearch.ps1 -FirstLoadDays 30`. A source never loaded (including one added later) then starts 30 days back, and its records build up to the retention as the days pass. A source already loaded is not changed. 0 starts at the retention boundary. |
@@ -122,6 +125,10 @@ searching the audit log. The engine backs off and retries; nothing is lost.
 returns records for that filter in the portal.
 
 **Someone sees "You do not have access".** They hold no grant. The refusal is in Admin > Log with their account.
+Someone who should be in through their leader's organization: check that the Manager field in Active Directory
+leads from them to that leader with no gap, for the account they sign in with (a second, administrative account
+often has no manager). Where the log's line says Active Directory did not give everyone above them, the site could
+not reach a domain controller: the reason is in the web server's Application event log.
 
 **The site answers 503.** It could not write its access log, so it showed nothing. Check that SQL Server is up
 and that the site's account is in `AuditSearchWebApp` (run `Install-AuditSearch.ps1 -WebAppAccount` again).

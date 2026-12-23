@@ -81,7 +81,10 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     public const int MaxExportCeiling = 1_000_000;
     public int MaxExport => Math.Clamp(options.Value.MaxExportRows, 1, MaxExportCeiling);
     /// <summary>With the raw JSON a row is several kilobytes: fewer rows in one file.</summary>
-    public int MaxExportRaw => Math.Min(MaxExport, 10000);
+    public const int MaxExportRawCeiling = 25_000;
+    /// <summary>A setting out of range is brought to the nearest value allowed, never refused.</summary>
+    public int MaxExportRaw => RawLimit(options.Value.MaxExportRawRows, MaxExport);
+    public static int RawLimit(int configured, int maxExport) => Math.Min(maxExport, Math.Clamp(configured, 1, MaxExportRawCeiling));
 
     /// <summary>The source's display name.</summary>
     public string SourceName(string? key) => Sources.FirstOrDefault(s => s.SourceKey == key).DisplayName ?? key ?? "";

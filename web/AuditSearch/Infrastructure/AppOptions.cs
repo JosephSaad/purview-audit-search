@@ -16,8 +16,14 @@ public sealed class AppOptions
     /// <summary>How long one search may run before the page says to narrow it.</summary>
     public int SearchTimeoutSeconds { get; set; } = 60;
 
-    /// <summary>The most rows one CSV export holds. The export says so when it stops there.</summary>
-    public int MaxExportRows { get; set; } = 50000;
+    /// <summary>The most rows one CSV export holds (1 to 1,000,000). The export says so when it stops there.</summary>
+    public int MaxExportRows { get; set; } = 1_000_000;
+
+    /// <summary>
+    /// The most rows one CSV export with the raw JSON holds (1 to 25,000, and never more than MaxExportRows). A row
+    /// with its JSON is several kilobytes, so the file is many times larger than the summary's.
+    /// </summary>
+    public int MaxExportRawRows { get; set; } = 25_000;
 
     /// <summary>
     /// A search for text anywhere in the address, or with a refine row, reads every record of its time range. When

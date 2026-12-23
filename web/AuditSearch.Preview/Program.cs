@@ -47,6 +47,7 @@ namespace AuditSearch.Preview
                 var data = PreviewData.Load();
                 services.AddSingleton(data);
                 services.AddSingleton<Db>(sp => new PreviewDb(data, sp.GetRequiredService<IOptions<AppOptions>>()));
+                services.AddSingleton<IDirectorySource, PreviewDirectory>();
                 services.AddScoped<SearchService>(sp => new PreviewSearch(data, sp.GetRequiredService<Db>(), sp.GetRequiredService<IOptions<AppOptions>>()));
                 /* No database for the form keys: kept in memory for the preview's life. */
                 services.AddDataProtection().UseEphemeralDataProtectionProvider();
