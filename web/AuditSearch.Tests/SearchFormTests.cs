@@ -129,6 +129,52 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     }
 
     [Fact]
+    public async Task The_form_uses_Purviews_own_names_in_Purviews_order()
+    {
+        var form = Regex.Match(await Get("/"), @"<div class=""purview"">[\s\S]*?</fieldset>").Value;
+        var at = new[] { ") Start<", "Activities - friendly names", ">Users <", ") End<", "Activities - operation names", "ObjectId (File, folder, or site)", ">Workloads" }
+            .Select(n => form.IndexOf(n, StringComparison.Ordinal)).ToList();
+        Assert.DoesNotContain(-1, at);
+        Assert.Equal(at.Order(), at);
+    }
+
+    static int Found(string page) => int.Parse(Regex.Match(page, @"<strong>(\d+) record").Groups[1].Value);
+
+    [Fact]
+    public async Task Operation_names_are_typed_as_Purview_takes_them_separated_by_commas()
+    {
+        var one = Found(await Get("/?run=1&Range=7d&Operation=FileAccessed"));
+        var other = Found(await Get("/?run=1&Range=7d&Operation=FileDownloaded"));
+        Assert.True(one > 0 && other > 0);
+        var both = await Get("/?run=1&Range=7d&Operation=" + Uri.EscapeDataString("FileAccessed,filedownloaded , "));
+        Assert.Equal(one + other, Found(both));
+        Assert.Contains(@"name=""Operation"" value=""FileAccessed, filedownloaded""", both);      // the box keeps them
+        Assert.Equal(one + other, Found(await Get("/?run=1&Range=7d&Operation=FileAccessed&Ops%5B0%5D=FileDownloaded")));   // typed and ticked: either
+        Assert.True(Found(await Get("/?run=1&Range=7d&Operation=File*")) >= one + other);
+        Assert.Contains("is searched on its own", await Get("/?run=1&Range=7d&Operation=File*,PageViewed"));
+    }
+
+    [Fact]
+    public void Operation_names_reach_the_procedure_whole_or_as_one_start()
+    {
+        var list = new SearchCriteria { Operation = "A, B,a", Ops = ["C"] }.Normalized();
+        Assert.Null(list.OperationStart());
+        Assert.Equal(["C", "A", "B"], list.AllOperations());
+        var start = new SearchCriteria { Operation = "File*" }.Normalized();
+        Assert.Equal("File*", start.OperationStart());
+        Assert.Empty(start.AllOperations());
+        Assert.Null(new SearchCriteria { Operation = " , " }.Normalized().Operation);
+    }
+
+    [Fact]
+    public async Task Two_users_at_once_get_a_reason_not_an_empty_result() =>
+        Assert.Contains("Give one user at a time", await Get("/?run=1&Range=7d&User=ann@contoso.com,drew@contoso.com"));
+
+    [Fact]
+    public void An_ObjectId_matches_any_part_so_a_star_at_its_ends_is_dropped() =>
+        Assert.Equal("finance", new SearchCriteria { ObjectContains = "*finance*" }.Normalized().ObjectContains);
+
+    [Fact]
     public async Task The_top_bar_stays_in_view()
     {
         Assert.Matches(@"\.top \{ position: sticky; top: 0; z-index: 10; \}", await Get("/site.css"));

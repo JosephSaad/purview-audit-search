@@ -20,7 +20,7 @@ for most services and up to 24 hours for some.
 
 | Page | Who | What |
 |---|---|---|
-| Search | Searcher, Researcher, Admin | When, What happened (service, kind of activity, the activities to tick), Who and where, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by kind, activity, person and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
+| Search | Searcher, Researcher, Admin | The boxes of Purview's own audit search, under the same names (date and time range, activities by friendly name or operation name, users, ObjectId, workloads), then more filters and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by activity group, activity, user and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
 | My exports | Searcher, Researcher, Admin | The viewer's own background exports: waiting, running, ready to download (kept 24 hours), or why one did not finish. Download, cancel or delete. |
 | Record | Searcher, Researcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
 | Admin > Activities and labels | Admin | What each activity is called, its kind and its sentence; the refine rows each kind offers; the label of each value and coded value. Lists operations held but not named. Changes are kept when the installer runs again |
@@ -155,10 +155,10 @@ again, 50,000 at a time. At volume this takes hours: it has not been measured.
 cannot read the tables: give a reporting account `SELECT` on the schema `shred`.
 
 **A search times out.** A search may run 60 seconds (`SearchTimeoutSeconds` in the site's settings). A search by
-service, kind of activity, person, item, site or IP address reads the search index once and answers in seconds on
+workload, activity group, activity, user, item, site or IP address reads the search index once and answers in seconds on
 hundreds of millions of records, whether it matches many records, few or none. Text anywhere in the address
-("address contains") and the refine rows have no index to use and read every record the other filters leave: pair
-them with a shorter time range, a person or a site. The page offers to run a search that timed out in the
+("ObjectId") and the refine rows have no index to use and read every record the other filters leave: pair
+them with a shorter time range, a user or a site. The page offers to run a search that timed out in the
 background, where the limit is an hour (`BackgroundExportTimeoutSeconds`).
 
 **A search finds nothing though the activity happened.** Look at "Held now" under the page's title: it gives the

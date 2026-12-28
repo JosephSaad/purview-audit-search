@@ -150,12 +150,12 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     {
         var parts = new List<string>();
         string what;
-        if (Q.Ops.Count > 0) what = Join(Q.Ops.Select(o => "“" + Cat.NameOf(Q.Source, o) + "”"), "or");
+        if (Q.AllOperations() is { Count: > 0 } ops) what = Join(ops.Select(o => "“" + Cat.NameOf(Q.Source, o) + "”"), "or");
         else if (Q.Category == Catalog.OtherCategoryCode) what = "Activity not named in the catalog";
-        else if (Q.Category is not null) what = $"Any activity of the kind “{Q.Category}”";
+        else if (Q.Category is not null) what = $"Any activity in the group “{Q.Category}”";
         else what = "Everything";
-        if (Q.Operation is not null) what += $" (Purview operation {Q.Operation})";
-        var head = what + (Q.Source is null ? " in every service" : $" in {SourceName(Q.Source)}");
+        if (Q.OperationStart() is { } start) what += $" (operation name {start})";
+        var head = what + (Q.Source is null ? " in all workloads" : $" in {SourceName(Q.Source)}");
         var range = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
         head += range.Code is not null ? $", {Plain.LowerFirst(range.Text)}" : $", {Zone.Name} {Q.From:yyyy-MM-dd HH:mm} to {Q.To:yyyy-MM-dd HH:mm}";
         parts.Add(head);
@@ -164,7 +164,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (Q.Location is not null) parts.Add($"in {PlaceSaid(Q.Location)}");
         if (Q.Environment is not null) parts.Add($"in the environment at {Q.Environment}");
         if (Q.ClientIp is not null) parts.Add($"from {Q.ClientIp}");
-        if (Q.ObjectContains is not null) parts.Add($"with “{Q.ObjectContains}” in its address");
+        if (Q.ObjectContains is not null) parts.Add($"with “{Q.ObjectContains}” in its ObjectId");
         if (Q.RecordId is not null) parts.Add($"record {Q.RecordId}");
         if (Q.F.Count > 0) parts.Add("where " + Join(Q.F.Select(Describe), "and"));
         return string.Join(", ", parts) + ".";
@@ -194,14 +194,14 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (Q.Source is not null) Add(SourceName(Q.Source), c => { c.Source = null; c.Kind = null; c.F = []; c.Environment = null; });
         if (Q.Category is not null) Add(Q.Category == Catalog.OtherCategoryCode ? "Not named in the catalog" : Q.Category, c => { c.Kind = null; c.Ops = []; });
         foreach (var o in Q.Ops) Add(Cat.NameOf(Q.Source, o), c => c.Ops.Remove(o));
-        if (Q.Operation is not null) Add($"Operation {Q.Operation}", c => c.Operation = null);
-        if (Q.User is not null) Add($"Person: {Q.User}", c => c.User = null);
+        if (Q.Operation is not null) Add($"Operation names: {Q.Operation}", c => c.Operation = null);
+        if (Q.User is not null) Add($"User: {Q.User}", c => c.User = null);
         if (Q.Item is not null) Add($"Item: {Q.Item}", c => c.Item = null);
         if (Q.Location is not null) Add($"Place: {PlaceSaid(Q.Location)}", c => c.Location = null);
         if (Q.Environment is not null) Add($"Environment: {Q.Environment}", c => c.Environment = null);
         if (Q.ClientIp is not null) Add($"IP: {Q.ClientIp}", c => c.ClientIp = null);
-        if (Q.ObjectContains is not null) Add($"Address contains {Q.ObjectContains}", c => c.ObjectContains = null);
-        if (Q.RecordId is not null) Add($"Record {Q.RecordId}", c => c.RecordId = null);
+        if (Q.ObjectContains is not null) Add($"ObjectId contains {Q.ObjectContains}", c => c.ObjectContains = null);
+        if (Q.RecordId is not null) Add($"Record ID: {Q.RecordId}", c => c.RecordId = null);
         for (var i = 0; i < Q.F.Count; i++)
         {
             var at = i;
@@ -264,15 +264,18 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     (DateTime FromUtc, DateTime ToUtc)? Check()
     {
         if (_badDates) { Error = "Give dates between the years 2000 and 2100."; return null; }
-        if (Q.From >= Q.To) { Error = "The start of the time range must be before its end."; return null; }
+        if (Q.From >= Q.To) { Error = "The Start of the date and time range must be before its End."; return null; }
         /* The activities go to SQL Server as one comma-separated NVARCHAR(4000): a comma inside one would split it,
            and a longer list would be cut short silently, so the answer would not be what the log says was asked. */
-        if (Q.Ops.Any(o => o.Contains(',')) || string.Join(',', Q.Ops).Length > 4000)
+        if (Q.Ops.Any(o => o.Contains(',')) || string.Join(',', Q.AllOperations()).Length > 4000)
         {
-            Error = "Those activities cannot be searched together: choose their kind instead."; return null;
+            Error = "Those activities cannot be searched together: choose their group instead."; return null;
         }
-        if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That service is not one of the services collected."; return null; }
-        if (Q.Ops.Count > SearchCriteria.MaxOperations) { Error = $"Tick at most {SearchCriteria.MaxOperations} activities, or choose their kind instead."; return null; }
+        if (Q.MixesOperationStart()) { Error = "An operation name ending in * is searched on its own: give it alone, or give whole names separated by commas."; return null; }
+        /* Purview's Users box takes several people; this one takes one, and two in it would match nobody without a word. */
+        if (Q.User?.Split(',', ';') is { Length: > 1 } people && people.Count(p => p.Contains('@')) > 1) { Error = "Give one user at a time. For several, search for one, then change the user."; return null; }
+        if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That workload is not one of the workloads collected."; return null; }
+        if (Q.AllOperations().Count > SearchCriteria.MaxOperations) { Error = $"Search for at most {SearchCriteria.MaxOperations} activities at once, or choose their group instead."; return null; }
         if (Q.F.Count > SearchCriteria.MaxFilters) { Error = $"Use at most {SearchCriteria.MaxFilters} refine rows."; return null; }
         if (Q.Environment is not null)
         {
@@ -280,14 +283,14 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             if (Q.Source is null || !named.Contains(Q.Source))
             {
                 Error = named.Count == 0 ? "No record held so far names the address of its environment."
-                    : $"Only {Join(named.Select(SourceName), "and")} records name the address of their environment: choose that service, or clear the environment address.";
+                    : $"Only {Join(named.Select(SourceName), "and")} records name the address of their environment: choose that workload, or clear the environment address.";
                 return null;
             }
             if (Q.F.Count >= SearchCriteria.MaxFilters) { Error = $"With an environment address, use at most {SearchCriteria.MaxFilters - 1} refine rows."; return null; }
         }
         if (Q.F.Count > 0 && Q.Source is null)
         {
-            Error = "To refine by a value of the record, choose a service or a kind of activity first: each service names its values its own way.";
+            Error = "To refine by a value of the record, choose a workload or a group of activities first: each workload names its values its own way.";
             return null;
         }
         foreach (var f in Q.F)
@@ -445,7 +448,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         catch (SearchTimeoutException ex)
         {
             TimedOut = true;
-            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a person, an interaction, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave. Or export it in the background: it runs without this limit, and My exports has the file when it is done.";
+            Error = $"The search ran longer than {ex.Seconds} seconds and was stopped. Shorten the time range, or add a filter that matches exactly or by its start: a user, an activity, an item name, an IP address. \"Contains\" and the refine rows read every record the other filters leave. Or export it in the background: it runs without this limit, and My exports has the file when it is done.";
         }
         catch (SearchBusyException)
         {

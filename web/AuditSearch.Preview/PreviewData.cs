@@ -406,8 +406,8 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
         return data.Records.Where(r => r.CreatedUtc >= from && r.CreatedUtc < toUtc
                 && (c.Source is null || r.SourceKey == c.Source)
                 && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
-                && (c.Ops.Count == 0 || c.Ops.Contains(r.Operation!))
-                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
+                && (c.AllOperations() is not { Count: > 0 } ops || ops.Contains(r.Operation!, StringComparer.OrdinalIgnoreCase))
+                && Text(r.Operation, c.OperationStart()) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
                 && (c.RecordId is null || r.RecordId == c.RecordId)
                 && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
                 && c.AllFilters().All(f => Refine(r, f)))

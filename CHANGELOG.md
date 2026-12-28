@@ -2,7 +2,7 @@
 
 ## 1.1.17 - not released
 
-The search form's dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
+The search form uses the names and the order of Purview's own audit search, its dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
 
 **Install over 1.1.16:** rebuild the site and install it over itself on each web server (minutes). The database and the job server's scripts are unchanged.
 
@@ -12,15 +12,19 @@ The search form's dates and times are simpler to set, an environment can be sear
 
 ### Changed
 
-- **From and To are a date and a time each.** The time is a list on the 24-hour clock in steps of 5 minutes, whatever the computer's own setting, with no AM or PM and nothing to click away from. Saved searches and links with a time between two steps keep it.
+- **The search form reads as Purview's own audit search does**, so that people who know one know the other: Date and time range Start and End, Activities - friendly names, Activities - operation names, Users, ObjectId (File, folder, or site) and Workloads, in the same places; Search name and Clear all. The form comes first on the page, and the common questions follow it. The filters Purview does not have follow under "More filters". The results, the filters in force, the record's page and the access log say the same words. Links and saved searches made before still work, and the export's column headings are unchanged.
+- **Activities - operation names takes several names separated by commas**, as Purview does, and finds any of them; names ticked and names typed are added together. Before, the box took one name, and only what was both ticked and typed was found. A name ending in * is still searched, alone.
+- **Start and End (From and To before) are a date and a time each.** The time is a list on the 24-hour clock in steps of 5 minutes, whatever the computer's own setting, with no AM or PM and nothing to click away from. Saved searches and links with a time between two steps keep it.
 - **The form opens on "Custom"**, with the last 24 hours filled in, and "Custom" is first in the list. The quick ranges and the common questions work as before.
 - **A quick range reaches up to 5 minutes further at each end**, to a time the list holds.
 - **The top bar stays in view** while a page scrolls. On a phone-sized screen, where it would take much of the page, it scrolls away as before.
 
 ### Known limits
 
+- **Purview's Keyword Search, Record Types and Admin Units are not on the form**: the search this site runs has no such filters. A record's type is on its own page and in the export.
+- **Where a box has Purview's name it can still work differently.** Users takes one user, or the start of a name with *; two are refused with the reason. Workloads takes one, and lists the services collected here. Activities - friendly names lists groups: the activities of a group are listed to tick once it has been searched. Times are in the site's reporting time zone, named beside Start and End, where Purview's are UTC.
 - **How the date itself is written** (month or day first) is still the browser's choice.
-- **The dates are fixed when the form opens.** A form left open for an hour still ends at the time it was opened: "Start again" fills in new dates, and a quick range always ends now.
+- **The dates are fixed when the form opens.** A form left open for an hour still ends at the time it was opened: "Clear all" fills in new dates, and a quick range always ends now.
 - **An environment address reads every Dataverse record of the time range**, as a refine row does. Measured on 500,000 Dataverse records on an eight-core computer: about 0.7 seconds for all of them and 0.14 for one day, against 0.05 by the environment's internal name, which has an index. It grows with the records read, so on tens of millions keep the time range short or run it in the background.
 - **Results still show the environment's internal name**, not its address; the address is on the record's own page.
 - **Checked in a Chromium browser** (as Edge and Chrome are). Firefox and Safari were not tried.

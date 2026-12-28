@@ -79,8 +79,20 @@ public sealed class SearchCriteria
     public string? Source { get; set; }
     /// <summary>A kind of interaction, as the form's list sends it: "SharePoint|Sharing and access", or "~other".</summary>
     public string? Kind { get; set; }
-    /// <summary>One operation, exact or ending in * (the field people type).</summary>
+    /// <summary>Operation names as typed: one or several separated by commas, or a single one ending in *.</summary>
     public string? Operation { get; set; }
+
+    static List<string> Names(string? typed) =>
+        (typed ?? "").Split(',').Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxOperations + 1).ToList();
+
+    /// <summary>The start that operation names must have (File*), or null when whole names were typed.</summary>
+    public string? OperationStart() => Names(Operation) is [var one] && one.EndsWith('*') ? one : null;
+
+    /// <summary>A name ending in * typed among others: the search takes such a name only alone.</summary>
+    public bool MixesOperationStart() => Names(Operation) is { Count: > 1 } several && several.Any(o => o.EndsWith('*'));
+
+    /// <summary>The whole operations searched for, any of which matches: those ticked and those typed.</summary>
+    public List<string> AllOperations() => OperationStart() is not null ? Ops : [.. Ops.Union(Names(Operation), StringComparer.OrdinalIgnoreCase)];
     /// <summary>Interactions ticked: exact operations.</summary>
     public List<string> Ops { get; set; } = [];
     public string? User { get; set; }
@@ -154,9 +166,10 @@ public sealed class SearchCriteria
         return new()
         {
             From = from, To = to, Range = range, Source = source, Kind = kind,
-            Operation = Clean(Operation, 128),
+            Operation = Names(Operation) is { Count: > 0 } names ? string.Join(", ", names) : null,
             Ops = Ops.Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.Ordinal).Take(MaxOperations + 1).ToList(),
-            User = Clean(User, 512), Item = Clean(Item, 400), Location = Clean(Location, 1000), Environment = Address(Environment), ObjectContains = Clean(ObjectContains, 400),
+            User = Clean(User, 512), Item = Clean(Item, 400), Location = Clean(Location, 1000), Environment = Address(Environment), ObjectContains = Clean(ObjectContains?.Trim().Trim('*'), 400),   // it matches any part already: a * typed at an end, as in Purview, adds nothing
+           
             ClientIp = Clean(ClientIp, 128), RecordId = Clean(RecordId, 64), F = filters,
         };
     }
@@ -396,9 +409,9 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         args.Add("FromUtc", fromUtc, DbType.DateTime2);
         args.Add("ToUtc", toUtc, DbType.DateTime2);
         args.Add("SourceKey", c.Source, DbType.AnsiString, size: 32);
-        args.Add("Operation", c.Operation);
+        args.Add("Operation", c.OperationStart());
         args.Add("Category", c.Category);
-        args.Add("Operations", c.Ops.Count == 0 ? null : string.Join(',', c.Ops));
+        args.Add("Operations", c.AllOperations() is { Count: > 0 } ops ? string.Join(',', ops) : null);
         args.Add("Filters", c.FiltersJson());
         args.Add("WithFacets", withFacets);
         args.Add("UserId", c.User);
