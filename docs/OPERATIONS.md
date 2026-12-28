@@ -20,7 +20,7 @@ for most services and up to 24 hours for some.
 
 | Page | Who | What |
 |---|---|---|
-| Search | Searcher, Researcher, Admin | The boxes of Purview's own audit search, under the same names (date and time range, activities by friendly name or operation name, users, ObjectId, workloads), then more filters and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by activity group, activity, user and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
+| Search | Searcher, Researcher, Admin | When, What happened (workload, activity group, the activities to tick), Who and where, under the names Purview's own audit search uses, and up to 10 refine rows over anything in the record, each under a plain label. Results read as sentences, with counts by activity group, activity, user and place beside them that narrow the search. Save a search under a name. Export to CSV, now or in the background. |
 | My exports | Searcher, Researcher, Admin | The viewer's own background exports: waiting, running, ready to download (kept 24 hours), or why one did not finish. Download, cancel or delete. |
 | Record | Searcher, Researcher, Admin | One record: what happened as a sentence, every value under its label, and the raw JSON |
 | Admin > Activities and labels | Admin | What each activity is called, its kind and its sentence; the refine rows each kind offers; the label of each value and coded value. Lists operations held but not named. Changes are kept when the installer runs again |

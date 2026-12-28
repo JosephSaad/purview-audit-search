@@ -129,13 +129,13 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     }
 
     [Fact]
-    public async Task The_form_uses_Purviews_own_names_in_Purviews_order()
+    public async Task The_form_uses_Purviews_own_names()
     {
-        var form = Regex.Match(await Get("/"), @"<div class=""purview"">[\s\S]*?</fieldset>").Value;
-        var at = new[] { "Date and time range Start<", "Activities - friendly names", ">Users <", "Date and time range End<", "Activities - operation names", "ObjectId (File, folder, or site)", ">Workloads" }
-            .Select(n => form.IndexOf(n, StringComparison.Ordinal)).ToList();
-        Assert.DoesNotContain(-1, at);
-        Assert.Equal(at.Order(), at);
+        var page = await Get("/");
+        foreach (var name in new[] { "Date and time range Start <", "Date and time range End <", "Workloads", "Activities - friendly names", "Users <", "Activities - operation names <", "ObjectId (File, folder, or site) <" })
+            Assert.Contains("<label>" + name, page);
+        foreach (var before in new[] { "<label>Person", "<label>Service", "<label>Kind of activity", "<label>From", "<label>To " })
+            Assert.DoesNotContain(before, page);
     }
 
     static int Found(string page) => int.Parse(Regex.Match(page, @"<strong>(\d+) record").Groups[1].Value);

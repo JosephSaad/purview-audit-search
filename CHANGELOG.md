@@ -2,7 +2,7 @@
 
 ## 1.1.17 - not released
 
-The search form uses the names and the order of Purview's own audit search, its dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
+The search form uses the names of Purview's own audit search, its dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
 
 **Install over 1.1.16:** rebuild the site and install it over itself on each web server (minutes). The database and the job server's scripts are unchanged.
 
@@ -12,7 +12,7 @@ The search form uses the names and the order of Purview's own audit search, its 
 
 ### Changed
 
-- **The search form reads as Purview's own audit search does**, so that people who know one know the other: Date and time range Start and End, Activities - friendly names, Activities - operation names, Users, ObjectId (File, folder, or site) and Workloads, in the same places; Search name and Clear all. The form comes first on the page, and the common questions follow it. The filters Purview does not have follow under "More filters". The results, the filters in force, the record's page and the access log say the same words. Links and saved searches made before still work, and the export's column headings are unchanged.
+- **The search form uses the names of Purview's own audit search**, so that people who know one know the other: Date and time range Start and End, Activities - friendly names, Activities - operation names, Users, ObjectId (File, folder, or site) and Workloads; Search name and Clear all. The filters stay where they were. The results, the filters in force, the record's page and the access log say the same words. Links and saved searches made before still work, and the export's column headings are unchanged.
 - **Activities - operation names takes several names separated by commas**, as Purview does, and finds any of them; names ticked and names typed are added together. Before, the box took one name, and only what was both ticked and typed was found. A name ending in * is still searched, alone.
 - **Start and End (From and To before) are a date and a time each.** The time is a list on the 24-hour clock in steps of 5 minutes, whatever the computer's own setting, with no AM or PM and nothing to click away from. Saved searches and links with a time between two steps keep it.
 - **The form opens on "Custom"**, with the last 24 hours filled in, and "Custom" is first in the list. The quick ranges and the common questions work as before.
