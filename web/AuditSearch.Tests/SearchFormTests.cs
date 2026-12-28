@@ -132,7 +132,7 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     public async Task The_form_uses_Purviews_own_names_in_Purviews_order()
     {
         var form = Regex.Match(await Get("/"), @"<div class=""purview"">[\s\S]*?</fieldset>").Value;
-        var at = new[] { ") Start<", "Activities - friendly names", ">Users <", ") End<", "Activities - operation names", "ObjectId (File, folder, or site)", ">Workloads" }
+        var at = new[] { "Date and time range Start<", "Activities - friendly names", ">Users <", "Date and time range End<", "Activities - operation names", "ObjectId (File, folder, or site)", ">Workloads" }
             .Select(n => form.IndexOf(n, StringComparison.Ordinal)).ToList();
         Assert.DoesNotContain(-1, at);
         Assert.Equal(at.Order(), at);

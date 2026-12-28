@@ -85,7 +85,7 @@
     @* Purview's own audit search, field for field: its names, its order, three across. What it does not have comes after. *@
     <div class="purview">
         <div class="field">
-            <span class="lab">Date and time range (@Model.Zone.Name) Start</span>
+            <span class="lab">Date and time range Start</span>
             <span class="moment">
                 <input type="date" name="FromDay" value="@Day(q.From)" aria-label="Start date" />
                 <select name="FromTime" aria-label="Start time, 24-hour clock">
@@ -115,7 +115,7 @@
         <label>Users <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
 
         <div class="field">
-            <span class="lab">Date and time range (@Model.Zone.Name) End</span>
+            <span class="lab">Date and time range End</span>
             <span class="moment">
                 <input type="date" name="ToDay" value="@Day(q.To)" aria-label="End date" />
                 <select name="ToTime" aria-label="End time, 24-hour clock">
