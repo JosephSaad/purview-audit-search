@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.1.17 - not released
+
+The search form's dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
+
+**Install over 1.1.16:** rebuild the site and install it over itself on each web server (minutes). The database and the job server's scripts are unchanged.
+
+### Added
+
+- **Environment address, a box of its own on the search form.** Give `https://contoso.crm.dynamics.com`, its start, or any page's address copied from the browser. It finds Dataverse records, the only ones that name the address, and chooses that service when none is chosen; with another service the page says so. Before, the address could be reached only as a refine row, and the place box wanted the environment's internal name. Exports, saved searches, the background export and the access log carry it.
+
+### Changed
+
+- **From and To are a date and a time each.** The time is a list on the 24-hour clock in steps of 5 minutes, whatever the computer's own setting, with no AM or PM and nothing to click away from. Saved searches and links with a time between two steps keep it.
+- **The form opens on "Custom"**, with the last 24 hours filled in, and "Custom" is first in the list. The quick ranges and the common questions work as before.
+- **A quick range reaches up to 5 minutes further at each end**, to a time the list holds.
+- **The top bar stays in view** while a page scrolls. On a phone-sized screen, where it would take much of the page, it scrolls away as before.
+
+### Known limits
+
+- **How the date itself is written** (month or day first) is still the browser's choice.
+- **The dates are fixed when the form opens.** A form left open for an hour still ends at the time it was opened: "Start again" fills in new dates, and a quick range always ends now.
+- **An environment address reads every Dataverse record of the time range**, as a refine row does. Measured on 500,000 Dataverse records on an eight-core computer: about 0.7 seconds for all of them and 0.14 for one day, against 0.05 by the environment's internal name, which has an index. It grows with the records read, so on tens of millions keep the time range short or run it in the background.
+- **Results still show the environment's internal name**, not its address; the address is on the record's own page.
+- **Checked in a Chromium browser** (as Edge and Chrome are). Firefox and Safari were not tried.
+
 ## 1.1.16 - 2026-12-23
 
 A leader and everyone under them can be granted access in one grant; exports reach a million rows, and 25,000 with the raw JSON; the search form takes typed dates under any time range, lists only the chosen service's kinds of activity, and folds "Refine by anything in the record" away.

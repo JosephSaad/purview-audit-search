@@ -244,7 +244,7 @@ public static partial class Plain
     static readonly Dictionary<string, string> LogLabels = new()
     {
         ["fromUtc"] = "From", ["toUtc"] = "To", ["source"] = "Service", ["category"] = "Kind", ["operation"] = "Purview operation",
-        ["user"] = "Person", ["item"] = "Item", ["location"] = "Place", ["objectContains"] = "Address contains", ["clientIp"] = "IP address",
+        ["user"] = "Person", ["item"] = "Item", ["location"] = "Place", ["environment"] = "Environment address", ["objectContains"] = "Address contains", ["clientIp"] = "IP address",
         ["recordId"] = "Record", ["operations"] = "Activities", ["filters"] = "Refined by", ["found"] = "Found", ["page"] = "Page",
     };
 

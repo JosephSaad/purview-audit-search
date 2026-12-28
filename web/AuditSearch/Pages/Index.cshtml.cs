@@ -29,7 +29,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     public static bool ReadsEveryRecord(SearchCriteria q)
     {
         static bool Has(string? s) => !string.IsNullOrWhiteSpace(s);
-        var scans = Has(q.ObjectContains) || (Has(q.Field) && Has(q.FieldValue)) || q.F.Any(f => Has(f.Field) && Has(f.Value));
+        var scans = Has(q.ObjectContains) || Has(q.Environment) || (Has(q.Field) && Has(q.FieldValue)) || q.F.Any(f => Has(f.Field) && Has(f.Value));
         return scans && !Has(q.User) && !Has(q.Item) && !Has(q.Location) && !Has(q.ClientIp) && !Has(q.RecordId);
     }
 
@@ -162,6 +162,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (Q.User is not null) parts.Add($"by {Q.User}");
         if (Q.Item is not null) parts.Add($"on {Q.Item}");
         if (Q.Location is not null) parts.Add($"in {PlaceSaid(Q.Location)}");
+        if (Q.Environment is not null) parts.Add($"in the environment at {Q.Environment}");
         if (Q.ClientIp is not null) parts.Add($"from {Q.ClientIp}");
         if (Q.ObjectContains is not null) parts.Add($"with “{Q.ObjectContains}” in its address");
         if (Q.RecordId is not null) parts.Add($"record {Q.RecordId}");
@@ -190,13 +191,14 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     {
         var chips = new List<(string, Dictionary<string, string>)>();
         void Add(string text, Action<SearchCriteria> remove) => chips.Add((text, RouteOf(Q.With(remove))));
-        if (Q.Source is not null) Add(SourceName(Q.Source), c => { c.Source = null; c.Kind = null; c.F = []; });
+        if (Q.Source is not null) Add(SourceName(Q.Source), c => { c.Source = null; c.Kind = null; c.F = []; c.Environment = null; });
         if (Q.Category is not null) Add(Q.Category == Catalog.OtherCategoryCode ? "Not named in the catalog" : Q.Category, c => { c.Kind = null; c.Ops = []; });
         foreach (var o in Q.Ops) Add(Cat.NameOf(Q.Source, o), c => c.Ops.Remove(o));
         if (Q.Operation is not null) Add($"Operation {Q.Operation}", c => c.Operation = null);
         if (Q.User is not null) Add($"Person: {Q.User}", c => c.User = null);
         if (Q.Item is not null) Add($"Item: {Q.Item}", c => c.Item = null);
         if (Q.Location is not null) Add($"Place: {PlaceSaid(Q.Location)}", c => c.Location = null);
+        if (Q.Environment is not null) Add($"Environment: {Q.Environment}", c => c.Environment = null);
         if (Q.ClientIp is not null) Add($"IP: {Q.ClientIp}", c => c.ClientIp = null);
         if (Q.ObjectContains is not null) Add($"Address contains {Q.ObjectContains}", c => c.ObjectContains = null);
         if (Q.RecordId is not null) Add($"Record {Q.RecordId}", c => c.RecordId = null);
@@ -224,34 +226,39 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             var owners = Cat.SourcesOf(Q.Category);
             if (owners.Count == 1) Q.Source = owners[0];
         }
+        /* Only one service's records name their environment's address: asked for, it is that service that is meant. */
+        if (Q.Source is null && Q.Environment is not null && AddressSources() is [var only]) Q.Source = only;
         /* A date a person could not have meant (year 1, year 9999) is refused, not computed with: AddHours on it throws. */
         if (!Plausible(Q.From) || !Plausible(Q.To)) { _badDates = true; Q.From = Q.To = null; }
-        var now = Zone.ToLocal(DateTime.UtcNow);
-        now = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, 0);
         var quick = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
         if (quick.Code is null && Q.From is null && Q.To is null)
         {
-            /* The form opens on the last 24 hours. */
-            Q.Range = "24h";
+            /* The form opens on "Custom", with the last 24 hours filled in to be changed or kept. */
+            Q.Range = "custom";
             quick = SearchCriteria.Ranges.First(r => r.Code == "24h");
         }
         if (quick.Code is not null)
         {
             /* Worked out in UTC and only shown in local time: in the hour the clocks go back, local "now" happens
-               twice, and turning it back into UTC picks the first, an hour early. A day is also 24 real hours. */
+               twice, and turning it back into UTC picks the first, an hour early. A day is also 24 real hours.
+               Both ends are moved outward to a time the form's list holds, so nothing of the range is left out. */
             var nowUtc = DateTime.UtcNow;
-            var toUtc = new DateTime(nowUtc.Year, nowUtc.Month, nowUtc.Day, nowUtc.Hour, nowUtc.Minute, 0, DateTimeKind.Utc).AddMinutes(1);
-            _quickUtc = (toUtc - quick.Span, toUtc);
+            var toUtc = SearchCriteria.StepUp(nowUtc);
+            var fromUtc = SearchCriteria.StepDown(nowUtc - quick.Span);
+            _quickUtc = (fromUtc, toUtc);
             Q.To = Zone.ToLocal(toUtc);
-            Q.From = Zone.ToLocal(toUtc - quick.Span);
+            Q.From = Zone.ToLocal(fromUtc);
         }
         else
         {
             Q.Range = "custom";
-            Q.To ??= now.AddMinutes(1);
+            Q.To ??= SearchCriteria.StepUp(Zone.ToLocal(DateTime.UtcNow));
             Q.From ??= Q.To.Value.AddHours(-24);
         }
     }
+
+    /// <summary>The services whose records name the address of their environment.</summary>
+    List<string> AddressSources() => Fields.Where(f => f.Element == SearchCriteria.EnvironmentElement).Select(f => f.SourceKey).Distinct().ToList();
 
     /// <summary>The form's dates as UTC, or the reason the search cannot run, in words.</summary>
     (DateTime FromUtc, DateTime ToUtc)? Check()
@@ -267,6 +274,17 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That service is not one of the services collected."; return null; }
         if (Q.Ops.Count > SearchCriteria.MaxOperations) { Error = $"Tick at most {SearchCriteria.MaxOperations} activities, or choose their kind instead."; return null; }
         if (Q.F.Count > SearchCriteria.MaxFilters) { Error = $"Use at most {SearchCriteria.MaxFilters} refine rows."; return null; }
+        if (Q.Environment is not null)
+        {
+            var named = AddressSources();
+            if (Q.Source is null || !named.Contains(Q.Source))
+            {
+                Error = named.Count == 0 ? "No record held so far names the address of its environment."
+                    : $"Only {Join(named.Select(SourceName), "and")} records name the address of their environment: choose that service, or clear the environment address.";
+                return null;
+            }
+            if (Q.F.Count >= SearchCriteria.MaxFilters) { Error = $"With an environment address, use at most {SearchCriteria.MaxFilters - 1} refine rows."; return null; }
+        }
         if (Q.F.Count > 0 && Q.Source is null)
         {
             Error = "To refine by a value of the record, choose a service or a kind of activity first: each service names its values its own way.";
