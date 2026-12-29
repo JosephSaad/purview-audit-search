@@ -43,7 +43,7 @@ Each source is one row of `audit.Source` and one audit-search filter. Turn one o
 
 | Source | Search filter | Kept |
 |---|---|---|
-| SharePoint | service `SharePoint` | Records whose service is exactly `SharePoint`. OneDrive records are dropped and counted. Records by `app@sharepoint` and `SHAREPOINT\system` are dropped by two exclusion rules you can edit. |
+| SharePoint | service `SharePoint` | Records whose service is exactly `SharePoint` and whose site is not a personal (OneDrive) site. OneDrive records are dropped and counted. Records by `app@sharepoint` and `SHAREPOINT\system` are dropped by two exclusion rules you can edit. |
 | Power BI | record types `PowerBIAudit`, `PowerBIDlp` | All |
 | Power Platform | record types for Power Apps, Power Automate, Power Pages and Power Platform administration | All |
 | Dataverse | record type `CRM` | All |

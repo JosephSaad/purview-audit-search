@@ -74,6 +74,10 @@ param(
     # side, but each is one of the day's searches, and the day's searches are what a big first load waits for:
     # 1,000,000 is a source of 4 million records in 4 searches. The pipeline passes its RecordsPerSearch setting.
     [ValidateRange(10000, 5000000)][long]   $TargetRecordsPerWindow = 1000000,
+    # The load chooses the size of a search itself, for each load, in place of TargetRecordsPerWindow: about 12
+    # searches a load where the day's searches allow it, fewer and fuller where they do not, and never under
+    # 100,000 or over 1,000,000 records a search. The pipeline asks for this when RecordsPerSearch is not set.
+    [switch]   $AutoRecordsPerSearch,
     # A load is one merge. Past this many records a long range is loaded as several loads, oldest first, each
     # sized from what the source's last load held: a 180-day first load of a busy source is never one transaction.
     [ValidateRange(100000, 100000000)][long] $TargetRecordsPerLoad  = 5000000,
@@ -358,6 +362,48 @@ function Get-FirstWindowSpan {
     $hours = [Math]::Max([double] 0.25, [Math]::Min([double] 168, [double] $TargetRecords / ([double] $LastRecords / [double] $LastHours)))
     if ($hours -ge 1) { return [Math]::Floor($hours) }
     return [Math]::Round($hours * 4) / 4
+}
+
+function Get-BusiestRate {
+    <#
+        Records an hour in the busiest of a source's recent loads, for sizing the next load's searches: each of
+        Loads has Hours (its range) and Records (what it staged). $null when none held a record. The last load
+        alone misleads after a quiet day: sized from a Sunday, Monday morning's searches each held ten times what
+        they were sized for. Sizing from the busiest costs a few more searches in quiet hours. One freak load must
+        not size two weeks of loads, so the busiest counts for no more than three times the second busiest. Pure,
+        for the tests.
+    #>
+    param([object[]] $Loads)
+    $rates = [System.Collections.Generic.List[double]]::new()
+    foreach ($l in @($Loads)) {
+        if ($null -eq $l -or $null -eq $l.Hours -or $l.Hours -is [DBNull] -or $null -eq $l.Records -or $l.Records -is [DBNull]) { continue }
+        $h = [double] $l.Hours; $r = [double] $l.Records
+        if ($h -le 0 -or $r -le 0) { continue }
+        $rates.Add($r / $h)
+    }
+    if ($rates.Count -eq 0) { return $null }
+    $rates.Sort()
+    if ($rates.Count -eq 1) { return $rates[0] }
+    return [Math]::Min($rates[$rates.Count - 1], 3 * $rates[$rates.Count - 2])
+}
+
+function Get-AutoSearchSize {
+    <#
+        The records a search is sized for when the load chooses (-AutoRecordsPerSearch). A load downloads fastest
+        as about a dozen searches side by side: one search is one stream of pages, and a load of millions of
+        records as a single search ran at half the pace. But each search is one of the day's, so a load may spend
+        only its share of them: half of what the day allows for the hours the load adds (NewHours of 24), shared among
+        the sources that are on (Sources), and never more than half of what is left of the day's searches now. ExpectedRecords is what the load is expected to
+        hold, as Microsoft counts it. Between Min and Max; Max when nothing is known of the source. Pure.
+    #>
+    param([Nullable[double]] $ExpectedRecords, [double] $NewHours = 24, [int] $Budget = 100, [int] $Used = 0,
+          [int] $Lanes = 12, [long] $Min = 100000, [long] $Max = 1000000, [int] $Sources = 1)
+    if ($null -eq $ExpectedRecords -or $ExpectedRecords -le 0) { return $Max }
+    $share = [double] $Budget * [Math]::Max(1.0, [Math]::Min(24.0, $NewHours)) / 24 / 2 / [Math]::Max(1, $Sources)
+    $left = [Math]::Max(0, $Budget - $Used) / 2
+    $searches = [Math]::Max(1, [Math]::Min($Lanes, [Math]::Floor([Math]::Min($share, $left))))
+    $size = [Math]::Ceiling([double] $ExpectedRecords / $searches / 10000) * 10000
+    return [long] [Math]::Max($Min, [Math]::Min($Max, $size))
 }
 
 function Resolve-LoadRange {
@@ -760,18 +806,47 @@ function Invoke-SourceDownload {
     $o.Operations             = [string[]] (ConvertTo-FilterList $SourceRow.Operations)
     $o.SearchNamePrefix       = 'AuditSearch ' + $SourceRow.SourceKey
     if ($Lanes -and $Lanes.Count -gt 0) { $o.LaneRecordTypes = [string[]] $Lanes }
-    $prev = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
-SELECT TOP (1) DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS Hours, RowsStaged
-FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEndUtc DESC;
+    # The source's merged loads of the 14 days before this load's own range, newest first: the busiest of them sizes
+    # this load's searches. Counted from the range, not from today, so each piece of a long first load is sized
+    # from the pieces before it. None there (a source switched on again after weeks): its latest merged load.
+    $prev = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey; '@e' = $End } -Sql @'
+SELECT DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS Hours, RowsStaged AS Records, RangeEndUtc
+FROM audit.Load
+WHERE SourceKey = @s AND MergedUtc IS NOT NULL AND RowsStaged IS NOT NULL AND RangeEndUtc >= DATEADD(DAY, -14, @e) AND RangeEndUtc <= @e
+ORDER BY RangeEndUtc DESC;
 '@
+    if ($prev.Rows.Count -eq 0) {
+        $prev = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey } -Sql @'
+SELECT TOP (1) DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS Hours, RowsStaged AS Records, RangeEndUtc
+FROM audit.Load
+WHERE SourceKey = @s AND MergedUtc IS NOT NULL AND RowsStaged IS NOT NULL
+ORDER BY RangeEndUtc DESC;
+'@
+    }
+    $ratio = Get-ReportedCountRatio -SourceKey $SourceRow.SourceKey
+    # Records an hour as Microsoft counts them, which is what a search is sized by: a source whose downloads come
+    # to two thirds of the count is searched in windows two thirds as long.
+    $rate = Get-BusiestRate -Loads @($prev.Rows)
+    if ($null -ne $rate -and $ratio -gt 0) { $rate = $rate / $ratio }
+    $target = $TargetRecordsPerWindow
+    if ($AutoRecordsPerSearch) {
+        $rangeHours = ($End - $Start).TotalHours
+        $newHours = if ($prev.Rows.Count -gt 0) { [Math]::Max(1.0, ($End - [datetime] $prev.Rows[0].RangeEndUtc).TotalHours) } else { $rangeHours }
+        $used = [int] (Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())')
+        $sources = [int] (Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.Source WHERE Enabled = 1')
+        $expected = if ($null -ne $rate) { $rate * $rangeHours } else { $null }
+        $target = Get-AutoSearchSize -ExpectedRecords $expected -NewHours $newHours -Budget $MaxSubmissionsPer24h -Used $used -Lanes $MaxQueriesInFlight -Sources $sources
+        Write-Log ('{0}: a search is sized for {1:N0} records, chosen by the load (RecordsPerSearch is not set): {2}, {3} of the day''s {4} searches used.' -f
+                   $SourceRow.SourceKey, $target, $(if ($null -ne $expected) { 'about {0:N0} records expected by Microsoft''s count' -f $expected } else { 'nothing known of the source yet' }), $used, $MaxSubmissionsPer24h)
+    }
     $first = $InitialWindowHours
-    if ($prev.Rows.Count -gt 0 -and $prev.Rows[0].RowsStaged -isnot [DBNull]) {
-        $first = Get-FirstWindowSpan -LastHours ([double] $prev.Rows[0].Hours) -LastRecords ([long] $prev.Rows[0].RowsStaged) -TargetRecords $TargetRecordsPerWindow -Default $InitialWindowHours
-        if ([double] $prev.Rows[0].Hours -gt 0) { $o.SeedRecordsPerHour = [double] $prev.Rows[0].RowsStaged / [double] $prev.Rows[0].Hours }
+    if ($null -ne $rate) {
+        $first = Get-FirstWindowSpan -LastHours 1 -LastRecords ([long] [Math]::Ceiling($rate)) -TargetRecords $target -Default $InitialWindowHours
+        $o.SeedRecordsPerHour = $rate
     }
     $o.InitialWindowHours     = $first
-    $o.ReportedCountRatio     = Get-ReportedCountRatio -SourceKey $SourceRow.SourceKey
-    $o.TargetRecordsPerWindow = $TargetRecordsPerWindow
+    $o.ReportedCountRatio     = $ratio
+    $o.TargetRecordsPerWindow = $target
     $o.MaxQueriesInFlight     = $MaxQueriesInFlight
     $o.MaxSubmissionsPer24h   = $MaxSubmissionsPer24h
     $o.QueryTimeoutMinutes    = $QueryTimeoutMinutes
@@ -795,7 +870,9 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     try { $final = Wait-LoadEngine -Engine $engine -Label ($SourceRow.SourceKey + ':') -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } -OnTick { Step-FieldScan -Scan $scan } }
     finally { $engine.Dispose(); Stop-FieldScan -Scan $scan }
 
-    Save-ReportedCountRatio -SourceKey $SourceRow.SourceKey -Ratio $final.ReportedCountRatio
+    # Kept when the download is whole. A stopped load is resumed and counts its searches again from the start: kept
+    # now, they would count twice.
+    if (-not $script:StopNow) { Save-ReportedCountRatio -SourceKey $SourceRow.SourceKey -Ratio $final.ReportedCountRatio }
 
     $elapsed = [datetime]::UtcNow - $started
     Write-Log ('{0}: download {6} {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,

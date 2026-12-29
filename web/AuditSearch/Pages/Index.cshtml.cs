@@ -84,6 +84,9 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     public const int MaxExportRawCeiling = 25_000;
     /// <summary>A setting out of range is brought to the nearest value allowed, never refused.</summary>
     public int MaxExportRaw => RawLimit(options.Value.MaxExportRawRows, MaxExport);
+    /// <summary>A result this large is exported in the background, not downloaded while the page waits.</summary>
+    public bool ExportInBackground(long matches, bool countCapped) => SendToBackground(options.Value.BackgroundExportRows, matches, countCapped);
+    public static bool SendToBackground(long limit, long matches, bool countCapped) => limit > 0 && (countCapped || matches >= limit);
     public static int RawLimit(int configured, int maxExport) => Math.Min(maxExport, Math.Clamp(configured, 1, MaxExportRawCeiling));
 
     /// <summary>The source's display name.</summary>

@@ -231,7 +231,7 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
                     SourceKey = src.Key, DisplayName = src.Name, Enabled = on, Note = on ? null : "Switched off in the preview: no sample records.",
                     Services = src.Key, DataEndsUtc = on ? Today.AddHours(now.Hour) : null, LastMergedUtc = on ? Today.AddHours(now.Hour).AddMinutes(12) : null,
                     LastAdded = on ? held.Count / 7 : null, LastAlreadyLoaded = on ? 3 : null, LastExcluded = src.Key == "SharePoint" ? 41 : on ? 0 : null,
-                    LastExpired = on ? 0 : null, LastSearches = on ? 1 : null,
+                    LastExpired = on ? 0 : null, LastSearches = on ? 1 : null, ExcludePersonalSites = src.Key == "SharePoint",
                 };
             }));
         if (sql.Contains("usp_RecordCounts"))
@@ -251,6 +251,14 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
                 d == 4 ? "Failed" : "Succeeded", d == 4 ? "Download" : null, d == 4 ? "Graph returned 503 for 2 of 5 searches; the next run fetched them." : null, "JOBS01", Today.AddDays(200))));
         if (sql.Contains("FROM audit.PurgeRun"))
             return L<T>(Enumerable.Range(0, 3).Select(d => new PurgeRow(30 - d, Today.AddDays(-d).AddHours(3), Today.AddDays(-d).AddHours(3).AddMinutes(1), Today.AddDays(-d - 180), 180, false, 0)));
+        if (sql.Contains("FROM audit.Load WHERE MergedUtc IS NOT NULL ORDER BY LoadId DESC"))
+            return L<T>(new[]
+            {
+                new LoadPaceRow(512, "SharePoint", Today.AddHours(now.Hour).AddMinutes(12), 1_240_000, 24m, 95, 1),
+                new LoadPaceRow(511, "PowerBI", Today.AddHours(now.Hour).AddMinutes(-40), 3_100, 24m, 4, 1),
+            });
+        if (sql.Contains("FROM sys.database_files"))
+            return L<T>(new[] { new DatabaseFileRow("AuditSearch", "ROWS", 20_480, 15_300, 64, 0), new DatabaseFileRow("AuditSearch_log", "LOG", 2_048, 120, 512, 0) });
         if (sql.Contains("FROM audit.LoadExclusion"))
             return L<T>(new[] { new ExclusionRow("SharePoint", 512, "Exclusion rule: UserId is app@sharepoint", 38), new ExclusionRow("SharePoint", 512, "OneDrive (not collected)", 3) });
         if (sql.Contains("FROM app.AccessLog"))

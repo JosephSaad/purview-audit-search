@@ -105,6 +105,9 @@ try {
     foreach ($page in 'Health', 'Sources', 'Interactions', 'Fields', 'Access', 'Log') {
         $r = Get-Page "/Admin/$page"
         Check ($r.StatusCode -eq 200 -and $r.Content -notmatch 'An error occurred') "Admin > $page opens for a configured administrator"
+        # Read as the site's own account: the loads' pace from audit.Load, the files from the database itself.
+        if ($page -eq 'Health') { Check ($r.Content -match 'Load pace' -and $r.Content -match 'Records per hour of data' -and $r.Content -match 'Free inside the file' -and $r.Content -notmatch 'Not shown this time') 'Health shows the last loads'' pace and the database''s files' }
+        if ($page -eq 'Sources') { Check ($r.Content -match 'Personal \(OneDrive\) sites' -and $r.Content -cmatch 'Left out\s*<form' -and $r.Content -match 'Keep them') 'Sources shows which source leaves personal (OneDrive) sites out' }
     }
 
     $logged = [int] (Invoke-Scalar "SELECT COUNT(*) FROM app.AccessLog WHERE UserName = @me AND Action IN (N'Search', N'View', N'Export')" @{ '@me' = $me })

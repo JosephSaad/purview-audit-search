@@ -1,10 +1,10 @@
 # Changelog
 
-## 1.1.17 - not released
+## 1.1.19 - not released
 
 The search form uses the names of Purview's own audit search, its dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
 
-**Install over 1.1.16:** rebuild the site and install it over itself on each web server (minutes). The database and the job server's scripts are unchanged.
+**Install over 1.1.17 or 1.1.18:** rebuild the site and install it over itself on each web server (minutes). The database and the job server's scripts are unchanged since 1.1.18. **Over 1.1.16 or older, the database first:** run the database installer of this release, then the site, then the job server's scripts, as the 1.1.17 and 1.1.18 notes below say; the new site's Health and Sources pages fail on a database from before 1.1.17.
 
 ### Added
 
@@ -28,6 +28,73 @@ The search form uses the names of Purview's own audit search, its dates and time
 - **An environment address reads every Dataverse record of the time range**, as a refine row does. Measured on 500,000 Dataverse records on an eight-core computer: about 0.7 seconds for all of them and 0.14 for one day, against 0.05 by the environment's internal name, which has an index. It grows with the records read, so on tens of millions keep the time range short or run it in the background.
 - **Results still show the environment's internal name**, not its address; the address is on the record's own page.
 - **Checked in a Chromium browser** (as Edge and Chrome are). Firefox and Safari were not tried.
+
+## 1.1.18 - 2026-12-28
+
+One fix: a purge that is stopped keeps what it deleted.
+
+**Install over 1.1.17:** copy `Invoke-AuditSearchPipeline.ps1` to the job server, between runs. Nothing in the database changes and the site changes only its version number, so neither installer has to run. Do not replace the file while a run is in its purge step: stopping that run is the fault this release fixes.
+
+### Fixed
+
+- **The pipeline ran the whole purge as one transaction.** `audit.usp_PurgeAuditSearch` deletes in batches, each its own transaction, so that a purge that is stopped keeps what it did. The pipeline called it through `INSERT ... EXEC` to read the number deleted, and SQL Server runs a procedure called that way inside the statement's transaction: every batch waited for the end. A purge stopped part-way (its window closed, the task's 20-hour limit, a restart) was undone whole, the undo took about as long as the purge had run and held the tables it had touched, the next run began again from the first record, and the log file held every deleted row until the end. The pipeline now calls the procedure on its own and reads the number from `audit.PurgeRun`. Every release up to 1.1.17 has the fault; the procedure run by hand never had it.
+
+### Known limits
+
+- **Not tried on a purge of millions of records.** The test deletes one record and checks that the delete and the look for more are two transactions as the pipeline calls the purge, and one when called the old way. A stopped purge of a large database was not timed before or after.
+- **A purge stopped part-way leaves the field rows of the records it deleted** until the next purge, and the day counts of the days it was deleting, so Health's record counts read high until then. Searches do not show them. This is as the procedure was written, and was hidden while the pipeline undid a stopped purge.
+- **Ctrl+C may not stop a purge.** The pipeline waits on the database for the whole purge, and PowerShell acts on Ctrl+C when that wait ends. Closing the window or ending the scheduled task does stop it. This was not tried.
+- **A purge that is stopped still undoes the batch in hand** (up to 20,000 records), and on a database split by day, the day being emptied.
+- **Admin > Health shows a stopped purge with no end time**, and its count is what it had deleted when it stopped.
+- The known limits of 1.1.17 stand.
+
+## 1.1.17 - 2026-12-28
+
+Changes from a measured first load (274 million records downloaded, 237 million of them held): the load chooses the size of a search and sizes it from the busiest recent load; OneDrive personal sites are left out of SharePoint by their address; held records that the rules now leave out can be removed; the search index is tidied after loads; Health shows load pace and database size; the measuring files are in the repository.
+
+**Install over 1.1.16:** database first, then the site, then the job server's scripts. Run the database installer again (seconds; it changes no file of an existing database and prints what to run if a file's growth step is too small). Rebuild the site and install it over itself on each web server: the Health and Sources pages read a new column, so a new site on an old database fails on those two pages. On the job server copy `Invoke-AuditSearchLoad.ps1`, `Invoke-AuditSearchPipeline.ps1`, `AuditSearchEngine.cs` and the `tools` folder over the old ones. **Two things change by themselves at the next load:** the SharePoint source stops storing records of personal (OneDrive) sites, and a search's length is taken from the busiest load of the last 14 days. **One thing does not:** an installation that has `RecordsPerSearch` stored (every one installed before now) keeps that size; `./tools/Install-AuditSearchJobServer.ps1 -SqlServer <server> -RecordsPerSearch 0` hands the choice to the load. Nothing already held is removed by the upgrade. Over 1.1.2 to 1.1.15 the upgrade guide has the steps.
+
+### Added
+
+- **The load chooses the size of a search** where `RecordsPerSearch` is `Auto`, 0 or not set (a new installation starts at `Auto`). For each load it takes the records it expects (the hours to load at the source's busiest recent rate), aims for up to 12 searches, spends at most half of what this load's share of the day's searches allows (the day's searches for the hours the load adds, shared among the sources that are on) and half of what is left of them, and keeps a search between 100,000 and 1,000,000 records. The log says the size and why. Measured before: loads sent as one search ran at 0.8 to 1.0 million records an hour, loads of 7 to 11 searches at 1.65 to 1.84 million.
+- **Personal (OneDrive) sites are left out of a source by their address** (`ExcludePersonalSites` in `audit.Source`; on for SharePoint; Admin > Sources and `Set-AuditSearchSource.ps1 -PersonalSites Exclude|Include`). A record is on a personal site when the host of its site, or with no site of its item, holds `-my.sharepoint` (`contoso-my.sharepoint.com`, or a government cloud's `-my.sharepoint-mil.us`). They are counted on Health as "Site: OneDrive personal site". A search for service SharePoint returns personal-site records labelled SharePoint in every field (2.4% of SharePoint records in a 7-day sample of one tenant), so the service test alone kept them.
+- **`audit.usp_RemoveLeftOutRecords`: removes the held records that today's rules leave out**, personal sites and exclusion rules alike. Run with nothing, it counts them by source and reason and deletes nothing; with `@WhatIf = 0` it deletes them with their field rows and daily counts, 50,000 at a time, a line for each batch, so it can be cancelled and run again. `@SourceKey`, `@What` (`All`, `Rules`, `PersonalSites`) and `@StopAfterMinutes` narrow it; the time limit counts the deleting, not the finding, and always lets one batch through. It refuses while a load is unfinished, and stops cleanly when one starts. A value given as NULL is the safe one: NULL for `@WhatIf` deletes nothing.
+- **Six exclusion rules for noisy activities, shipped off:** SharePoint's `PagePrefetched`, `FileAccessedExtended`, `FileModifiedExtended`, `PageViewedExtended` and `PreAuthTokenUsedExtended`, and Power Platform's `ApiEndpointCallEvent`. Switch one on in Admin > Sources. They are added once; one deleted stays deleted.
+- **The search index is tidied after a load.** When 20 or more of its compressed row groups hold under 100,000 rows, and at least 10 more than the last tidy left, the load ends with `ALTER INDEX CS_AuditRecord_Search ... REORGANIZE` (online). **The load does this by itself only while the index holds under 50 million records**: above that it says how many groups are small and leaves the tidy to `EXEC audit.usp_CompressSearchIndex @Tidy = 1;` at a quiet time, or to `TidySearchIndex` = 1 in `audit.PipelineSetting` (0: never). Where `CompressSearchIndex` is 0 the index is left alone as before.
+- **Admin > Health shows load pace and database size:** the last 12 loads with records, hours of data, records an hour (of data, and of the time from the load's start to its merge) and searches, a load of over 1,000,000 records sent as one search marked; and each database file's size, use and growth step, a step too small for the file marked.
+- **A database the installer creates grows 1 GB at a time (data) and 512 MB (log)**, and refreshes statistics in the background (`AUTO_UPDATE_STATISTICS_ASYNC`), which the installer also turns on for an existing database. On an existing database it changes no file: it prints the statement to run where a file of 10 GB or more grows by percent or by under 256 MB.
+- **The measuring files are in the repository**, `tools/measure`, described in docs/OPERATIONS.md ("Measuring"). The release still carries them with `.txt` added.
+- **`Install-AuditSearchJobServer.ps1 -RecordsPerSearch 0`** stores `Auto`.
+
+### Changed
+
+- **A search's length comes from the busiest of the source's merged loads of the 14 days before the load's range**, not the last load; the busiest counts for at most three times the second busiest, so one freak load does not size two weeks. After a weekend the last load's rate made Monday's searches about ten times too long.
+- **A result of 100,000 records or more is exported in the background** (`BackgroundExportRows` in the site's settings; 0 keeps the direct download for every size). The results page offers the background export, with and without the raw JSON, in place of the direct links, and counts as far as that number: it says "More than 100,000 records" where it said "More than 10,000". The direct download's address still answers for someone who has it.
+- **`Check-ServerActivity.sql` answers without a right on the server.** Each of its server-wide results says in one line when the account may not read it, and three new results (the database's settings, what the load says it is doing, the database's files) need only the database.
+- **Sizing in docs/DEPLOYMENT.md uses the measured 4.6 KB a record** (it said about 2 KB): about 1.4 TB for 300 million records.
+
+### Fixed
+
+- **A load's first searches overruled the stored share of Microsoft's count.** Microsoft's count runs high for SharePoint; the load stores the share its downloads come to (about 63%). Two quiet-hour searches at 97% and 83% moved the expected share to 87% within one load, and a normal search was then judged short and searched again as two halves: two extra searches, about 586,000 records downloaded twice. The stored share now carries the weight of 2,000,000 records, shared among a load's record types when it searches each on its own. A load that is stopped no longer stores its share (resumed, it would count its searches twice).
+- **docs said OneDrive is left out by its service label alone.** README, SOURCES and DECISIONS now say what is checked and how.
+
+### Known limits
+
+- **The automatic search size has not run against a live tenant.** Its arithmetic and the pipeline's choice are tested; the mock service stands in for Purview. It applies only where `RecordsPerSearch` is `Auto`, 0 or not set, and every installation made before 1.1.17 has a number stored.
+- **One share of Microsoft's count is kept for a whole source.** Whether quiet hours run near 100% and busy hours near 63% was not measured; if so, a quiet-hour search can still be judged against the wrong share, only less easily.
+- **Tidying the search index was tried on 600,000 rows** (12 small row groups became 2). Its time on hundreds of millions of records, where hundreds of row groups are small, was not measured, which is why the load leaves an index of 50 million records or more to be tidied by hand. Under that it runs at the end of a load, inside the load's run.
+- **Sizing from the busiest load costs searches in quiet hours.** With a fixed `RecordsPerSearch`, a source ten times quieter at night is searched at night in the short windows its day needs: up to about twice the searches a day for that source. Watch "Searches" on Health after the upgrade; raise `RecordsPerSearch` or `MaxSubmissionsPer24h` if the day's searches run out.
+- **The stored share of Microsoft's count still drifts with the time of day.** Several quiet loads in a row raise it (about 0.63 to 0.82 over eight night loads of 200,000 records, by arithmetic), and the first busy searches after that can again be judged short and searched as halves until about a million records have corrected it. Not measured on a tenant.
+- **Under `Auto`, whether a load searches each record type on its own is still decided against 1,000,000 records**, not the size the load chooses. `-RecordsPerSearch` takes 0 for `Auto`, not the word.
+- **`audit.usp_RemoveLeftOutRecords` was tested on a handful of records.** Finding personal-site records reads every held record of the source, and its time on hundreds of millions was not measured: run the count first, in a quiet hour. Each run finds them again before it deletes, and the list it keeps while it works can take several GB of tempdb. A batch of 50,000 can lock the record table for as long as it takes, so a search waits for it unless the database has read-committed snapshot on (the installer turns it on where it can). It deletes for good.
+- **A personal site is told by `-my.sharepoint` in the host**, compared as the database compares text: on a case-sensitive database a host written in capitals is kept. A record with neither a site nor an item address is kept. Records already held that have no Location filled are judged by their item's address.
+- **The noise rules' names come from one installation's counts.** Whether those activities are noise for you is yours to decide; they are off.
+- **The installer turns background statistics on at every run** where it finds them off; an administrator who wants them off turns them off again after an upgrade.
+- **Health does not show free space on the disk**, only free space inside the files: the site's account may not read the server.
+- **A million-row export was not timed.** On a database of 94,000 records an export of 82,338 rows took 2.6 seconds; at hundreds of millions of records the search behind it decides the time. Large results now go to the background, which has an hour.
+- **"All users under" has still not been run against a real domain** (the build machine is not in one), as in 1.1.16.
+- **`Check-ServerActivity.sql` without server rights was tried as a database user without a login**, not with a real limited login on SQL Server 2022.
+- **Not built, from the same list of nineteen:** merging during a backfill's download (2), reading back fewer hours (4), optional record-table indexes (5), a columnstore for the big field table (6), and Power Platform's name-and-value list (7). Each waits for measurements.
 
 ## 1.1.16 - 2026-12-23
 

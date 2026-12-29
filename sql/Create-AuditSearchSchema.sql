@@ -95,8 +95,11 @@ GO
     record's Workload), record types, operations, comma-separated, any of them
     empty but not all. RequiredService is checked exactly at the merge, because
     a service filter is not an equality test: the SharePoint source keeps only
-    records whose service is SharePoint, which is what keeps OneDrive out (both
-    share the record type SharePointFileOperation). */
+    records whose service is SharePoint (both share the record type
+    SharePointFileOperation). That alone does not keep OneDrive out: Microsoft
+    files some activity on personal sites under the service SharePoint, so the
+    source also leaves out records on a personal site (ExcludePersonalSites,
+    below). */
 IF OBJECT_ID(N'audit.Source', N'U') IS NULL
     CREATE TABLE audit.Source
     (
@@ -121,7 +124,7 @@ INSERT INTO audit.Source (SourceKey, DisplayName, Services, RecordTypes, Operati
 SELECT v.SourceKey, v.DisplayName, v.Services, v.RecordTypes, v.Operations, v.RequiredService, v.SortOrder, v.Note
 FROM (VALUES
     ('SharePoint', N'SharePoint', N'SharePoint', NULL, NULL, 'SharePoint', 10,
-        N'Every record whose service is SharePoint: files, sharing, lists, sites, permissions, pages. OneDrive is a different service and is left out.'),
+        N'Every record whose service is SharePoint: files, sharing, lists, sites, permissions, pages. OneDrive is left out: another service, and records on personal sites.'),
     ('PowerBI', N'Power BI', NULL, N'PowerBIAudit,PowerBIDlp', NULL, NULL, 20,
         N'Power BI activity: reports viewed, exports, shares, dataset and workspace changes.'),
     ('PowerPlatform', N'Power Apps, Power Automate, Power Pages and admin', NULL,
@@ -140,6 +143,25 @@ GO
    leaving the time before it unloaded. It has no effect once the source's data reaches past it. */
 IF COL_LENGTH(N'audit.Source', N'SkipToUtc') IS NULL
     ALTER TABLE audit.Source ADD SkipToUtc DATETIME2(0) NULL;
+GO
+
+/*  Leave out records on a personal (OneDrive) site: those whose site address has a host ending in
+    -my.sharepoint.<something>, as https://contoso-my.sharepoint.com/personal/someone has; a record that names no
+    site is judged by its item's address. The service label does not tell them apart: on a test tenant 1.4% to 2.4%
+    of the records labeled SharePoint sat on personal sites. On for the SharePoint source when the column is added, which
+    happens once; after that it is as an administrator leaves it (Admin > Sources, or
+    tools/Set-AuditSearchSource.ps1 -PersonalSites Exclude). Records already held stay until they age out, or until
+    audit.usp_RemoveLeftOutRecords removes them. */
+IF COL_LENGTH(N'audit.Source', N'ExcludePersonalSites') IS NULL
+BEGIN
+    /* Both or neither: a column added without its first value would leave SharePoint keeping them for good. */
+    SET XACT_ABORT ON;
+    BEGIN TRANSACTION;
+        ALTER TABLE audit.Source ADD ExcludePersonalSites BIT NOT NULL CONSTRAINT DF_Source_ExcludePersonalSites DEFAULT (0);
+        EXEC (N'UPDATE audit.Source SET ExcludePersonalSites = 1 WHERE SourceKey = ''SharePoint'' AND RequiredService = ''SharePoint'';');
+    COMMIT;
+    SET XACT_ABORT OFF;
+END;
 GO
 
 /* A source key names its shredded tables (shred.<key>, shred.<key>__<list>): a letter, then letters, digits and single
@@ -178,6 +200,29 @@ BEGIN
     VALUES ('SharePoint', 'UserId', N'app@sharepoint', N'SharePoint''s own app-only account: background jobs, not a person.'),
            ('SharePoint', 'UserId', N'SHAREPOINT\system', N'SharePoint''s system account: timer jobs and maintenance.');
     INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'ExclusionRulesSeededUtc', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126));
+END;
+GO
+
+/*  Activities that are mostly noise, offered as rules that are OFF: an administrator who does not want them
+    switches a rule on (Admin > Sources). Microsoft's search cannot leave an activity out, so a rule saves merge
+    time and storage, not download time. Added once, under a mark of their own, and only where no rule for the
+    same activity is there already. Measured on a busy tenant: the SharePoint ones were about 12% of its records,
+    ApiEndpointCallEvent 87% of Power Platform's. */
+IF NOT EXISTS (SELECT 1 FROM audit.PipelineSetting WHERE Name = N'NoiseRulesSeededUtc')
+BEGIN
+    INSERT INTO audit.ExclusionRule (SourceKey, Field, MatchValue, Enabled, Note)
+    SELECT v.SourceKey, 'Operation', v.MatchValue, 0, v.Note
+    FROM (VALUES
+        ('SharePoint', N'PagePrefetched', N'Off as shipped. A page the browser fetched ahead of the reader, not one somebody opened.'),
+        ('SharePoint', N'FileAccessedExtended', N'Off as shipped. The same person reading the same file again within hours; FileAccessed records the first.'),
+        ('SharePoint', N'FileModifiedExtended', N'Off as shipped. The same person changing the same file again within hours; FileModified records the first.'),
+        ('SharePoint', N'PageViewedExtended', N'Off as shipped. The same person viewing the same page again within hours; PageViewed records the first.'),
+        ('SharePoint', N'PreAuthTokenUsedExtended', N'Off as shipped. Repeated use of a pre-authenticated link by the same person.'),
+        ('PowerPlatform', N'ApiEndpointCallEvent', N'Off as shipped. One record for each web call a connector makes: very many, and none names what a person did.')
+    ) AS v (SourceKey, MatchValue, Note)
+    WHERE EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey)
+      AND NOT EXISTS (SELECT 1 FROM audit.ExclusionRule AS r WHERE r.Field = 'Operation' AND r.MatchValue = v.MatchValue AND (r.SourceKey IS NULL OR r.SourceKey = v.SourceKey));
+    INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'NoiseRulesSeededUtc', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126));
 END;
 GO
 

@@ -78,6 +78,60 @@ else
     </div>
 }
 
+<h2>Load pace</h2>
+@if (Model.Pace.Count == 0)
+{
+    <p class="empty">@(Model.Waiting.Any(w => w.Contains("pace")) ? "Not shown this time." : "No load has merged yet.")</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">Load</th><th scope="col">Source</th><th scope="col">Merged</th><th scope="col" class="num">Records downloaded</th><th scope="col" class="num">Hours of data</th><th scope="col" class="num">Records per hour of data</th><th scope="col" class="num">Start to merged</th><th scope="col" class="num">Records per hour of that</th><th scope="col" class="num">Searches</th></tr></thead>
+        <tbody>
+        @foreach (var l in Model.Pace)
+        {
+            <tr>
+                <td>@l.LoadId</td><td>@l.SourceKey</td><td class="nowrap">@T(l.MergedUtc)</td>
+                <td class="num">@Plain.Count(l.Records)</td>
+                <td class="num">@l.DataHours.ToString("N1", System.Globalization.CultureInfo.InvariantCulture)</td>
+                <td class="num">@Plain.Count(l.RecordsPerDataHour)</td>
+                <td class="num nowrap">@(l.ElapsedMinutes / 60)h @(l.ElapsedMinutes % 60)m</td>
+                <td class="num">@Plain.Count(l.RecordsPerRunHour)</td>
+                <td class="num @(l.OneSearch ? "bad" : "")">@(l.Searches > 0 ? Plain.Count(l.Searches) : "-")@(l.OneSearch ? " (one search)" : "")</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+    <p class="hint">"Records per hour of data" is how busy the source was; "Start to merged" is the time from the load's start to the end of its merge: download, merge, and any time the load stood stopped before it was resumed. A load of over 1,000,000 records sent as one search is marked: Purview answers one big search slowly, so set RecordsPerSearch lower, or to Auto.</p>
+}
+
+<h2>Database size</h2>
+@if (Model.Files.Count == 0)
+{
+    <p class="empty">Not shown this time.</p>
+}
+else
+{
+    <div class="tablewrap">
+    <table>
+        <thead><tr><th scope="col">File</th><th scope="col">Kind</th><th scope="col" class="num">Size</th><th scope="col" class="num">Used</th><th scope="col" class="num">Free inside the file</th><th scope="col">Grows by</th></tr></thead>
+        <tbody>
+        @foreach (var f in Model.Files)
+        {
+            <tr>
+                <td>@f.Name</td><td>@(f.Type == "LOG" ? "Log" : "Data")</td>
+                <td class="num">@Plain.Megabytes(f.SizeMB)</td><td class="num">@Plain.Megabytes(f.UsedMB)</td><td class="num">@Plain.Megabytes(Math.Max(0, f.SizeMB - f.UsedMB))</td>
+                <td class="@(f.GrowthWarning is null ? "" : "bad")">@(f.GrowthPercent > 0 ? $"{f.GrowthPercent}%" : f.GrowthMB > 0 ? Plain.Megabytes(f.GrowthMB) : "nothing")@(f.GrowthWarning is { } w ? $": {w}" : "")</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+    <p class="hint">A record takes about 4.6 KB with its searchable fields: 300 million records come to about 1.4 TB. Free space on the disk itself is not shown here; the database server's own monitoring has it.</p>
+}
+
 <h2>Pipeline runs</h2>
 @if (Model.Runs.Count == 0)
 {

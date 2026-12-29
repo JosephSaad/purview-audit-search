@@ -11,8 +11,10 @@
       3. Leaves out, and counts by reason in audit.LoadExclusion:
            - records older than the retention boundary (audit.RetentionCutoffUtc);
            - records of another service than the source requires. This is the
-             exact check behind the search's service filter, and what keeps
-             OneDrive out of the SharePoint source;
+             exact check behind the search's service filter;
+           - records on a personal (OneDrive) site, where the source leaves
+             them out (audit.Source.ExcludePersonalSites): Microsoft files
+             some of them under the service SharePoint;
            - records an enabled exclusion rule matches.
       4. Skips the records audit.AuditRecord already holds. Every load searches
          a lookback again, because Purview can deliver a record hours after the
@@ -271,6 +273,21 @@ BEGIN
         DELETE FROM #cand WHERE Service IS NOT NULL AND Service <> @required;
     END;
 
+    /* Records on a personal (OneDrive) site, where the source leaves them out: the host of the record's site, or
+       with no site of its item, holds -my.sharepoint (as contoso-my.sharepoint.com, or -my.sharepoint-mil.us). Microsoft files some of these under the
+       service SharePoint, so the test above keeps them. The same test as audit.usp_RemoveLeftOutRecords. */
+    IF EXISTS (SELECT 1 FROM audit.Source WHERE SourceKey = @source AND ExcludePersonalSites = 1)
+    BEGIN
+        DELETE c
+        FROM #cand AS c
+        CROSS APPLY (SELECT ISNULL(c.Location, c.ObjectId) AS Address) AS x
+        WHERE x.Address LIKE N'https://%-my.sharepoint[.-]%'
+          AND CHARINDEX(N'-my.sharepoint', x.Address) < CHARINDEX(N'/', x.Address + N'/', 9);   -- in the host, not later in the address
+        DECLARE @personal BIGINT = @@ROWCOUNT;
+        IF @personal > 0
+            INSERT INTO #out (Reason, Records) VALUES (N'Site: OneDrive personal site', @personal);
+    END;
+
     /* Exclusion rules, one at a time in RuleId order, so each record is counted under the first rule that matches it. */
     DECLARE @ruleId INT, @field VARCHAR(16), @value NVARCHAR(512), @n BIGINT;
     DECLARE rules CURSOR LOCAL FAST_FORWARD FOR
@@ -432,28 +449,88 @@ GO
    Server's background task gets to them, and those are read many times more slowly (30 million rows: 15 GB
    uncompressed, 0.4 GB compressed). REORGANIZE is online: searches go on while it runs.
 
-   Does nothing when fewer than @MinOpenRows rows wait, when the index is not there, or when the setting
-   CompressSearchIndex is 0 in audit.PipelineSetting.
+   Compressing each load's rows at once leaves the index in many small row groups (a third of them under 100,000
+   rows on a database of 237 million records), and a search reads every group. So it also tidies: once
+   @MinSmallGroups compressed row groups hold under 100,000 rows each, a plain REORGANIZE joins them into full
+   ones, online as well. It does that again only when half as many more small groups have gathered than the last tidy
+   left (kept in the setting SearchIndexSmallGroups), so a database whose groups cannot be joined (records split
+   by day: a day's groups stay in its partition) is not reorganized after every load for nothing.
+
+   The tidying is not timed on a very large index, and it runs inside the load. So, with the setting
+   TidySearchIndex not there, it is done only while the index holds under 50 million records (and compressing is
+   not turned off); TidySearchIndex = 1 does it at any size, 0 never. A database owner can also run it by hand at
+   a quiet time: EXEC audit.usp_CompressSearchIndex @Tidy = 1;
+
+   Does nothing when the index is not there. The setting CompressSearchIndex = 0 turns the compressing off,
+   in audit.PipelineSetting.
    ============================================================================================================ */
 CREATE OR ALTER PROCEDURE audit.usp_CompressSearchIndex
-    @MinOpenRows BIGINT = 100000
+    @MinOpenRows    BIGINT = 100000,
+    @MinSmallGroups INT    = 20,
+    @Tidy           BIT    = NULL    -- 1: tidy now whatever the setting and the size; 0: do not; not given: as the setting says
 AS
 BEGIN
     SET NOCOUNT ON;
     DECLARE @msg NVARCHAR(400), @open BIGINT = 0, @t DATETIME2(7) = SYSUTCDATETIME();
-    IF audit.SettingInt(N'CompressSearchIndex', 1) = 0 RETURN;
     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'CS_AuditRecord_Search') RETURN;
 
-    SELECT @open = ISNULL(SUM(g.total_rows), 0)
+    IF audit.SettingInt(N'CompressSearchIndex', 1) <> 0
+    BEGIN
+        SELECT @open = ISNULL(SUM(g.total_rows), 0)
+        FROM sys.dm_db_column_store_row_group_physical_stats AS g
+        JOIN sys.indexes AS i ON i.object_id = g.object_id AND i.index_id = g.index_id
+        WHERE g.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND g.state_desc IN (N'OPEN', N'CLOSED');
+        IF @open >= @MinOpenRows
+        BEGIN
+            SET @msg = CONCAT(N'Search index: compressing ', FORMAT(@open, 'N0'), N' record(s) not yet compressed (searches go on meanwhile)...');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            ALTER INDEX CS_AuditRecord_Search ON audit.AuditRecord REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+            SET @msg = CONCAT(N'Search index: compressed in ', DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s.');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END;
+    END;
+
+    DECLARE @tidySetting INT = ISNULL(CAST(@Tidy AS INT), audit.SettingInt(N'TidySearchIndex', -1));   -- -1: not set
+    IF @tidySetting = 0 RETURN;
+    IF @tidySetting = -1 AND audit.SettingInt(N'CompressSearchIndex', 1) = 0 RETURN;   -- an index left alone on purpose stays alone
+    DECLARE @small INT = 0, @groups INT = 0, @held BIGINT = 0, @left INT = audit.SettingInt(N'SearchIndexSmallGroups', 0);
+    SELECT @groups = COUNT(*), @held = ISNULL(SUM(g.total_rows), 0),
+           @small = ISNULL(SUM(CASE WHEN g.total_rows - ISNULL(g.deleted_rows, 0) < 100000 THEN 1 ELSE 0 END), 0)
     FROM sys.dm_db_column_store_row_group_physical_stats AS g
     JOIN sys.indexes AS i ON i.object_id = g.object_id AND i.index_id = g.index_id
-    WHERE g.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND g.state_desc IN (N'OPEN', N'CLOSED');
-    IF @open < @MinOpenRows RETURN;
+    WHERE g.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND g.state_desc = N'COMPRESSED';
+    IF @tidySetting = -1 AND @held >= 50000000
+    BEGIN
+        IF @small >= @MinSmallGroups AND @small >= @left + @MinSmallGroups / 2
+        BEGIN
+            SET @msg = CONCAT(N'Search index: ', @small, N' of its ', @groups, N' row groups hold under 100,000 records. Not joined by the load on an index this large: run EXEC audit.usp_CompressSearchIndex @Tidy = 1; at a quiet time, or set TidySearchIndex to 1.');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END;
+        RETURN;
+    END;
+    /* Fewer small groups than the last tidy left (a purge emptied some): remember the lower count, or the next
+       tidy would wait for groups that are no longer there. */
+    IF @small < @left
+    BEGIN
+        UPDATE audit.PipelineSetting SET Value = CONVERT(NVARCHAR(20), @small), UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME() WHERE Name = N'SearchIndexSmallGroups';
+        SET @left = @small;
+    END;
+    IF @small < @MinSmallGroups OR @small < @left + @MinSmallGroups / 2 RETURN;
 
-    SET @msg = CONCAT(N'Search index: compressing ', FORMAT(@open, 'N0'), N' record(s) not yet compressed (searches go on meanwhile)...');
+    SET @t = SYSUTCDATETIME();
+    SET @msg = CONCAT(N'Search index: ', @small, N' of its ', @groups, N' row groups hold under 100,000 records; joining them (searches go on meanwhile)...');
     RAISERROR(@msg, 0, 1) WITH NOWAIT;
-    ALTER INDEX CS_AuditRecord_Search ON audit.AuditRecord REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
-    SET @msg = CONCAT(N'Search index: compressed in ', DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s.');
+    ALTER INDEX CS_AuditRecord_Search ON audit.AuditRecord REORGANIZE;
+
+    SELECT @groups = COUNT(*), @left = ISNULL(SUM(CASE WHEN g.total_rows - ISNULL(g.deleted_rows, 0) < 100000 THEN 1 ELSE 0 END), 0)
+    FROM sys.dm_db_column_store_row_group_physical_stats AS g
+    JOIN sys.indexes AS i ON i.object_id = g.object_id AND i.index_id = g.index_id
+    WHERE g.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND g.state_desc = N'COMPRESSED';
+    MERGE audit.PipelineSetting WITH (HOLDLOCK) AS s
+    USING (SELECT N'SearchIndexSmallGroups' AS Name, CONVERT(NVARCHAR(20), @left) AS Value) AS v ON s.Name = v.Name
+    WHEN MATCHED THEN UPDATE SET Value = v.Value, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME()
+    WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (v.Name, v.Value);
+    SET @msg = CONCAT(N'Search index: tidied in ', DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s: ', @groups, N' row groups, ', @left, N' of them small.');
     RAISERROR(@msg, 0, 1) WITH NOWAIT;
 END;
 GO

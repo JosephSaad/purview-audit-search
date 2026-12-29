@@ -299,7 +299,13 @@ public class PageTests : IClassFixture<PreviewFactory>
         var sources = await Get("/Admin/Sources");
         Assert.Contains("app@sharepoint", sources);
         Assert.Contains("Start a source's first load", sources);
-        await Get("/Admin/Health");
+        Assert.Contains("Personal (OneDrive) sites", sources);
+        Assert.Contains("handler=PersonalSites", sources);
+        var health = await Get("/Admin/Health");
+        Assert.Contains("Load pace", health);
+        Assert.Contains("1 (one search)", health);                    // a load of over a million records sent as one search is marked
+        Assert.Contains("20.0 GB", health);
+        Assert.Contains("grows 64 MB at a time, small for its size", health);
         Assert.Contains("Search", await Get("/Admin/Log"));
     }
 
@@ -314,6 +320,65 @@ public class PageTests : IClassFixture<PreviewFactory>
         var m = new HttpRequestMessage(HttpMethod.Get, "/Exports?handler=Download&id=1");
         m.Headers.Add("Sec-Fetch-Site", "cross-site"); m.Headers.Add("Sec-Fetch-Mode", "navigate"); m.Headers.Add("Sec-Fetch-Dest", "document");
         Assert.Equal(HttpStatusCode.Forbidden, (await _client.SendAsync(m)).StatusCode);   // a download is an export: never from another site
+    }
+
+    [Theory]
+    [InlineData(100_000, 99_999, false, false)]
+    [InlineData(100_000, 100_000, false, true)]
+    [InlineData(600_000, 500_001, true, true)]   // more than the count goes to: large
+    [InlineData(0, 5_000_000, true, false)]      // 0: the direct download is always offered
+    public void A_large_result_is_exported_in_the_background(long limit, long matches, bool capped, bool expected) =>
+        Assert.Equal(expected, AuditSearch.Pages.IndexModel.SendToBackground(limit, matches, capped));
+
+    [Theory]
+    [InlineData(100_000, 100_000)]
+    [InlineData(1, 10_000)]            // never under the page's own 10,000
+    [InlineData(0, 10_000)]
+    [InlineData(5_000_000, 500_000)]   // never over what the procedure counts to
+    public void The_page_counts_far_enough_to_know_a_large_result(long setting, int expected) =>
+        Assert.Equal(expected, SearchService.PageCountCap(setting));
+
+    [Fact]
+    public async Task A_large_result_offers_the_background_export_and_queues_it()
+    {
+        using var small = _factory.WithWebHostBuilder(b => b.UseSetting("AuditSearch:BackgroundExportRows", "1"));
+        var client = small.CreateClient(new() { AllowAutoRedirect = false });
+        var page = await client.GetStringAsync("/?run=1&Range=7d");
+        Assert.Contains("Export CSV in the background:", page);
+        var forms = System.Text.RegularExpressions.Regex.Matches(page, "<form[^>]*action=\"([^\"]*handler=QueueExport[^\"]*)\"")
+                          .Select(m => WebUtility.HtmlDecode(m.Groups[1].Value)).ToList();
+        Assert.Equal(2, forms.Count);
+        Assert.Single(forms, f => f.Contains("raw=True", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain("handler=Export", page);                 // the direct links are not offered beside it
+        var token = System.Text.RegularExpressions.Regex.Match(page, "name=\"__RequestVerificationToken\" type=\"hidden\" value=\"([^\"]+)\"").Groups[1].Value;
+        var posted = await client.PostAsync(forms.Single(f => f.Contains("raw=True", StringComparison.OrdinalIgnoreCase)),
+            new FormUrlEncodedContent([new KeyValuePair<string, string>("__RequestVerificationToken", token)]));
+        Assert.Equal(HttpStatusCode.Redirect, posted.StatusCode);
+        Assert.Contains("/Exports", posted.Headers.Location!.ToString());
+        // The default leaves an ordinary result its direct links.
+        var usual = await _factory.CreateClient().GetStringAsync("/?run=1&Range=7d");
+        Assert.Contains("handler=Export", usual);
+        Assert.DoesNotContain("Export CSV in the background:", usual);
+    }
+
+    [Fact]
+    public void Health_marks_a_big_load_sent_as_one_search_and_a_small_growth_step()
+    {
+        var t = DateTime.UtcNow;
+        Assert.True(new LoadPaceRow(1, "SharePoint", t, 1_000_001, 24m, 120, 1).OneSearch);
+        Assert.False(new LoadPaceRow(1, "SharePoint", t, 1_000_000, 24m, 120, 1).OneSearch);
+        Assert.False(new LoadPaceRow(1, "SharePoint", t, 9_000_000, 24m, 120, 12).OneSearch);
+        var l = new LoadPaceRow(1, "SharePoint", t, 2_400_000, 24m, 120, 3);
+        Assert.Equal(100_000, l.RecordsPerDataHour);
+        Assert.Equal(1_200_000, l.RecordsPerRunHour);
+        Assert.Equal(0, new LoadPaceRow(1, "PowerBI", t, 0, 0m, 0, 0).RecordsPerDataHour);
+        Assert.Null(new DatabaseFileRow("d", "ROWS", 648, 600, 64, 0).GrowthWarning);                // small file: any step will do
+        Assert.Contains("set 1024 MB", new DatabaseFileRow("d", "ROWS", 1_048_576, 900_000, 64, 0).GrowthWarning);
+        Assert.Contains("fixed step (512 MB)", new DatabaseFileRow("l", "LOG", 20_480, 100, 0, 10).GrowthWarning);
+        Assert.Null(new DatabaseFileRow("d", "ROWS", 1_048_576, 900_000, 1024, 0).GrowthWarning);
+        Assert.Contains("does not grow", new DatabaseFileRow("d", "ROWS", 100, 50, 0, 0).GrowthWarning);
+        Assert.Equal("648 MB", Plain.Megabytes(648));
+        Assert.Equal("1.09 TB", Plain.Megabytes(1_142_947));
     }
 
     [Fact]

@@ -87,10 +87,17 @@ Each of these was chosen to keep the build moving. Say so if one is wrong; each 
 
 ## Hypotheses about Microsoft's data
 
-None of these has been checked against a live tenant. Each is checked in the first-install steps in
-DEPLOYMENT.md, and each can be corrected in `audit.Source` without a code change, except the last.
+Except where it says so, none of these has been checked against a live tenant. Each is checked in the
+first-install steps in DEPLOYMENT.md, and each can be corrected in `audit.Source` without a code change, except
+the last.
 
-1. OneDrive records carry a service of `OneDrive`, not `SharePoint`, in the audit search's result.
+1. OneDrive records carry a service of `OneDrive`, not `SharePoint`, in the audit search's result. **Checked in
+   1.1.17 on one tenant, and only partly true.** In an unfiltered 7-day sample (13,869 records), 3,818 records
+   carried `OneDrive`, nearly all on personal sites; but 76 of the 3,190 records labelled `SharePoint` (2.4%)
+   were on a personal site too, with service, workload and record type all `SharePoint`. A search for service
+   `SharePoint` returns those and none labelled `OneDrive`, so the merge's service test alone left OneDrive
+   activity in. The source now also leaves out records whose site is on the tenant's `-my.sharepoint` host
+   (`ExcludePersonalSites` in `audit.Source`, on for SharePoint).
 2. The record-type names the audit search accepts for Power Platform: `PowerAppsApp`, `PowerAppsPlan`,
    `PowerAppsResource`, `MicrosoftFlow`, `PowerPagesSite`, `PowerPlatformAdminDlp`,
    `PowerPlatformAdminEnvironment`, `PowerPlatformAdministratorActivity`, `PowerBIAudit`, `PowerBIDlp`, `CRM`.
@@ -108,6 +115,20 @@ DEPLOYMENT.md, and each can be corrected in `audit.Source` without a code change
 4. **A heavy search is offered to the background, not sent there.** Opening a page starts no work: the person presses the button.
 5. **The site index is keyed on the first 400 characters of the site** (`LocationKey`, a computed column): an index key holds 1,700 bytes and a Location may be 1,000 characters.
 6. **`production.settings.psd1` holds no secret** and is not in source control; it is read as data (`Import-PowerShellDataFile`), never run.
+
+## Decided in 1.1.17 (2026-12-28), from a measured load
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | **The load chooses the size of a search, where `RecordsPerSearch` is `Auto`, 0 or not set.** It aims for up to 12 searches a load (what runs at once), spends at most half of the day's searches that this load's share of the day allows, and stays between 100,000 and 1,000,000 records a search. | Measured: loads sent as one search ran at 0.8 to 1.0 million records an hour, loads of 7 to 11 searches at 1.65 to 1.84 million, with 28 of 180 daily searches in use. An installation that has a number stored keeps it: the choice is only made where nobody made one. |
+| 2 | **A search's length comes from the busiest of the source's loads in the 14 days before the load's range**, not the last load, and the busiest counts for at most three times the second busiest. | A weekend load sized Monday's searches ten times too long. Sizing too short costs a few searches; too long costs a search over Microsoft's record limit, thrown away and searched again. |
+| 3 | **The stored share of Microsoft's count carries the weight of 2,000,000 records** when a load starts. | Two quiet-hour searches at 97% and 83% moved the expected share from 63% to 87%, and a normal search was then judged short and searched again as halves. |
+| 4 | **A personal (OneDrive) site is told by its host**, `-my.sharepoint` before the first `/` of the record's site (or of its item when it has no site), not by service, record type or operation. | Nothing else in the record tells them apart (hypothesis 1 above). A team site whose file name holds those words is kept. |
+| 5 | **Rules for noisy activities are shipped off.** | What is noise is the customer's call: `PagePrefetched` and the `...Extended` activities were about 12% of SharePoint on one installation, `ApiEndpointCallEvent` 87% of Power Platform. Purview's search cannot leave them out, so a rule saves merge time and storage, not download time. |
+| 6 | **Removing records already held is a procedure a database owner runs** (`audit.usp_RemoveLeftOutRecords`), report first, never the site or the load. | It deletes records for good. It refuses while a load is unfinished. |
+| 7 | **The search index is tidied with a plain `REORGANIZE` after a load**, only when 20 or more small row groups are there and at least 10 more than the last tidy left, and by the load itself only while the index holds under 50 million records (above that by hand, or with `TidySearchIndex` = 1: its time there was not measured). | Tried: 12 loads of 50,000 rows left 12 small row groups; a plain reorganize joined them into 2, online. The count it left is kept so a tidy that cannot improve things is not run after every load. |
+| 8 | **The installer sets the growth step only on a database it creates**, and says what to run on an existing one. | Changing a running database's files is the owner's call. |
+| 9 | **Not built, by decision:** letting the merge keep up with the download during a backfill, reading back fewer hours, making little-used indexes optional, a columnstore for the big field table, and not splitting Power Platform's name-and-value list. | Each needs measurements that do not exist yet; the list on the 1.1.16 release says which. |
 
 ## Asked and answered in 1.1.16 (2026-12-23)
 
