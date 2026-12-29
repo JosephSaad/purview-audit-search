@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.19 - not released
+## 1.1.19 - 2026-12-29
 
 The search form uses the names of Purview's own audit search, its dates and times are simpler to set, an environment can be found by its address, and the top bar stays in view.
 
