@@ -195,11 +195,10 @@ else
         <div class="row">
             <label>Users <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
             <label>Item name <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
-            <label>Site, workspace or environment name <input name="Location" value="@q.Location" placeholder="https://contoso.sharepoint.com/sites/finance*" maxlength="1000" /></label>
-            <label>Environment address <input name="Environment" value="@q.Environment" placeholder="https://contoso.crm.dynamics.com" maxlength="1000" /></label>
+            <label>Site, workspace, or environment <input name="Location" value="@(q.Location ?? q.Environment)" placeholder="Address or name" maxlength="1000" /></label>
             <label>IP address <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
         </div>
-        <p class="hint">These match exactly; end a value with * to match what starts with it. A site matches with or without its last "/". An environment address is matched by its start and finds Dataverse records, the ones that name it; a page's address copied from the browser works too.</p>
+        <p class="hint">These match exactly; end a value with * to match what starts with it. For a place, give a SharePoint site's address (https://contoso.sharepoint.com/sites/finance), a Power BI workspace or environment by name, or a Dataverse environment's address (https://contoso.crm.dynamics.com), which may be copied from any of its pages.</p>
     </fieldset>
 
     <details class="band refineband" open="@(q.F.Count > 0)">

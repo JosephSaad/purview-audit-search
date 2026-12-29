@@ -97,8 +97,9 @@ public sealed class SearchCriteria
     public List<string> Ops { get; set; } = [];
     public string? User { get; set; }
     public string? Item { get; set; }
+    /// <summary>The form's one box for a place: a site, a workspace, an environment's name, or a Dataverse environment's address.</summary>
     public string? Location { get; set; }
-    /// <summary>A Dataverse environment's address, or its start: https://contoso.crm.dynamics.com.</summary>
+    /// <summary>The address of a Dataverse environment (https://contoso.crm.dynamics.com), when that is what the place box held.</summary>
     public string? Environment { get; set; }
     public string? ObjectContains { get; set; }
     public string? ClientIp { get; set; }
@@ -134,6 +135,14 @@ public sealed class SearchCriteria
         return Clean(s, 400);
     }
 
+    /// <summary>
+    /// The place typed is a Dataverse environment's address, told by its host (crm4.dynamics.com and the like, and the
+    /// government and China clouds'). Records keep that address apart from the environment's name.
+    /// </summary>
+    static bool IsEnvironmentAddress(string? address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var u)
+        && System.Text.RegularExpressions.Regex.IsMatch(u.Host, @"\.crm\d*\.(dynamics\.com|dynamics\.cn|microsoftdynamics\.us|appsplatform\.us)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     /// <summary>The refine rows with the environment's address, which is searched as one more of them.</summary>
     public List<FilterInput> AllFilters() => Environment is null ? F
         : [new FilterInput { Field = EnvironmentElement, Op = "starts", Value = Environment }, .. F];
@@ -158,6 +167,10 @@ public sealed class SearchCriteria
             filters.Insert(0, fieldValue.EndsWith('*')
                 ? new FilterInput { Field = field, Op = "starts", Value = fieldValue.TrimEnd('*') }
                 : new FilterInput { Field = field, Op = "is", Value = fieldValue });
+        /* One box takes every place: an environment's address is searched as the address, anything else as the place. */
+        var place = Clean(Location, 1000);
+        var address = place is null ? Address(Environment) : Address(place) is { } a && IsEnvironmentAddress(a) ? a : null;
+        if (address is not null) place = null;
         var from = Moment(FromDay, FromTime, From);
         var to = Moment(ToDay, ToTime, To);
         var range = Clean(Range, 8);
@@ -168,7 +181,7 @@ public sealed class SearchCriteria
             From = from, To = to, Range = range, Source = source, Kind = kind,
             Operation = Names(Operation) is { Count: > 0 } names ? string.Join(", ", names) : null,
             Ops = Ops.Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.Ordinal).Take(MaxOperations + 1).ToList(),
-            User = Clean(User, 512), Item = Clean(Item, 400), Location = Clean(Location, 1000), Environment = Address(Environment), ObjectContains = Clean(ObjectContains?.Trim().Trim('*'), 400),   // it matches any part already: a * typed at an end, as in Purview, adds nothing
+            User = Clean(User, 512), Item = Clean(Item, 400), Location = place, Environment = address, ObjectContains = Clean(ObjectContains?.Trim().Trim('*'), 400),   // it matches any part already: a * typed at an end, as in Purview, adds nothing
            
             ClientIp = Clean(ClientIp, 128), RecordId = Clean(RecordId, 64), F = filters,
         };
@@ -212,7 +225,7 @@ public sealed class SearchCriteria
             if (From is { } f) d["From"] = f.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
             if (To is { } t) d["To"] = t.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
         }
-        Add("Source", Source); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location); Add("Environment", Environment);
+        Add("Source", Source); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location ?? Environment);
         Add("ObjectContains", ObjectContains); Add("ClientIp", ClientIp); Add("RecordId", RecordId);
         for (var i = 0; i < Ops.Count; i++) d[$"Ops[{i}]"] = Ops[i];
         for (var i = 0; i < F.Count; i++)

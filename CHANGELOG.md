@@ -2,13 +2,13 @@
 
 ## 1.1.19 - not released
 
-The search form uses the names of Purview's own audit search, its dates and times are simpler to set, an environment can be searched by its address, and the top bar stays in view.
+The search form uses the names of Purview's own audit search, its dates and times are simpler to set, an environment can be found by its address, and the top bar stays in view.
 
 **Install over 1.1.17 or 1.1.18:** rebuild the site and install it over itself on each web server (minutes). The database and the job server's scripts are unchanged since 1.1.18. **Over 1.1.16 or older, the database first:** run the database installer of this release, then the site, then the job server's scripts, as the 1.1.17 and 1.1.18 notes below say; the new site's Health and Sources pages fail on a database from before 1.1.17.
 
 ### Added
 
-- **Environment address, a box of its own on the search form.** Give `https://contoso.crm.dynamics.com`, its start, or any page's address copied from the browser. It finds Dataverse records, the only ones that name the address, and chooses that service when none is chosen; with another service the page says so. Before, the address could be reached only as a refine row, and the place box wanted the environment's internal name. Exports, saved searches, the background export and the access log carry it.
+- **"Site, workspace, or environment" takes a Dataverse environment's address too.** Give `https://contoso.crm.dynamics.com`, or any of its pages' addresses copied from the browser. It finds Dataverse records, the only ones that name the address, and chooses that service when none is chosen; with another service the page says so. Sites, workspaces and environment names are searched as before. Before, the box wanted the environment's internal name, and the address could be reached only as a refine row. Exports, saved searches, the background export and the access log carry it.
 
 ### Changed
 
@@ -26,6 +26,7 @@ The search form uses the names of Purview's own audit search, its dates and time
 - **How the date itself is written** (month or day first) is still the browser's choice.
 - **The dates are fixed when the form opens.** A form left open for an hour still ends at the time it was opened: "Clear all" fills in new dates, and a quick range always ends now.
 - **An environment address reads every Dataverse record of the time range**, as a refine row does. Measured on 500,000 Dataverse records on an eight-core computer: about 0.7 seconds for all of them and 0.14 for one day, against 0.05 by the environment's internal name, which has an index. It grows with the records read, so on tens of millions keep the time range short or run it in the background.
+- **An environment's address must be whole** (`contoso.crm.dynamics.com`, not `contoso*`): it is told from other places by its ending. A part of it can be searched as a refine row.
 - **Results still show the environment's internal name**, not its address; the address is on the record's own page.
 - **Checked in a Chromium browser** (as Edge and Chrome are). Firefox and Safari were not tried.
 

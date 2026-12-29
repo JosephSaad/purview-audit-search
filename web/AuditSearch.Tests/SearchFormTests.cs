@@ -6,7 +6,7 @@ using Xunit;
 
 namespace AuditSearch.Tests;
 
-/// <summary>The search form's dates, times and environment address, on the real page.</summary>
+/// <summary>The search form's dates, times and place, on the real page.</summary>
 public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFactory>
 {
     readonly HttpClient _client = factory.CreateClient(new() { AllowAutoRedirect = false });
@@ -87,24 +87,48 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     [InlineData("contoso.crm.dynamics.com", "https://contoso.crm.dynamics.com")]
     [InlineData(" https://contoso.crm.dynamics.com/ ", "https://contoso.crm.dynamics.com")]
     [InlineData("https://contoso.crm.dynamics.com/main.aspx?appid=1&pagetype=entitylist", "https://contoso.crm.dynamics.com")]
-    [InlineData("https://contoso*", "https://contoso")]
+    [InlineData("contoso.crm4.dynamics.com/*", "https://contoso.crm4.dynamics.com")]
+    [InlineData("https://contoso.crm.microsoftdynamics.us", "https://contoso.crm.microsoftdynamics.us")]
+    [InlineData("https://contoso.sharepoint.com/sites/crm.dynamics.com", null)]   // told by the host, not by the text
+    [InlineData("https://contoso*", null)]
+    [InlineData("Contoso (default)", null)]
+    [InlineData("unqcontoso", null)]
     [InlineData("*", null)]
     [InlineData("  ", null)]
-    public void An_environment_address_is_read_as_records_hold_it(string typed, string? expected) =>
-        Assert.Equal(expected, new SearchCriteria { Environment = typed }.Normalized().Environment);
+    public void An_environment_address_in_the_place_box_is_read_as_records_hold_it(string typed, string? expected)
+    {
+        var q = new SearchCriteria { Location = typed }.Normalized();
+        Assert.Equal(expected, q.Environment);
+        Assert.Equal(expected is null && typed.Trim().Length > 0 ? typed.Trim() : null, q.Location);   // any other place is searched as it was typed
+        // Links and the background queue carry the same search, and a place chosen beside the results takes the address's turn.
+        Assert.Equal(expected ?? q.Location, q.RouteValues().GetValueOrDefault("Location"));
+        Assert.Equal(expected, q.Normalized().Environment);
+        Assert.Equal("unqcontoso", q.With(c => c.Location = "unqcontoso").RouteValues()["Location"]);
+    }
+
+    [Fact]
+    public async Task One_box_takes_a_site_a_workspace_or_an_environment()
+    {
+        var page = await Get("/?run=1&Range=7d&Location=contoso-test.crm.dynamics.com");
+        Assert.Contains("<label>Site, workspace, or environment <input name=\"Location\" value=\"https://contoso-test.crm.dynamics.com\"", page);
+        Assert.DoesNotContain("name=\"Environment\"", page);
+        // The environment's own name finds the same records as its address.
+        Assert.Equal(Found(page), Found(await Get("/?run=1&Range=7d&Source=Dataverse&Location=unqcontosotest")));
+        Assert.True(Found(await Get("/?run=1&Range=7d&Location=" + Uri.EscapeDataString("Contoso (default)"))) > 0);
+    }
 
     [Fact]
     public async Task An_environment_address_finds_that_environments_records_whatever_service_was_chosen()
     {
-        var page = await Get("/?run=1&Range=7d&Environment=contoso-test.crm.dynamics.com");
+        var page = await Get("/?run=1&Range=7d&Location=contoso-test.crm.dynamics.com");
         Assert.Contains("Everything in Dataverse, last 7 days, in the environment at https://contoso-test.crm.dynamics.com.", page);
         Assert.Contains("unqcontosotest", page);
         Assert.DoesNotContain("in unqcontoso<", page);
         Assert.Contains("Environment: https://contoso-test.crm.dynamics.com", page);           // the chip that removes it
-        Assert.Contains("Environment=https%3A%2F%2Fcontoso-test.crm.dynamics.com", page);      // paging and export keep it
+        Assert.Contains("Location=https%3A%2F%2Fcontoso-test.crm.dynamics.com", page);      // paging and export keep it
         Assert.Contains("<b>Environment address</b> https://contoso-test.crm.dynamics.com", await Get("/Admin/Log?Action=Search"));
         // The export of the same search holds the same records.
-        var csv = await Get("/?handler=Export&run=1&Range=7d&Environment=contoso-test.crm.dynamics.com");
+        var csv = await Get("/?handler=Export&run=1&Range=7d&Location=contoso-test.crm.dynamics.com");
         var found = int.Parse(Regex.Match(page, @"<strong>(\d+) record").Groups[1].Value);
         Assert.True(found > 0);
         Assert.Equal(found + 1, csv.Split("\r\n", StringSplitOptions.RemoveEmptyEntries).Length);
@@ -113,14 +137,14 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     [Fact]
     public async Task An_environment_address_with_another_service_says_which_service_has_it()
     {
-        var page = await Get("/?run=1&Range=7d&Source=SharePoint&Environment=contoso.crm.dynamics.com");
+        var page = await Get("/?run=1&Range=7d&Source=SharePoint&Location=contoso.crm.dynamics.com");
         Assert.Contains("Only Dataverse records name the address of their environment", page);
     }
 
     [Fact]
     public void The_address_goes_to_the_procedure_as_one_more_refine_row_and_survives_the_background_queue()
     {
-        var q = new SearchCriteria { Source = "Dataverse", Environment = "contoso.crm.dynamics.com", F = [new() { Field = "EntityName", Op = "is", Value = "account" }] }.Normalized();
+        var q = new SearchCriteria { Source = "Dataverse", Location = "contoso.crm.dynamics.com", F = [new() { Field = "EntityName", Op = "is", Value = "account" }] }.Normalized();
         var back = System.Text.Json.JsonSerializer.Deserialize<SearchCriteria>(System.Text.Json.JsonSerializer.Serialize(q, ExportJobs.Json), ExportJobs.Json)!.Normalized();
         Assert.Equal(q.FiltersJson(), back.FiltersJson());
         Assert.Contains("\"field\":\"InstanceUrl\",\"op\":\"starts\",\"value\":\"https://contoso.crm.dynamics.com\"", q.FiltersJson());

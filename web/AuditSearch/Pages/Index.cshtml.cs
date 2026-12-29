@@ -286,7 +286,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             if (Q.Source is null || !named.Contains(Q.Source))
             {
                 Error = named.Count == 0 ? "No record held so far names the address of its environment."
-                    : $"Only {Join(named.Select(SourceName), "and")} records name the address of their environment: choose that workload, or clear the environment address.";
+                    : $"Only {Join(named.Select(SourceName), "and")} records name the address of their environment: choose that workload, or clear \"Site, workspace, or environment\".";
                 return null;
             }
             if (Q.F.Count >= SearchCriteria.MaxFilters) { Error = $"With an environment address, use at most {SearchCriteria.MaxFilters - 1} refine rows."; return null; }
