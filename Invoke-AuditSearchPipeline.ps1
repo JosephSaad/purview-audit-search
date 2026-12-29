@@ -102,6 +102,15 @@ function Resolve-SettingNumber {
     return [pscustomobject]@{ Value = $n; Note = $null }
 }
 
+function Test-AutoSetting {
+    <# A setting left to the load to choose: not set, empty, the word Auto, or a number of 0 or less (0, 00, 0.0). Pure. #>
+    param([AllowNull()] $Value)
+    $v = ([string] $Value).Trim()
+    if ($v -eq '' -or $v -ieq 'auto') { return $true }
+    $n = 0.0
+    return ([double]::TryParse($v, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref] $n) -and $n -le 0)
+}
+
 function Get-PipelineNumber {
     <# A numeric setting from audit.PipelineSetting, held to what the load allows; a value it had to change is logged, and the run goes on. #>
     param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][double] $Default, [Parameter(Mandatory)][double] $Min, [Parameter(Mandatory)][double] $Max)
@@ -199,9 +208,12 @@ function Invoke-Main {
                 # The limits are the load's own (its parameters' ranges): a row outside them is brought inside, not left to fail the run.
                 LookbackHours = [int] (Get-PipelineNumber -Name 'LookbackHours' -Default 24 -Min 0 -Max 168)
                 MaxSubmissionsPer24h = [int] (Get-PipelineNumber -Name 'MaxSubmissionsPer24h' -Default 100 -Min 1 -Max 200)
-                TargetRecordsPerWindow = [long] (Get-PipelineNumber -Name 'RecordsPerSearch' -Default 1000000 -Min 10000 -Max 5000000)
                 MaxRunHours = [double] (Get-PipelineNumber -Name 'MaxRunHours' -Default 5 -Min 0 -Max 168)
             }
+            # RecordsPerSearch not set, empty, 0 or "Auto": the load chooses the size of a search for each load.
+            # A number is the size, held to what the load takes.
+            if (Test-AutoSetting (Get-PipelineSetting -Name 'RecordsPerSearch')) { $loadArgs['AutoRecordsPerSearch'] = $true }
+            else { $loadArgs['TargetRecordsPerWindow'] = [long] (Get-PipelineNumber -Name 'RecordsPerSearch' -Default 1000000 -Min 10000 -Max 5000000) }
             # A child process: the engine's compiled type and the Graph session stay out of this one, and its exit code is the step's.
             $argList = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Invoke-AuditSearchLoad.ps1'))
             foreach ($k in $loadArgs.Keys) {

@@ -21,7 +21,13 @@
     run. 0 takes the skip away. It has no effect once the source's data is past that point.
 
     -RequiredService keeps only the records whose own service is exactly this, checked when the load is merged.
-    It is what keeps OneDrive out of the SharePoint source: a service filter alone is not an exact test.
+    A service filter alone is not an exact test.
+
+    -PersonalSites Exclude leaves out the records of personal (OneDrive) sites, those whose address is on the
+    tenant's -my.sharepoint host, when the load is merged. Some activity on personal sites comes labelled with
+    the SharePoint service, so the service alone cannot tell them apart. The SharePoint source has it on as installed.
+    -PersonalSites Include keeps them. Either applies from the source's next load; records already held stay
+    until audit.usp_RemoveLeftOutRecords is run.
 
     A new source's first load starts at the retention boundary (180 days back unless set) and takes its share of
     the tenant's audit searches: add sources one at a time. A changed filter applies from the source's next load;
@@ -38,6 +44,8 @@
     ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey Dataverse -Disable
 .EXAMPLE
     ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -StartDaysBack 20
+.EXAMPLE
+    ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -PersonalSites Include
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Set')]
 param(
@@ -54,6 +62,7 @@ param(
     [Parameter(ParameterSetName = 'Set')] [AllowEmptyString()] [string] $Note,
     [Parameter(ParameterSetName = 'Set')] [int] $SortOrder,
     [Parameter(ParameterSetName = 'Set')] [ValidateRange(0, 180)] [int] $StartDaysBack,
+    [Parameter(ParameterSetName = 'Set')] [ValidateSet('Include', 'Exclude')] [string] $PersonalSites,
     [Parameter(ParameterSetName = 'Set')] [switch] $Enable,
     [Parameter(ParameterSetName = 'Set')] [switch] $Disable
 )
@@ -131,12 +140,29 @@ function Invoke-SourceSql {
 function Show-Source {
     param([string] $Key)
     $rows = Invoke-SourceSql -Sql 'SELECT SourceKey, DisplayName, Enabled, Services, RecordTypes, Operations, RequiredService FROM audit.Source WHERE @k IS NULL OR SourceKey = @k ORDER BY SortOrder, SourceKey' -Parameters @{ '@k' = $(if ($Key) { $Key } else { $null }) }
+    $personal = @(if (Test-PersonalSitesColumn) { foreach ($x in (Invoke-SourceSql -Sql 'SELECT SourceKey FROM audit.Source WHERE ExcludePersonalSites = 1')) { [string] $x.SourceKey } })
     foreach ($s in $rows) {
         Write-Host ''
         Write-Host ("{0}  ({1}){2}" -f $s.SourceKey, $s.DisplayName, $(if ($s.Enabled) { '' } else { '  OFF' }))
         foreach ($name in 'Services', 'RecordTypes', 'Operations', 'RequiredService') {
             if ($s.$name -isnot [DBNull] -and $s.$name) { Write-Host ("    {0,-16} {1}" -f $name, (([string] $s.$name) -replace ',', ', ')) }
         }
+        if ($personal -contains [string] $s.SourceKey) { Write-Host ("    {0,-16} {1}" -f 'PersonalSites', 'left out (OneDrive)') }
+    }
+}
+
+function Test-PersonalSitesColumn { [bool] (Invoke-SourceSql -Sql "SELECT CASE WHEN COL_LENGTH(N'audit.Source', N'ExcludePersonalSites') IS NULL THEN 0 ELSE 1 END AS Has")[0].Has }
+
+function Set-PersonalSite {
+    <# Sets whether the source leaves personal (OneDrive) sites out. The column comes with the database's own upgrade. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][string] $Key, [Parameter(Mandatory)][string] $Choice)
+    if (-not (Test-PersonalSitesColumn)) { throw 'This database is older than the tool: run Install-AuditSearch.ps1 against it first, then set -PersonalSites.' }
+    $on = $Choice -eq 'Exclude'
+    if ($PSCmdlet.ShouldProcess("$Database on $SqlServer", "Source ${Key}: $($Choice.ToLowerInvariant()) personal (OneDrive) sites")) {
+        [void] (Invoke-SourceSql -Parameters @{ '@k' = $Key; '@x' = $on } -Sql 'UPDATE audit.Source SET ExcludePersonalSites = @x, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME() WHERE SourceKey = @k;')
+        if ($on) { Write-Host "Source ${Key}: records of personal (OneDrive) sites are left out from its next load. Those already held stay until audit.usp_RemoveLeftOutRecords is run." }
+        else { Write-Host "Source ${Key}: records of personal (OneDrive) sites are kept from its next load. It does not go back for the ones left out before." }
     }
 }
 
@@ -181,13 +207,17 @@ FROM audit.Source AS s WHERE s.SourceKey = @k;
             Write-Host ("Source {0}: its next load starts at {1:yyyy-MM-dd HH:mm}Z ({2} days back). What lies before stays unloaded; what is loaded stays." -f $SourceKey, [datetime] $r[0].SkipToUtc, $StartDaysBack)
         }
     }
-    if ($given.Count -eq 0) { return }
+    if ($given.Count -eq 0 -and -not $PersonalSites) { return }
 }
-if ($given.Count -eq 0) { Show-Source -Key $SourceKey; return }
+if ($given.Count -eq 0) {
+    if ($PersonalSites) { Set-PersonalSite -Key $SourceKey -Choice $PersonalSites }
+    Show-Source -Key $SourceKey; return
+}
 
 $new = Resolve-SourceChange -SourceKey $SourceKey -Existing $existing -Given $given
 $what = if ($existing) { "Change source $SourceKey" } else { "Add source $SourceKey" }
 if ($PSCmdlet.ShouldProcess("$Database on $SqlServer", $what)) {
+    if ($PersonalSites -and -not (Test-PersonalSitesColumn)) { throw 'This database is from before 1.1.17: it has no personal-sites choice. Run Install-AuditSearch.ps1 first. Nothing was changed.' }
     [void] (Invoke-SourceSql -Parameters @{ '@k' = $new.SourceKey; '@d' = $new.DisplayName; '@s' = $new.Services; '@t' = $new.RecordTypes; '@o' = $new.Operations
                                              '@r' = $new.RequiredService; '@n' = $new.Note; '@so' = $new.SortOrder; '@e' = $new.Enabled } -Sql @'
 MERGE audit.Source WITH (HOLDLOCK) AS t
@@ -198,5 +228,6 @@ WHEN NOT MATCHED THEN INSERT (SourceKey, DisplayName, Services, RecordTypes, Ope
                       VALUES (@k, @d, @s, @t, @o, @r, @n, @so, @e);
 '@)
     Write-Host $(if ($existing) { "Source $SourceKey changed. The change applies from its next load." } else { "Source $SourceKey added. Its first load starts at the retention boundary, at the next run." })
+    if ($PersonalSites) { Set-PersonalSite -Key $new.SourceKey -Choice $PersonalSites }
     Show-Source -Key $SourceKey
 }

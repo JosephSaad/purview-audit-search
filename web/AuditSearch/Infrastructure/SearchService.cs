@@ -251,6 +251,7 @@ public class SearchService(Db db, IOptions<AppOptions> options)
     {
         var timeout = Timeout(pageSize);
         var args = Args(criteria, fromUtc, toUtc, page, pageSize, includeRaw, withFacets);
+        args.Add("CountCap", PageCountCap(options.Value.BackgroundExportRows));
         try
         {
             await using var conn = db.Connection();
@@ -333,6 +334,13 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         var timeout = Math.Clamp(options.Value.SearchTimeoutSeconds, 5, 600);
         return rows > PageSize ? timeout * 5 : timeout;
     }
+
+    /// <summary>
+    /// How far the results page counts: far enough to tell whether the result is one for the background export.
+    /// The procedure counts to 500,000 whatever is asked (it needs that to choose how to read), so a count to
+    /// 100,000 costs no more than one to 10,000.
+    /// </summary>
+    public static int PageCountCap(long backgroundExportRows) => (int)Math.Clamp(backgroundExportRows, 10_000, 500_000);
 
     static DynamicParameters Args(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets)
     {

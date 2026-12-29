@@ -273,7 +273,18 @@ else
     <div class="resultbar">
         <strong>@(res.CountCapped ? $"More than {res.CountCap:N0}" : res.Matches.ToString("N0")) record@(res.Matches == 1 ? "" : "s")</strong>
         <span>@Model.Zone.Show(res.FromUtc) to @Model.Zone.Show(res.ToUtc) (@Model.Zone.Name)</span>
-        @if (res.Matches > 0)
+        @if (res.Matches > 0 && Model.ExportInBackground(res.Matches, res.CountCapped))
+        {
+            <span class="export">Export CSV in the background:</span>
+            <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
+                <button type="submit" class="quiet">summary and fields</button>
+            </form>
+            <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route(raw: true)" class="inline-form">
+                <button type="submit" class="quiet">with raw JSON</button>
+            </form>
+            <span class="hint">(a result this large is written in the background, up to @Model.MaxExport.ToString("N0") rows; @Model.MaxExportRaw.ToString("N0") with raw JSON. My exports has the file when it is ready.)</span>
+        }
+        else if (res.Matches > 0)
         {
             <span class="export">
                 Export CSV:

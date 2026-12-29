@@ -197,6 +197,26 @@ try {
 }
 finally { Stop-MockGraph $mock }
 
+# A load's first searches can come to nearly all of their count (quiet hours) where the source's usual share is two
+# thirds: the share kept from earlier loads still stands, and the busy searches after them are not searched twice.
+$mock = Start-MockGraph ($highCounts + @{ plain_first_counts = 2 })
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(4) -Overrides @{ InitialWindowHours = 12; TargetRecordsPerWindow = 110000; AssumedRecordCap = 1000000; MinWindowHours = 0.5 }
+    $o.Services = [string[]] @('SharePoint')
+    $o.RecordTypes = [string[]] @('sharePointFileOperation')
+    $o.ReportedCountRatio = $learned
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(4) -Label 'I, quiet hours first')
+    $whole = @($store.Snapshot() | Where-Object { $_.Status -eq 'Loaded' -and $_.ApproxRecords -ge 20000 -and $_.RowsLoaded -ge 0.98 * $_.ApproxRecords })
+    Assert-That ($whole.Count -ge 1) "some searches came to all of their count ($($whole.Count))"
+    Assert-That (@($store.Snapshot() | Where-Object Status -eq 'Split').Count -eq 0) 'and the searches at the usual share after them were still kept as they came: nothing searched twice'
+    Assert-That ($run.Status.ReportedCountRatio -gt 0.69 -and $run.Status.ReportedCountRatio -lt 0.75) "the share kept for the next load moved only a little (got $($run.Status.ReportedCountRatio))"
+}
+finally { Stop-MockGraph $mock }
+Assert-That ([AuditSearch.BackfillEngine]::PriorCount -eq 2000000) 'the share from earlier loads weighs as 2,000,000 records already counted'
+
 # ---------------------------------------------------------------------------
 Write-Host "`nH. A source never measured: one search first" -ForegroundColor Cyan
 $mock = Start-MockGraph (@{ days = 6; first_day_count = 1; last_day_count = 1; cap = 20000; fail_first_query_covering = '2020-01-01T00:00:00Z' })
@@ -292,7 +312,35 @@ $loaderText = Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchLoad.
 $pipelineText = Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -Raw
 Assert-That ([AuditSearch.EngineOptions]::new().TargetRecordsPerWindow -eq 1000000) 'the engine sizes a search for 1,000,000 records'
 Assert-That ($loaderText -match '\$TargetRecordsPerWindow\s*=\s*1000000,') 'so does the loader, unless told otherwise'
-Assert-That ($pipelineText -match "TargetRecordsPerWindow = \[long\] \(Get-PipelineNumber -Name 'RecordsPerSearch' -Default 1000000 -Min 10000 -Max 5000000\)") 'the pipeline passes the RecordsPerSearch setting, 1,000,000 when it is not set, held to what the load takes'
+Assert-That ($pipelineText -match "\`$loadArgs\['TargetRecordsPerWindow'\] = \[long\] \(Get-PipelineNumber -Name 'RecordsPerSearch' -Default 1000000 -Min 10000 -Max 5000000\)") 'the pipeline passes a RecordsPerSearch that is set, held to what the load takes'
+Assert-That ($pipelineText -match "if \(Test-AutoSetting \(Get-PipelineSetting -Name 'RecordsPerSearch'\)\) \{ \`$loadArgs\['AutoRecordsPerSearch'\] = \`$true \}") 'and leaves the size to the load when it is not set'
+
+# The size of a search, chosen by the load: about a dozen searches a load, within its share of the day's searches.
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 8000000 -NewHours 15 -Budget 180 -Used 20) -eq 670000) 'a catch-up load of 8 million records is 12 searches of about 670,000'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 3000000 -NewHours 24 -Budget 180 -Used 0) -eq 250000) '3 million in a day: 12 searches of 250,000'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 3500000 -NewHours 1 -Budget 180 -Used 0) -eq 1000000) 'an hourly load may spend 3 of the day''s 180 searches, and a search is never sized over 1,000,000'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 3000000 -NewHours 24 -Budget 180 -Used 172) -eq 750000) 'with 8 of the day''s searches left, it spends 4 of them'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 3000000 -NewHours 24 -Budget 180 -Used 180) -eq 1000000) 'with none left, one search as full as it may be'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 500 -NewHours 24 -Budget 180) -eq 100000) 'a quiet source stays one search: never sized under 100,000'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords $null) -eq 1000000) 'nothing known of the source: 1,000,000, as before'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 3000000 -NewHours 24 -Budget 180 -Used 0 -Sources 30) -eq 1000000) 'the day''s searches are shared among the sources that are on: 30 sources, 3 searches each'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 8000000 -NewHours 15 -Budget 180 -Lanes 6) -eq 1000000) 'fewer searches side by side: fewer, fuller searches'
+$auto = & { . (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -SqlServer none -Database none
+            @((Test-AutoSetting $null), (Test-AutoSetting ''), (Test-AutoSetting '0'), (Test-AutoSetting ' Auto '), (Test-AutoSetting '250000'), (Test-AutoSetting 'lots'), (Test-AutoSetting '00'), (Test-AutoSetting '0.0'), (Test-AutoSetting '-0'), (Test-AutoSetting '10000')) }
+Assert-That ($auto[0] -and $auto[1] -and $auto[2] -and $auto[3]) 'RecordsPerSearch not set, empty, 0 or Auto leaves the size to the load'
+Assert-That (-not $auto[4] -and -not $auto[5]) 'a number is the size; anything else is read as a number and said'
+Assert-That ($auto[6] -and $auto[7] -and $auto[8] -and -not $auto[9]) 'a zero however it is written leaves the size to the load'
+Assert-That ((Get-Command (Join-Path $root 'Invoke-AuditSearchLoad.ps1')).Parameters.ContainsKey('AutoRecordsPerSearch')) 'the load takes -AutoRecordsPerSearch'
+
+# A load's searches are sized from the busiest of the source's recent loads, not the last one.
+$sunday = [pscustomobject]@{ Hours = 24.0; Records = 2400000 }; $weekday = [pscustomobject]@{ Hours = 24.0; Records = 12000000 }
+Assert-That ((Get-BusiestRate -Loads @($sunday, $weekday, $weekday, $sunday)) -eq 500000) 'after a Sunday, the weekday before it still sizes the searches (500,000 an hour, not 100,000)'
+Assert-That ((Get-BusiestRate -Loads @($sunday, $sunday, [pscustomobject]@{ Hours = 1.0; Records = 5000000 })) -eq 300000) 'one freak load counts for no more than three times the second busiest'
+Assert-That ((Get-BusiestRate -Loads @($weekday)) -eq 500000) 'a single load sizes by itself'
+Assert-That ($null -eq (Get-BusiestRate -Loads @())) 'no load in the last 14 days: nothing to size from'
+Assert-That ($null -eq (Get-BusiestRate -Loads @([pscustomobject]@{ Hours = 6.0; Records = 0 }, [pscustomobject]@{ Hours = 0.0; Records = 5 }, [pscustomobject]@{ Hours = 6.0; Records = [DBNull]::Value }))) 'an empty load, or one with no hours, sizes nothing'
+Assert-That ($loaderText -match "RangeEndUtc >= DATEADD\(DAY, -14, @e\) AND RangeEndUtc <= @e" -and $loaderText -match '\$rate = Get-BusiestRate -Loads @\(\$prev\.Rows\)') 'the loader reads the loads of the last 14 days for it'
+Assert-That ($loaderText -match 'if \(\$null -ne \$rate -and \$ratio -gt 0\) \{ \$rate = \$rate / \$ratio \}') 'and counts as Microsoft does: a source whose downloads come to two thirds of the count is searched in shorter windows'
 
 # A setting outside what the load takes is brought inside and said, not left to fail the run.
 $num = & { . (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -SqlServer none -Database none
@@ -387,7 +435,7 @@ Assert-That (Test-Short -Approx 126950 -Rows 40000 -Usual 0.1) 'a usual share un
 Assert-That (-not (Test-Short -Approx 40000 -Rows 10000 -Usual 0.7)) 'a count under 50,000 is not judged, as before'
 Assert-That ([double] $clamp.Invoke($null, @([double] 0)) -eq 1 -and [double] $clamp.Invoke($null, @([double]::NaN)) -eq 1 -and [double] $clamp.Invoke($null, @([double] 1.3)) -eq 1 -and [double] $clamp.Invoke($null, @([double] 0.2)) -eq 0.4) 'a share is kept between 40% and 100%; none is 100%'
 Assert-That ([double] $ratioOf.Invoke($null, @([long] 700000, [long] 1000000)) -eq 0.7 -and [double] $ratioOf.Invoke($null, @([long] 100, [long] 200)) -eq 0) 'the share of a load is downloaded over reported, and nothing when too little was reported'
-Assert-That ($loaderText -match '\$o\.ReportedCountRatio\s*=\s*Get-ReportedCountRatio -SourceKey \$SourceRow\.SourceKey') 'the loader tells the engine the share the source''s last load found'
+Assert-That ($loaderText -match '\$ratio = Get-ReportedCountRatio -SourceKey \$SourceRow\.SourceKey' -and $loaderText -match '\$o\.ReportedCountRatio\s*=\s*\$ratio') 'the loader tells the engine the share the source''s last load found'
 Assert-That ($loaderText -match 'Save-ReportedCountRatio -SourceKey \$SourceRow\.SourceKey -Ratio \$final\.ReportedCountRatio') 'and keeps what this load found'
 
 # A load at the boundary skips the hours that would be past it by the time it merges.

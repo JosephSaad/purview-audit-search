@@ -1423,6 +1423,17 @@ namespace AuditSearch
                     lane.Density = (double)(lastLoaded.ApproxRecords ?? lastLoaded.RowsLoaded ?? 0) / lastLoaded.Hours;
                 if (lane.Density < 0 && lane.Name == null && _o.SeedRecordsPerHour >= 0) lane.Density = _o.SeedRecordsPerHour;
                 lane.CountRatio = ClampRatio(_o.ReportedCountRatio);
+                // The share the source's earlier loads found counts as PriorCount records already seen at that share, so
+                // this load's first searches move it a little, not all the way: quiet hours can come to nearly all of
+                // their count while the busy hours of the same source come to two thirds, and a first search of the one
+                // kind must not make the next of the other kind look short.
+                // Shared out among the lanes, so the share the load reports (all lanes summed) holds one prior, not one a lane.
+                if (_o.ReportedCountRatio > 0)
+                {
+                    long prior = PriorCount / Math.Max(1, _lanes.Count);
+                    lane.CountedReported = prior;
+                    lane.CountedRows = (long)Math.Round(prior * ClampRatio(_o.ReportedCountRatio));
+                }
                 foreach (var w in existing.Where(w => w.Lane == lane.Name && w.Status == WindowStatus.Loaded && w.RowsLoaded.HasValue))
                     { ObserveCount(lane, w, w.RowsLoaded.Value); lane.LoadedAny = true; }
             }
@@ -2128,6 +2139,7 @@ namespace AuditSearch
         const double ShortShare = 0.85;
         const long MinCountToJudge = 50000;
         const long MinCountToLearn = 20000;   // the halves of the smallest search judged short are counted
+        public const long PriorCount = 2000000;   // what the share kept from earlier loads weighs: as many records as two full searches
 
         /// <summary>A usual share is believed between 40% and 100%: under that, a download is taken as short whatever the source's history.</summary>
         internal static double ClampRatio(double r) => double.IsNaN(r) || r <= 0 ? 1.0 : Math.Max(0.4, Math.Min(1.0, r));

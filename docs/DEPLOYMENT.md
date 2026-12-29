@@ -17,19 +17,25 @@ keeps every setting it is not given. When a step fails, fix what it names and ru
 
 ## Sizing for hundreds of millions of records
 
-None of this has been measured on a real tenant. These are planning figures: check them against the first days
-of the load (Admin > Health shows the records held by each source) before you fix the disk.
+The size of a record was measured on one installation: 1.09 TB for 237 million records, about 4.6 KB each with
+its indexes and its searchable fields (SharePoint, mostly). The rest are planning figures: check them against the
+first days of the load (Admin > Health shows the records held by each source, and the database's size) before
+you fix the disk.
 
 | | 100 million records | 300 million | 500 million |
 |---|---|---|---|
 | A day, over 180 days | 0.6 million | 1.7 million | 2.8 million |
-| Data file, at about 2 KB a record: the record, its six indexes and its shredded row | 200 GB | 600 GB | 1,000 GB |
-| Audit searches for the first load, at about 1,000,000 records each (`RecordsPerSearch`) | 100 | 300 | 500 |
+| Data file, at about 4.6 KB a record: the record, its indexes and its shredded rows | 460 GB | 1,400 GB | 2,300 GB |
+| Audit searches for the first load, at about 1,000,000 records each (the most `RecordsPerSearch` chooses by itself) | 100 | 300 | 500 |
 | First load at 100 searches a day (the default) | 1 day | 3 days | 5 days |
 | First load at 180 searches a day | 1 day | 2 days | 3 days |
 
 - **Disk.** Create the data file at its full size on fast storage, and give the log 20 GB: each load is one
   transaction of about 5 million records. `tempdb` needs about the same.
+- **File growth.** A database the installer creates grows 1 GB at a time (data) and 512 MB (log). On an existing
+  database the installer changes nothing and says so when a file of 10 GB or more grows by percent or by under
+  256 MB, with the statement to run; Admin > Health marks it too. A 1 TB database was found growing 64 MB at a
+  time: every merge then stops many times to grow the file.
 - **Memory and cores.** Every search first reads a columnstore index of the searchable columns
   (`CS_AuditRecord_Search`), a fraction of the table's size: give SQL Server memory for it, and let a query use
   several cores (the database's MAXDOP; 8 is what the timings in the changelog were taken with). A search by user,
@@ -158,9 +164,10 @@ This version has not run against a live tenant. Four things about Microsoft's da
 1. **Admin > Health.** Every source shows a finished load and a row count. A source whose load failed with
    "invalid filter" names a record type the audit search does not accept: correct the source's row in
    `audit.Source` and run again.
-2. **Admin > Health, "Left out".** The SharePoint source shows a count of records left out because their service
-   was not SharePoint. That count is OneDrive. If it is zero on a tenant that uses OneDrive, search for a file you
-   know is in someone's OneDrive: it must not be found.
+2. **Admin > Health, "Left out".** The SharePoint source shows the records left out because they were on a
+   personal site ("Site: OneDrive personal site") or their service was not SharePoint. Those counts are OneDrive.
+   If both are zero on a tenant that uses OneDrive, search for a file you know is in someone's OneDrive: it must
+   not be found.
 3. **Search each source** for the last day and open one record. Check that Item and Location are filled. Where
    they are empty, the raw JSON on the record page shows the field name to add to `audit.fnShredAuditRecord`.
    Then open **Admin > Fields**: each source lists the elements found in its records, each with a column. A red

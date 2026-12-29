@@ -32,6 +32,14 @@ public sealed class AppOptions
     /// </summary>
     public long BackgroundSearchRecords { get; set; } = 150_000_000;
 
+    /// <summary>
+    /// A search that found this many records or more is exported in the background: the page offers that in place of
+    /// the direct download, which holds the page's request for as long as the file takes to write. 0: never; the
+    /// direct download is always offered. The results page counts up to this number (between 10,000 and 500,000), so
+    /// over 500,000 it acts at 500,001.
+    /// </summary>
+    public long BackgroundExportRows { get; set; } = 100_000;
+
     /// <summary>How long one background export may run (My exports). The page's own limit does not apply to it.</summary>
     public int BackgroundExportTimeoutSeconds { get; set; } = 3600;
 
