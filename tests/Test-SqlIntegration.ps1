@@ -62,7 +62,7 @@ INSERT INTO audit.LoadWindow (StartUtc, EndUtc, Status, Attempts, Submissions, S
         Invoke-TestSql -Sql @'
 INSERT INTO audit.LoadStage (WindowId, Attempt, RecordId, CreatedDateTime, RecordType, Operation, UserId, Service, ObjectId, AuditDataGz)
 SELECT (SELECT MAX(WindowId) FROM audit.LoadWindow), 1, @id, @t, 'SharePointFileOperation', @op, @u, @svc, @obj, COMPRESS(@json);
-'@ -Parameters @{ '@id' = $r.Id; '@t' = $Start.AddMinutes(10); '@op' = $r.Operation; '@u' = $r.User; '@svc' = $r.Service; '@obj' = 'https://contoso.sharepoint.com/sites/a/' + $r.Id
+'@ -Parameters @{ '@id' = $r.Id; '@t' = $Start.AddMinutes(10); '@op' = $r.Operation; '@u' = $r.User; '@svc' = $r.Service; '@obj' = $(if ($r['Object']) { $r['Object'] } else { 'https://contoso.sharepoint.com/sites/a/' + $r.Id })
                           '@json' = [System.Data.SqlTypes.SqlString]::new($r.Json) } | Out-Null
     }
 }
@@ -72,6 +72,8 @@ $now = [datetime]::UtcNow
 $t0 = [datetime]::new($now.Year, $now.Month, $now.Day, $now.Hour, 0, 0, [DateTimeKind]::Utc).AddHours(-4)
 
 try {
+    # A database made before the test (as on a server where a new one must be given an owner first) keeps its own file settings.
+    $existed = [int] (Invoke-TestSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.databases WHERE name = @n' -Parameters @{ '@n' = $Database }) -gt 0
     Write-Host "Installing into $Database on $SqlServer"
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.Source") -eq 5) 'the installer created the database with its five sources'
@@ -335,9 +337,15 @@ EXEC (@s);
     $refused = $false
     try { & $tool @installArgs -SourceKey Teams -Services '' } catch { $refused = $true }
     Check ($refused -and [string] (Invoke-TestSql -Scalar -Sql "SELECT Services FROM audit.Source WHERE SourceKey = 'Teams'") -eq 'MicrosoftTeams') 'and refuses to leave one with no filter'
+    & $tool @installArgs -SourceKey SharePoint -PersonalSites Include
+    & $tool @installArgs -SourceKey Teams -PersonalSites Exclude -Note 'with a note'
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT STRING_AGG(CONCAT(SourceKey, N'=', ExcludePersonalSites), N',') WITHIN GROUP (ORDER BY SourceKey) FROM audit.Source WHERE SourceKey IN ('SharePoint', 'Teams')") -eq 'SharePoint=0,Teams=1') 'and sets whether a source leaves personal (OneDrive) sites out, alone or with another change'
 
     # ---- Again ------------------------------------------------------------------------------------
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT STRING_AGG(CONCAT(SourceKey, N'=', ExcludePersonalSites), N',') WITHIN GROUP (ORDER BY SourceKey) FROM audit.Source WHERE SourceKey IN ('SharePoint', 'Teams')") -eq 'SharePoint=0,Teams=1') 'installing again keeps each source''s choice about personal sites'
+    & $tool @installArgs -SourceKey SharePoint -PersonalSites Exclude
+    & $tool @installArgs -SourceKey Teams -PersonalSites Include
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'shred.SharePoint') AND name = N'BrandNewElement'") -eq 1 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM shred.SharePoint') -eq 2) 'the installer run again keeps the records, the shredded rows and the added columns'
     Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT Name FROM app.Interaction WHERE SourceKey = 'SharePoint' AND Operation = 'FileAccessed'") -eq 'Opened (ours)') 'and keeps an activity an admin renamed'
     & (Join-Path $root 'Install-AuditSearch.ps1') @installArgs -RetentionDays 90 -FirstLoadDays 30
@@ -463,6 +471,76 @@ UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE Filter = N'rounds';
         }
     }
     Check ($extracted -eq 6 -and $differ -eq 0) "the engine reads six of the ten sample records and leaves four to SQL Server; every value it reads is the function's ($differ differing)"
+    # ---- OneDrive personal sites, the rules that are off as shipped, and removing what is already held ----
+    Check ([string] (Invoke-TestSql -Scalar -Sql "SELECT STRING_AGG(SourceKey, ',') FROM audit.Source WHERE ExcludePersonalSites = 1") -eq 'SharePoint') 'the SharePoint source, and only it, leaves out personal (OneDrive) sites as installed'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.ExclusionRule WHERE Enabled = 0 AND Field = 'Operation' AND Note LIKE N'Off as shipped%'") -eq 6) 'six rules for noisy activities are offered, all off'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.ExclusionRule WHERE Enabled = 1") -eq 2) 'and the two rules that were on are still the only ones on'
+    $od = '"Workload":"SharePoint","SiteUrl":"https://contoso-my.sharepoint.com/personal/avery_contoso_com","ClientIP":"10.0.0.1"'
+    $heldBefore = [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord')
+    $tOd = $t0.AddHours(2)
+    Add-TestLoad -Start $tOd -End $tOd.AddHours(1) -Records @(
+        @{ Id = 'od1'; Operation = 'NoiseOp'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = "{$od,`"UserId`":`"avery@contoso.com`"}" }
+        # No site in the record: its item's address decides.
+        @{ Id = 'od2'; Operation = 'NoiseOp'; User = 'avery@contoso.com'; Service = 'SharePoint'; Object = 'https://contoso-my.sharepoint.de/personal/avery/Documents/a.docx'; Json = '{"Workload":"SharePoint","UserId":"avery@contoso.com"}' }
+        # A team site whose item happens to carry the words later in its address stays.
+        @{ Id = 'od3'; Operation = 'NoiseOp'; User = 'avery@contoso.com'; Service = 'SharePoint'; Object = 'https://contoso.sharepoint.com/sites/a/about-my.sharepoint.com.docx'; Json = "{$sp,`"UserId`":`"avery@contoso.com`"}" }
+        @{ Id = 'od4'; Operation = 'NoiseOp'; User = 'avery@contoso.com'; Service = 'SharePoint'; Object = 'https://contoso.sharepoint.com/sites/b/-my.sharepoint.com/x'; Json = '{"Workload":"SharePoint","UserId":"avery@contoso.com"}' }
+        # A government cloud's host: -my.sharepoint-mil.us.
+        @{ Id = 'od6'; Operation = 'NoiseOp'; User = 'avery@contoso.com'; Service = 'SharePoint'; Object = 'https://contoso-my.sharepoint-mil.us/personal/avery/Documents/b.docx'; Json = '{"Workload":"SharePoint","UserId":"avery@contoso.com"}' }
+    )
+    $odLoad = [int] (Invoke-TestSql -Scalar -Sql 'SELECT MAX(LoadId) FROM audit.Load')
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $heldBefore + 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId IN ('od3', 'od4')") -eq 2) 'records on a personal site are left out, by their site or with no site by their item; a team site''s are kept'
+    Check ([long] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(Records), 0) FROM audit.LoadExclusion WHERE LoadId = $odLoad AND Reason = N'Site: OneDrive personal site'") -eq 3) 'and counted as left out, under a reason of their own (a government cloud''s host too)'
+    # Switched off for the source, they are kept; switched on again, the ones held stay until they are removed.
+    Invoke-TestSql -Sql "UPDATE audit.Source SET ExcludePersonalSites = 0 WHERE SourceKey = 'SharePoint';" | Out-Null
+    Add-TestLoad -Start $tOd.AddHours(1) -End $tOd.AddHours(2) -Records @(
+        @{ Id = 'od5'; Operation = 'OtherOp'; User = 'avery@contoso.com'; Service = 'SharePoint'; Json = "{$od,`"UserId`":`"avery@contoso.com`"}" }
+    )
+    Invoke-TestSql -Sql 'EXEC audit.usp_MergeAuditSearchLoad;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'od5'") -eq 1) 'a source that does not leave personal sites out keeps them'
+    Invoke-TestSql -Sql "UPDATE audit.Source SET ExcludePersonalSites = 1 WHERE SourceKey = 'SharePoint'; INSERT INTO audit.ExclusionRule (SourceKey, Field, MatchValue, Note) VALUES ('SharePoint', 'Operation', N'NoiseOp', N'test');" | Out-Null
+    $found = Invoke-TestSql -Sql 'EXEC audit.usp_RemoveLeftOutRecords;'
+    $site = [long] (@($found | Where-Object { $_.Reason -eq 'Site: OneDrive personal site' } | ForEach-Object { $_.Records }) | Measure-Object -Sum).Sum
+    $rule = [long] (@($found | Where-Object { $_.Reason -like 'Rule *Operation = NoiseOp' } | ForEach-Object { $_.Records }) | Measure-Object -Sum).Sum
+    Check ($site -eq 1 -and $rule -eq 2 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId IN ('od3', 'od4', 'od5')") -eq 3) "the count of held records that today's rules leave out: 1 on a personal site, 2 under the new rule; counting deletes nothing"
+    $toGo = [long] (@($found | ForEach-Object { $_.Records }) | Measure-Object -Sum).Sum
+    Invoke-TestSql -Sql "INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter) VALUES ('SharePoint', '2020-01-01', '2020-01-02', N'unfinished');" | Out-Null
+    $refused = $false; try { Invoke-TestSql -Sql 'EXEC audit.usp_RemoveLeftOutRecords @WhatIf = 0;' | Out-Null } catch { $refused = $_.Exception.Message -match 'A load is unfinished' }
+    Check ($refused -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId IN ('od3', 'od4', 'od5')") -eq 3) 'removing is refused while a load is unfinished, and nothing is deleted'
+    Invoke-TestSql -Sql "DELETE FROM audit.Load WHERE Filter = N'unfinished';" | Out-Null
+    $heldBefore = [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord')
+    Invoke-TestSql -Sql 'EXEC audit.usp_RemoveLeftOutRecords @WhatIf = NULL, @EvenWithUnfinishedLoad = NULL, @What = NULL;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $heldBefore) 'a what-if given as NULL counts and deletes nothing'
+    # A time limit of no minutes still removes one batch: the limit counts the deleting, not the finding.
+    Invoke-TestSql -Sql "EXEC audit.usp_RemoveLeftOutRecords @WhatIf = 0, @What = 'PersonalSites', @BatchRows = 100, @StopAfterMinutes = 0;" | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId = 'od5'") -eq 0 -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE RecordId IN ('od3', 'od4')") -eq 2) 'asked for personal sites only, it removes those and leaves what the rules match'
+    Invoke-TestSql -Sql 'EXEC audit.usp_RemoveLeftOutRecords @WhatIf = 0;' | Out-Null
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq $heldBefore - $toGo) "then the rest: $toGo record(s) removed in all, and no other"
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM shred.SharePoint WHERE RecordId IN ('od3', 'od4', 'od5')") -eq 0) 'with their field rows'
+    Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.OperationDaily WHERE SourceKey = 'SharePoint' AND Operation IN ('NoiseOp', 'OtherOp')") -eq 0) 'and their daily counts'
+    Check (@(Invoke-TestSql -Sql 'EXEC audit.usp_RemoveLeftOutRecords @WhatIf = 0;' | ForEach-Object { $_ }).Count -eq 0) 'run again, it finds nothing'
+    Invoke-TestSql -Sql "DELETE FROM audit.ExclusionRule WHERE Note = N'test';" | Out-Null
+    $bad = $false; try { Invoke-TestSql -Sql "EXEC audit.usp_RemoveLeftOutRecords @What = 'Everything';" | Out-Null } catch { $bad = $true }
+    Check $bad 'a kind it does not know is refused'
+    # The search index is tidied: small row groups are joined, and what the tidy left is kept so it is not run for nothing.
+    $ok = $true; try { Invoke-TestSql -Sql 'EXEC audit.usp_CompressSearchIndex @MinOpenRows = 1, @MinSmallGroups = 1;' | Out-Null } catch { $ok = $false; Write-Host $_.Exception.Message }
+    Check ($ok -and [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.PipelineSetting WHERE Name = N'SearchIndexSmallGroups'") -eq 1) 'the search index is tidied after a load, and the small row groups it left are remembered'
+    # The database the installer made: a growth step fit for a big database, and statistics refreshed in the background.
+    $grow = @(Invoke-TestSql -Sql "SELECT type_desc, growth / 128 AS GrowthMB, is_percent_growth FROM sys.database_files WHERE type_desc IN (N'ROWS', N'LOG')")
+    if ($existed) { Write-Host 'SKIP  the growth step of a new database: this one was made before the test' }
+    else { Check (@($grow | Where-Object { ($_.type_desc -eq 'ROWS' -and $_.GrowthMB -eq 1024) -or ($_.type_desc -eq 'LOG' -and $_.GrowthMB -eq 512) }).Count -eq $grow.Count) 'a database the installer creates grows 1 GB at a time (data) and 512 MB (log)' }
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT CAST(is_auto_update_stats_async_on AS INT) FROM sys.databases WHERE database_id = DB_ID()') -eq 1) 'and refreshes its statistics in the background'
+    $advice = & { . (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
+                  @((Get-FileGrowthAdvice -Name 'Data' -Type 'ROWS' -SizeMB 1048576 -GrowthMB 64 -GrowthPercent 0 -Database 'Audit'),
+                    (Get-FileGrowthAdvice -Name 'Data' -Type 'ROWS' -SizeMB 648 -GrowthMB 64 -GrowthPercent 0 -Database 'Audit'),
+                    (Get-FileGrowthAdvice -Name 'Data' -Type 'ROWS' -SizeMB 1048576 -GrowthMB 1024 -GrowthPercent 0 -Database 'Audit'),
+                    (Get-FileGrowthAdvice -Name 'Log' -Type 'LOG' -SizeMB 20480 -GrowthMB 0 -GrowthPercent 10 -Database 'Audit'),
+                    (Get-FileGrowthAdvice -Name 'Data' -Type 'ROWS' -SizeMB 100 -GrowthMB 0 -GrowthPercent 0 -Database 'Audit')) }
+    Check ($advice[0] -match 'grows 64 MB at a time' -and $advice[0] -match 'MODIFY FILE \(NAME = \[Data\], FILEGROWTH = 1024MB\)') 'a 1 TB data file growing 64 MB at a time is said, with the command that fixes it'
+    Check ($null -eq $advice[1] -and $null -eq $advice[2]) 'a small file, or one with a sound step, has nothing said'
+    Check ($advice[3] -match 'grows 10% at a time' -and $advice[3] -match 'FILEGROWTH = 512MB' -and $advice[4] -match 'does not grow by itself') 'growth by percent on a big file, and growth turned off, are said too'
+
     # ---- Records split by day (-PartitionByDay) ----
     $sumSql = "SELECT CONCAT((SELECT COUNT(*) FROM audit.AuditRecord), '/', (SELECT CHECKSUM_AGG(CHECKSUM(RecordId, CreatedUtc)) FROM audit.AuditRecord), '/', (SELECT SUM(p.rows) FROM sys.partitions AS p JOIN sys.tables AS t ON t.object_id = p.object_id WHERE t.schema_id = SCHEMA_ID('shred') AND p.index_id = 1))"
     $offSql = "SELECT COUNT(*) FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id JOIN sys.tables AS t ON t.object_id = i.object_id WHERE (t.schema_id = SCHEMA_ID('shred') OR t.object_id = OBJECT_ID('audit.AuditRecord')) AND d.name <> 'psAuditDay'"

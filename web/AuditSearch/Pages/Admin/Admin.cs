@@ -17,6 +17,8 @@ public sealed class HealthModel(AdminData admin) : AdminPage
     public List<ExclusionRow> Exclusions { get; private set; } = [];
     public List<RunRow> Runs { get; private set; } = [];
     public List<PurgeRow> Purges { get; private set; } = [];
+    public List<LoadPaceRow> Pace { get; private set; } = [];
+    public List<DatabaseFileRow> Files { get; private set; } = [];
     public PendingLoad? Pending { get; private set; }
     public LoadProgress? Progress { get; private set; }
     public int Searches { get; private set; }
@@ -49,6 +51,8 @@ public sealed class HealthModel(AdminData admin) : AdminPage
         Exclusions = await PartAsync("what the last loads left out", admin.LastExclusionsAsync, []);
         Runs = await PartAsync("the pipeline runs", admin.RunsAsync, []);
         Purges = await PartAsync("the purges", admin.PurgesAsync, []);
+        Pace = await PartAsync("the pace of the last loads", admin.LoadPaceAsync, []);
+        Files = await PartAsync("the database's size", admin.DatabaseFilesAsync, []);
         Pending = await admin.PendingLoadAsync();
         if (Pending is { DownloadedUtc: null } p) Progress = await PartAsync<LoadProgress?>("the download's progress", async () => await admin.LoadProgressAsync(p.RangeStartUtc, p.RangeEndUtc), null);
         Searches = await PartAsync("the day's searches", admin.SearchesLast24hAsync, 0);
@@ -98,6 +102,20 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
         Message = enabled
             ? $"{s.DisplayName} is on. Its next load starts where its data ends, or at the retention boundary if that is later."
             : $"{s.DisplayName} is off. Nothing more is loaded for it; the records already held stay until they age out.";
+        return RedirectToPage();
+    }
+
+    /// <summary>Whether a source leaves out the records of personal (OneDrive) sites. From its next load; what is held stays.</summary>
+    public async Task<IActionResult> OnPostPersonalSitesAsync(string key, bool exclude)
+    {
+        await LoadAsync();
+        var s = Sources.FirstOrDefault(x => x.SourceKey == key);
+        if (s is null) { Problem = "No such source."; return RedirectToPage(); }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"source {key}: ExcludePersonalSites {s.ExcludePersonalSites} -> {exclude}");
+        await admin.SetSourcePersonalSitesAsync(key, exclude, Viewer.Name);
+        Message = exclude
+            ? $"{s.DisplayName} leaves out personal (OneDrive) sites from its next load. Records already held stay until a database owner runs audit.usp_RemoveLeftOutRecords."
+            : $"{s.DisplayName} keeps personal (OneDrive) sites from its next load. It does not go back for the records left out before.";
         return RedirectToPage();
     }
 

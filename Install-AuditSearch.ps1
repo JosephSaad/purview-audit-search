@@ -213,6 +213,39 @@ function Format-MaxDop {
     return $text
 }
 
+function Get-DatabaseFile {
+    <# The database's files: name, ROWS or LOG, size, and the growth step in MB or in percent (the other is 0). #>
+    $t = [System.Data.DataTable]::new()
+    $c = [System.Data.SqlClient.SqlConnection]::new((New-InstallConnectionString -Catalog $Database))
+    try {
+        $c.Open()
+        $cmd = $c.CreateCommand()
+        $cmd.CommandText = 'SELECT name, type_desc, CAST(size AS BIGINT) / 128 AS SizeMB, CASE WHEN is_percent_growth = 1 THEN 0 ELSE CAST(CEILING(growth / 128.0) AS BIGINT) END AS GrowthMB, CASE WHEN is_percent_growth = 1 THEN growth ELSE 0 END AS GrowthPercent FROM sys.database_files WHERE type_desc IN (N''ROWS'', N''LOG'') ORDER BY file_id'
+        [void] ([System.Data.SqlClient.SqlDataAdapter]::new($cmd)).Fill($t)
+    }
+    catch { Write-Step "The database's files could not be read ($($_.Exception.GetBaseException().Message)); their growth step was not checked." }
+    finally { $c.Dispose() }
+    foreach ($r in $t.Rows) { [pscustomobject]@{ Name = [string] $r.name; Type = [string] $r.type_desc; SizeMB = [long] $r.SizeMB; GrowthMB = [long] $r.GrowthMB; GrowthPercent = [int] $r.GrowthPercent } }
+}
+
+function Get-FileGrowthAdvice {
+    <#
+        What to say about one file's growth step, or nothing when it is sound. A step under 256 MB on a file past
+        10 GB means thousands of small growths, each a pause for whatever is writing; growth by percent on a big
+        file means ever larger ones; growth turned off stops the load when the file fills. The installer says so
+        and gives the command, and changes nothing on a database it did not create. Pure, for the tests.
+    #>
+    param([string] $Name, [string] $Type, [long] $SizeMB, [long] $GrowthMB, [int] $GrowthPercent, [string] $Database)
+    $step = if ($Type -eq 'LOG') { 512 } else { 1024 }
+    $fix = "ALTER DATABASE [$($Database.Replace(']', ']]'))] MODIFY FILE (NAME = [$($Name.Replace(']', ']]'))], FILEGROWTH = ${step}MB);"
+    $what = if ($Type -eq 'LOG') { 'log file' } else { 'data file' }
+    if ($GrowthPercent -eq 0 -and $GrowthMB -eq 0) { return "The $what $Name does not grow by itself: a load stops when it is full. To let it grow: $fix" }
+    if ($SizeMB -lt 10240) { return $null }
+    if ($GrowthPercent -gt 0) { return "The $what $Name ($('{0:N0}' -f ($SizeMB / 1024)) GB) grows $GrowthPercent% at a time, which is larger each time. A fixed step is steadier: $fix" }
+    if ($GrowthMB -lt 256) { return "The $what $Name ($('{0:N0}' -f ($SizeMB / 1024)) GB) grows $GrowthMB MB at a time: many small growths, each a pause for the load. A larger step: $fix" }
+    return $null
+}
+
 function Invoke-Main {
     [CmdletBinding(SupportsShouldProcess)]
     param()
@@ -225,6 +258,18 @@ function Invoke-Main {
             $db = ConvertTo-SqlName $Database
             Invoke-InstallSql -Catalog 'master' -Sql "CREATE DATABASE $db; ALTER DATABASE $db SET RECOVERY SIMPLE;"
             Write-Step "Database $Database created (SIMPLE recovery)."
+            # SQL Server's own step is 64 MB: a database that takes in millions of records a day would grow thousands of times.
+            # A managed service that sizes the files itself refuses this, and needs nothing.
+            try {
+                $set = 0
+                foreach ($f in @(Get-DatabaseFile)) {
+                    $step = if ($f.Type -eq 'LOG') { 512 } else { 1024 }
+                    Invoke-InstallSql -Catalog 'master' -Sql "ALTER DATABASE $db MODIFY FILE (NAME = $(ConvertTo-SqlName $f.Name), FILEGROWTH = ${step}MB);"
+                    $set++
+                }
+                if ($set -gt 0) { Write-Step 'Its files grow 1 GB at a time (data) and 512 MB (log).' }
+            }
+            catch { Write-Step "The files' growth step was left as the server set it ($($_.Exception.GetBaseException().Message))." }
         }
         else { return }
     }
@@ -267,6 +312,20 @@ function Invoke-Main {
         }
         $cores = Get-DatabaseMaxDop
         Write-Step $cores.Text
+
+        foreach ($line in @(Get-DatabaseFile | ForEach-Object { Get-FileGrowthAdvice -Name $_.Name -Type $_.Type -SizeMB $_.SizeMB -GrowthMB $_.GrowthMB -GrowthPercent $_.GrowthPercent -Database $Database } | Where-Object { $_ })) { Write-Step $line }
+
+        # A statistics refresh on a table of hundreds of millions of rows can take minutes; done in the background,
+        # the merge or search that set it off does not wait for it.
+        if ([int] (Invoke-InstallSql -Scalar -Sql 'SELECT CAST(is_auto_update_stats_async_on AS INT) FROM sys.databases WHERE database_id = DB_ID()') -eq 0) {
+            if ($PSCmdlet.ShouldProcess($Database, 'Refresh statistics in the background (AUTO_UPDATE_STATISTICS_ASYNC ON)')) {
+                try {
+                    Invoke-InstallSql -Sql 'ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS_ASYNC ON;' -TimeoutSeconds 60
+                    Write-Step 'Statistics are now refreshed in the background, so a merge or a search does not wait for a refresh.'
+                }
+                catch { Write-Step "Statistics could not be set to refresh in the background ($($_.Exception.GetBaseException().Message)). Not needed to run; a database owner can run: ALTER DATABASE $(ConvertTo-SqlName $Database) SET AUTO_UPDATE_STATISTICS_ASYNC ON;" }
+            }
+        }
 
         $byDay = [int] (Invoke-InstallSql -Scalar -Sql "SELECT COUNT(*) FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay'")
         if ($PartitionByDay) {

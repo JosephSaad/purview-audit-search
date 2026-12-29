@@ -10,6 +10,8 @@ public sealed class SourceRow
     public string? RecordTypes { get; set; }
     public string? Operations { get; set; }
     public string? RequiredService { get; set; }
+    /// <summary>The records of personal (OneDrive) sites are left out when a load is merged.</summary>
+    public bool ExcludePersonalSites { get; set; }
     public bool Enabled { get; set; }
     public string? Note { get; set; }
     public DateTime? DataEndsUtc { get; set; }
@@ -42,6 +44,32 @@ public sealed record PendingLoad(int LoadId, string SourceKey, DateTime RangeSta
 /// The load in progress, from its windows: how many searches Purview is still running and since when, what the
 /// finished ones found, and what has been written. Read under row versioning, so a running load never holds it up.
 /// </summary>
+/// <summary>One merged load, for the pace table on Health: what it brought, over how many hours of data, in how long.</summary>
+public sealed record LoadPaceRow(int LoadId, string SourceKey, DateTime MergedUtc, long Records, decimal DataHours, long ElapsedMinutes, long Searches)
+{
+    /// <summary>Records for each hour of the time range the load covered: how busy the source was.</summary>
+    public long RecordsPerDataHour => DataHours > 0 ? (long)Math.Round(Records / DataHours) : 0;
+    /// <summary>Records for each hour from the load's start to its merge: download, merge and any time it stood stopped.</summary>
+    public long RecordsPerRunHour => ElapsedMinutes > 0 ? (long)Math.Round(Records * 60m / ElapsedMinutes) : Records;
+    /// <summary>A big load that went out as one search: Purview answers one search slowly, so it should have been several.</summary>
+    public bool OneSearch => Records > 1_000_000 && Searches == 1;
+}
+
+/// <summary>One file of the database: its size, what is used of it, and the step it grows by.</summary>
+public sealed record DatabaseFileRow(string Name, string Type, long SizeMB, long UsedMB, long GrowthMB, long GrowthPercent)
+{
+    /// <summary>
+    /// What is wrong with the growth step, or null. The same rule as the installer's: a file of 10 GB or more that
+    /// grows by percent or by under 256 MB stops the load to grow many times in one merge.
+    /// </summary>
+    public string? GrowthWarning =>
+        GrowthMB == 0 && GrowthPercent == 0 ? "does not grow by itself: a load fails when it is full"
+        : SizeMB < 10 * 1024 ? null
+        : GrowthPercent > 0 ? $"grows {GrowthPercent}% at a time: set a fixed step ({(Type == "LOG" ? 512 : 1024)} MB)"
+        : GrowthMB < 256 ? $"grows {GrowthMB} MB at a time, small for its size: set {(Type == "LOG" ? 512 : 1024)} MB"
+        : null;
+}
+
 public sealed record LoadProgress(int Windows, int Searching, int Done, long RecordsFound, long RowsWritten, decimal HoursLoaded, decimal HoursTotal, DateTime? OldestSearchUtc, DateTime? LastChangeUtc)
 {
     public double Covered => HoursTotal > 0 ? Math.Min(1, (double)(HoursLoaded / HoursTotal)) : 0;
@@ -120,7 +148,7 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
     public async Task<List<SourceRow>> SourcesAsync(bool withCounts)
     {
         var rows = await db.QueryAsync<SourceRow>("""
-            SELECT s.SourceKey, s.DisplayName, s.Services, s.RecordTypes, s.Operations, s.RequiredService, s.Enabled, s.Note,
+            SELECT s.SourceKey, s.DisplayName, s.Services, s.RecordTypes, s.Operations, s.RequiredService, s.ExcludePersonalSites, s.Enabled, s.Note,
                    l.RangeEndUtc AS DataEndsUtc, l.MergedUtc AS LastMergedUtc, l.RowsAdded AS LastAdded,
                    l.RowsAlreadyLoaded AS LastAlreadyLoaded, l.RowsExcluded AS LastExcluded, l.RowsExpired AS LastExpired, l.Searches AS LastSearches
             FROM audit.Source AS s
@@ -144,6 +172,9 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
 
     public Task SetSourceEnabledAsync(string key, bool enabled, string by) =>
         db.ExecuteAsync("UPDATE audit.Source SET Enabled = @enabled, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @key", new { key, enabled, by });
+
+    public Task SetSourcePersonalSitesAsync(string key, bool exclude, string by) =>
+        db.ExecuteAsync("UPDATE audit.Source SET ExcludePersonalSites = @exclude, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @key", new { key, exclude, by });
 
     public Task<List<RuleRow>> RulesAsync() =>
         db.QueryAsync<RuleRow>("SELECT RuleId, SourceKey, Field, MatchValue, Enabled, Note, UpdatedUtc, UpdatedBy FROM audit.ExclusionRule ORDER BY RuleId");
@@ -185,6 +216,24 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         WHERE l.LoadId IN (SELECT MAX(LoadId) FROM audit.Load WHERE MergedUtc IS NOT NULL GROUP BY SourceKey)
         ORDER BY l.SourceKey, x.Records DESC
         """);
+
+    /// <summary>The last merged loads, newest first, with what the pace table needs.</summary>
+    public Task<List<LoadPaceRow>> LoadPaceAsync() => db.QueryAsync<LoadPaceRow>("""
+        SELECT TOP (12) LoadId, SourceKey, MergedUtc, CAST(ISNULL(RowsStaged, 0) AS BIGINT) AS Records,
+               CAST(DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS DECIMAL(18, 2)) AS DataHours,
+               CAST(DATEDIFF(MINUTE, StartedUtc, MergedUtc) AS BIGINT) AS ElapsedMinutes,
+               CAST(ISNULL(Searches, 0) AS BIGINT) AS Searches
+        FROM audit.Load WHERE MergedUtc IS NOT NULL ORDER BY LoadId DESC
+        """, timeout: 10);
+
+    /// <summary>The database's own files. Read from the database itself, so it needs no right on the server.</summary>
+    public Task<List<DatabaseFileRow>> DatabaseFilesAsync() => db.QueryAsync<DatabaseFileRow>("""
+        SELECT name AS Name, CAST(type_desc AS NVARCHAR(16)) AS Type, CAST(size AS BIGINT) / 128 AS SizeMB,
+               CAST(ISNULL(FILEPROPERTY(name, 'SpaceUsed'), 0) AS BIGINT) / 128 AS UsedMB,
+               CASE WHEN is_percent_growth = 0 THEN CAST(CEILING(growth / 128.0) AS BIGINT) ELSE 0 END AS GrowthMB,
+               CASE WHEN is_percent_growth = 1 THEN CAST(growth AS BIGINT) ELSE 0 END AS GrowthPercent
+        FROM sys.database_files WHERE type_desc IN (N'ROWS', N'LOG') ORDER BY type_desc DESC, file_id
+        """, timeout: 10);
 
     public Task<PendingLoad?> PendingLoadAsync() =>
         Single<PendingLoad>("SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, StartedUtc, DownloadedUtc, MergeStartedUtc, MergeStep, MergeStepUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId", null);

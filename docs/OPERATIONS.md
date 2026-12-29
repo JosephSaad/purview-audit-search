@@ -34,6 +34,8 @@ Every search, record opened and export is logged before the result is served. Th
 and how many records it found and showed, not the records themselves. When the log cannot be written the site answers 503 and shows nothing.
 
 A CSV export holds at most 1,000,000 rows (25,000 with the raw JSON) and says so in its last line when it stops there.
+A result of 100,000 records or more is offered as a background export only (My exports has the file when it is ready):
+`BackgroundExportRows` in the same file, 0 to offer the direct download for every size.
 The limits are `MaxExportRows` (1 to 1,000,000) and `MaxExportRawRows` (1 to 25,000, and never more than
 `MaxExportRows`) in the site's `appsettings.Production.json`; recycle the app pool after a change. A value out of range
 is brought to the nearest allowed. The rows are written to a temporary file in the app pool's temp folder as they
@@ -77,11 +79,40 @@ are deleted after 30 days.
 | Offer a value to refine by for a kind | Admin > Activities and labels > Values to refine by. "Not in any record yet" means it finds nothing until a load carries it |
 | Put a word on a coded value | Admin > Activities and labels > Labels: the value's path, the coded value (`2`) and the words (`Admin`) |
 | Stop loading a source | Admin > Sources > turn it off. Its records stay until they age out. |
-| Leave an account's records out | Admin > Sources > add an exclusion rule. It applies to records loaded from then on; records already stored stay until they age out. |
+| Leave an account's records out | Admin > Sources > add an exclusion rule. It applies to records loaded from then on; records already stored stay until they age out, or until they are removed (next row). |
+| Remove records the rules now leave out | A database owner, in SSMS, with no load running: `EXEC audit.usp_RemoveLeftOutRecords;` counts the held records that today's exclusion rules and the personal-site setting leave out, by source and reason, and deletes nothing. `EXEC audit.usp_RemoveLeftOutRecords @WhatIf = 0;` deletes them for good, with their field rows and daily counts, 50,000 at a time with a line for each batch, so cancelling loses one batch and a rerun carries on. `@SourceKey = 'SharePoint'` keeps it to one source, `@What = 'PersonalSites'` or `'Rules'` to one kind, `@StopAfterMinutes = 60` ends it by itself. It refuses while a load is unfinished. Take a backup first: nothing brings the records back but loading them again, while Purview still has them. Its time on hundreds of millions of records has not been measured |
+| Leave out, or keep, personal (OneDrive) sites | Admin > Sources, the source's "Personal (OneDrive) sites" column, or `./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -PersonalSites Exclude` (`Include` to keep). From the source's next load |
+| Leave out a noisy activity | Admin > Sources > Exclusion rules: the rules shipped off (`PagePrefetched`, the `...Extended` activities, Power Platform's `ApiEndpointCallEvent`) can be switched on. Check what each counts first: `tools/measure/Check-RecordsByDay.sql` and Admin > Activities and labels show the records held by activity |
+| Let the load choose the size of a search | `./tools/Install-AuditSearchJobServer.ps1 -SqlServer sql01 -RecordsPerSearch 0` (the setting then reads `Auto`), or `tools/measure/Set-RecordsPerSearch.sql` with 0. A new installation starts that way; one that has a number stored keeps it. The load's log says the size it chose and why |
+| Tidy the search index, or stop it being tidied | When 20 or more of its row groups are small, a load ends by joining them (`ALTER INDEX ... REORGANIZE`, online), by itself only while the index holds under 50 million records. Above that the load's log says how many are small: run `EXEC audit.usp_CompressSearchIndex @Tidy = 1;` at a quiet time, or set `TidySearchIndex` to 1 in `audit.PipelineSetting` to let every load do it. `TidySearchIndex` = 0 stops it |
 | Change the load's schedule or limits | Run `tools\Install-AuditSearchJobServer.ps1` again with `-EveryHours`, `-LookbackHours`, `-BusyLookbackHours`, `-BusyRecordsPerDay`, `-MaxSubmissionsPer24h`, `-RecordsPerSearch` or `-MaxRunHours` |
 | See how far the first load has reached | Admin > Health: each source's "Data ends" moves forward from 180 days ago (or `FirstLoadDays` ago) to now |
 | Renew the certificate | Create the new one, upload its public key to the app registration, then run `tools\Install-AuditSearchJobServer.ps1 -SqlServer sql01 -CertificateThumbprint <new>` |
 | Change the first administrators | `web\Install-AuditSearchSite.ps1 -BootstrapAdmins 'CONTOSO\name'` |
+
+## Measuring
+
+`tools/measure` holds scripts that only read (but for `Set-RecordsPerSearch.sql`). Run the `.sql` files in SSMS
+in the application's database; each says at its top what its results mean. The same files are attached to each
+release with `.txt` added, for a server that takes no other kind of file.
+
+| File | What it shows |
+|---|---|
+| `Check-LoadPace.sql` | Each load: records, hours, records an hour, searches, the share kept. The first thing to read when loads are slow |
+| `Check-RunningLoad.sql` | The load running now: its searches by state, its merge step |
+| `Check-MergeProgress.sql` | A merge that is running: the step it is at and the rows written so far |
+| `Check-SearchLimit.sql` | The day's audit searches: how many are in use and when the next one frees up |
+| `Check-RecordsByDay.sql` | Records held by day and source, and the busiest activities |
+| `Check-LeftOut.sql` | What the loads left out, by reason |
+| `Check-Storage.sql` | Size of every table and index, the files, the search index's row groups |
+| `Check-IndexUse.sql` | How often each index of the record table is read and written |
+| `Check-SiteUse.sql` | Who uses the site, and for what |
+| `Check-ServerActivity.sql` | What the server is busy with. Results 1 to 7 need a right on the server; without it each says so, result 8 reads SQL Server Agent's history in msdb, and results 9 to 11 answer from the database alone |
+| `Set-RecordsPerSearch.sql` | Changes the size of a search (the one file here that writes) |
+| `Measure-JobServer.ps1` | The job server while a load runs: processor, memory, disk and network, sampled, and the load's own process |
+| `Measure-LoadLog.ps1` | A load's log read into figures: time per search, per merge step, rounds merged |
+
+Admin > Health shows the last loads' pace and the database's size without any of these.
 
 ## When something is wrong
 

@@ -21,8 +21,9 @@ produced.
 | | |
 |---|---|
 | Filter | service `SharePoint` |
-| Kept | records whose own service is exactly `SharePoint` |
-| Left out | OneDrive records; records by `app@sharepoint` and `SHAREPOINT\system` (exclusion rules, editable in Admin > Sources) |
+| Kept | records whose own service is exactly `SharePoint`, on any site that is not a personal (OneDrive) site |
+| Left out | OneDrive records: those of another service, and those on a personal site (a site address on the tenant's `-my.sharepoint` host) that carry the SharePoint service; records by `app@sharepoint` and `SHAREPOINT\system` (exclusion rules, editable in Admin > Sources) |
+| Offered, off | rules for `PagePrefetched`, `FileAccessedExtended`, `FileModifiedExtended`, `PageViewedExtended` and `PreAuthTokenUsedExtended`: background activity that was about 12% of SharePoint on one installation. Switch one on in Admin > Sources |
 
 | Kind of interaction | Operations such as |
 |---|---|
@@ -90,6 +91,22 @@ with an agent are **not** here; those are `CopilotInteraction` records, which co
 OneDrive, Exchange, Teams, Entra ID sign-ins and directory changes, Microsoft 365 Copilot interactions, Defender,
 Purview's own DLP and eDiscovery activity, Viva, Forms, Stream, Planner and every other workload. Any of them can
 be added as a source.
+
+## Personal (OneDrive) sites
+
+Some activity on a personal site comes back from a search for service `SharePoint`, labelled `SharePoint` in
+every field: 2.4% of the SharePoint records in a 7-day sample of one tenant. Only the site's address tells it
+apart. A source with **Personal (OneDrive) sites: Left out** (Admin > Sources; `ExcludePersonalSites` in
+`audit.Source`) drops every record whose site, or with no site its item, is on a host that holds
+`-my.sharepoint` (as `contoso-my.sharepoint.com`), and counts them on Health as "Site: OneDrive personal site". The SharePoint source has it on.
+
+```powershell
+./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -PersonalSites Include   # keep them
+./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -PersonalSites Exclude   # leave them out
+```
+
+Either applies from the source's next load. Records already held stay until they age out, or until a database
+owner removes them ([OPERATIONS.md](OPERATIONS.md), "Remove records the rules now leave out").
 
 ## Check before you trust the lists
 

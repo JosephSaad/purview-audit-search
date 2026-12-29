@@ -28,10 +28,10 @@
 <p class="hint">A Windows zone name, such as Eastern Standard Time. It changes what pages and exports show; records are stored in UTC.</p>
 
 <h2>Sources</h2>
-<p class="hint">Each source is one audit search filter. Switching one off stops its loads; what is held stays until it ages out.</p>
+<p class="hint">Each source is one audit search filter. Switching one off stops its loads; what is held stays until it ages out. Some activity on personal (OneDrive) sites comes labelled with the SharePoint service, so a source can leave out the records of personal sites (an address on the tenant's -my.sharepoint host) by itself; a change applies from its next load.</p>
 <div class="tablewrap">
 <table>
-    <thead><tr><th scope="col">Source</th><th scope="col">What it asks Purview for</th><th scope="col">Kept only when the service is</th><th scope="col">State</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
+    <thead><tr><th scope="col">Source</th><th scope="col">What it asks Purview for</th><th scope="col">Kept only when the service is</th><th scope="col">Personal (OneDrive) sites</th><th scope="col">State</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
     <tbody>
     @foreach (var s in Model.Sources)
     {
@@ -43,6 +43,14 @@
                 @if (s.Operations is not null) { <div>Operations: @s.Operations.Replace(",", ", ")</div> }
             </td>
             <td>@(s.RequiredService ?? "any")</td>
+            <td>
+                @(s.ExcludePersonalSites ? "Left out" : "Kept")
+                <form method="post" asp-page-handler="PersonalSites">
+                    <input type="hidden" name="key" value="@s.SourceKey" />
+                    <input type="hidden" name="exclude" value="@(s.ExcludePersonalSites ? "false" : "true")" />
+                    <button type="submit" class="quiet">@(s.ExcludePersonalSites ? "Keep them" : "Leave them out")</button>
+                </form>
+            </td>
             <td>@(s.Enabled ? "On" : "Off")</td>
             <td>
                 <form method="post" asp-page-handler="Source">
@@ -58,7 +66,7 @@
 </div>
 
 <h2>Exclusion rules</h2>
-<p class="hint">Records a rule matches are left out as not relevant, and counted on Health. A value is matched exactly. OneDrive is left out of SharePoint by the source itself (its service must be SharePoint), not by a rule.</p>
+<p class="hint">Records a rule matches are left out as not relevant, and counted on Health. A value is matched exactly. OneDrive is left out of SharePoint by the source itself (its personal sites, above), not by a rule. Rules that are off as shipped name activities that are mostly background noise: look at what each counts before switching one on. A rule applies from the next load; records already held stay until a database owner runs audit.usp_RemoveLeftOutRecords.</p>
 <div class="tablewrap">
 <table>
     <thead><tr><th scope="col">Source</th><th scope="col">Field</th><th scope="col">Value</th><th scope="col">Why</th><th scope="col">State</th><th scope="col">Changed</th><th scope="col"><span class="sr">Change</span></th></tr></thead>

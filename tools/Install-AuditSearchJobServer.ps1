@@ -40,9 +40,12 @@ param(
     [ValidateRange(0, 168)] [int] $BusyLookbackHours,
     [ValidateRange(0, 1000000000)] [long] $BusyRecordsPerDay,
     [ValidateRange(1, 200)] [int] $MaxSubmissionsPer24h,
-    # Records each audit search is sized to hold: 1,000,000 unless set. Smaller means more searches of the day's
-    # allowance for the same records; larger risks searches over Microsoft's record limit, which are searched again.
-    [ValidateRange(10000, 5000000)] [long] $RecordsPerSearch,
+    # Records each audit search is sized to hold, 10,000 to 5,000,000, or 0 for the load to choose for each load
+    # from how busy the source has been and how many of the day's searches are left (the setting then reads Auto;
+    # a new installation starts that way). Smaller means more searches of the day's allowance for the same
+    # records; larger risks searches over Microsoft's record limit, which are searched again.
+    [ValidateScript({ if ($_ -eq 0 -or ($_ -ge 10000 -and $_ -le 5000000)) { $true } else { throw '-RecordsPerSearch takes 0 (the load chooses) or 10000 to 5000000.' } })]
+    [long] $RecordsPerSearch,
     [ValidateRange(0, 168)] [double] $MaxRunHours,
     [string] $TaskName = 'Purview Audit Search load'
 )
@@ -109,7 +112,7 @@ $thumb  = Set-JobSetting -Name 'CertificateThumbprint' -Given $CertificateThumbp
 [void] (Set-JobSetting -Name 'BusyLookbackHours' -Given $(if ($PSBoundParameters.ContainsKey('BusyLookbackHours')) { $BusyLookbackHours }) -Default '6')
 [void] (Set-JobSetting -Name 'BusyRecordsPerDay' -Given $(if ($PSBoundParameters.ContainsKey('BusyRecordsPerDay')) { $BusyRecordsPerDay }) -Default '1000000')
 [void] (Set-JobSetting -Name 'MaxSubmissionsPer24h' -Given $(if ($PSBoundParameters.ContainsKey('MaxSubmissionsPer24h')) { $MaxSubmissionsPer24h }) -Default '100')
-[void] (Set-JobSetting -Name 'RecordsPerSearch' -Given $(if ($PSBoundParameters.ContainsKey('RecordsPerSearch')) { $RecordsPerSearch }) -Default '1000000')
+[void] (Set-JobSetting -Name 'RecordsPerSearch' -Given $(if ($PSBoundParameters.ContainsKey('RecordsPerSearch')) { if ($RecordsPerSearch -eq 0) { 'Auto' } else { $RecordsPerSearch } }) -Default 'Auto')
 [void] (Set-JobSetting -Name 'MaxRunHours' -Given $(if ($PSBoundParameters.ContainsKey('MaxRunHours')) { $MaxRunHours }) -Default '5')
 $account = Set-JobSetting -Name 'ServiceAccount' -Given $ServiceAccount
 foreach ($pair in @(@('TenantId', $tenant), @('ClientId', $client), @('CertificateThumbprint', $thumb), @('ServiceAccount', $account))) {

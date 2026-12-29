@@ -442,6 +442,12 @@ public static partial class Plain
 
     /// <summary>A number with its grouping, in the invariant culture the rest of the site uses.</summary>
     public static string Count(long n) => n.ToString("N0", CultureInfo.InvariantCulture);
+
+    /// <summary>A size given in megabytes, in the unit that reads best: 648 MB, 20.0 GB, 1.09 TB.</summary>
+    public static string Megabytes(long mb) =>
+        mb >= 1024 * 1024 ? (mb / 1048576.0).ToString("N2", CultureInfo.InvariantCulture) + " TB"
+        : mb >= 1024 ? (mb / 1024.0).ToString("N1", CultureInfo.InvariantCulture) + " GB"
+        : mb.ToString("N0", CultureInfo.InvariantCulture) + " MB";
 }
 
 /// <summary>
