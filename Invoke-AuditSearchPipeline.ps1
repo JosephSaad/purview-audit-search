@@ -226,7 +226,10 @@ function Invoke-Main {
         })
 
         [void] (Invoke-PipelineStep -Name 'Purge' -Body {
-            $n = Invoke-PipelineSql -Scalar -TimeoutSeconds 0 -Sql 'DECLARE @t TABLE (PurgeId INT, CutoffUtc DATETIME2(0), RecordsDeleted BIGINT, WhatIf BIT); INSERT INTO @t EXEC audit.usp_PurgeAuditSearch @WhatIf = 0; SELECT RecordsDeleted FROM @t;'
+            # Called on its own, never through INSERT ... EXEC: that would run the whole purge as one transaction, so a
+            # purge that is stopped would undo every batch it had deleted and the log would hold them all until the end.
+            Invoke-PipelineSql -TimeoutSeconds 0 -Sql 'EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;'
+            $n = Invoke-PipelineSql -Scalar -Sql 'SELECT TOP (1) RecordsDeleted FROM audit.PurgeRun WHERE WhatIf = 0 ORDER BY PurgeId DESC;'
             "Deleted $n record(s) past retention."
         })
 

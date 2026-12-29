@@ -6,7 +6,7 @@
 |---|---|---|
 | The scheduled task **Purview Audit Search load** runs `Invoke-AuditSearchPipeline.ps1` | Every 6 hours | Admin > Health; the task's last result; the log folder |
 | Step 1, Load: each enabled source, from where it ended, less up to 24 hours for records Purview delivered late, to the start of the current hour. A source far behind is brought up oldest first in loads of about 5 million records. No new load starts after 5 hours. | | |
-| Step 2, Purge: deletes records older than the retention boundary. Runs even when the load failed. | | |
+| Step 2, Purge: deletes records older than the retention boundary. Runs even when the load failed. It deletes in batches, each kept as it is made: a purge that is stopped (its window closed or the task ended; Ctrl+C may wait for the purge to end) loses only the batch in hand, and the next run carries on. | | |
 | Step 3: deletes access-log rows older than 365 days | | |
 
 The task exits 1 when any step failed. A failed run needs nothing from you unless it fails twice: the next run

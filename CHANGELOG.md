@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.18 - 2026-12-28
+
+One fix: a purge that is stopped keeps what it deleted.
+
+**Install over 1.1.17:** copy `Invoke-AuditSearchPipeline.ps1` to the job server, between runs. Nothing in the database changes and the site changes only its version number, so neither installer has to run. Do not replace the file while a run is in its purge step: stopping that run is the fault this release fixes.
+
+### Fixed
+
+- **The pipeline ran the whole purge as one transaction.** `audit.usp_PurgeAuditSearch` deletes in batches, each its own transaction, so that a purge that is stopped keeps what it did. The pipeline called it through `INSERT ... EXEC` to read the number deleted, and SQL Server runs a procedure called that way inside the statement's transaction: every batch waited for the end. A purge stopped part-way (its window closed, the task's 20-hour limit, a restart) was undone whole, the undo took about as long as the purge had run and held the tables it had touched, the next run began again from the first record, and the log file held every deleted row until the end. The pipeline now calls the procedure on its own and reads the number from `audit.PurgeRun`. Every release up to 1.1.17 has the fault; the procedure run by hand never had it.
+
+### Known limits
+
+- **Not tried on a purge of millions of records.** The test deletes one record and checks that the delete and the look for more are two transactions as the pipeline calls the purge, and one when called the old way. A stopped purge of a large database was not timed before or after.
+- **A purge stopped part-way leaves the field rows of the records it deleted** until the next purge, and the day counts of the days it was deleting, so Health's record counts read high until then. Searches do not show them. This is as the procedure was written, and was hidden while the pipeline undid a stopped purge.
+- **Ctrl+C may not stop a purge.** The pipeline waits on the database for the whole purge, and PowerShell acts on Ctrl+C when that wait ends. Closing the window or ending the scheduled task does stop it. This was not tried.
+- **A purge that is stopped still undoes the batch in hand** (up to 20,000 records), and on a database split by day, the day being emptied.
+- **Admin > Health shows a stopped purge with no end time**, and its count is what it had deleted when it stopped.
+- The known limits of 1.1.17 stand.
+
 ## 1.1.17 - 2026-12-28
 
 Changes from a measured first load (274 million records downloaded, 237 million of them held): the load chooses the size of a search and sizes it from the busiest recent load; OneDrive personal sites are left out of SharePoint by their address; held records that the rules now leave out can be removed; the search index is tidied after loads; Health shows load pace and database size; the measuring files are in the repository.
