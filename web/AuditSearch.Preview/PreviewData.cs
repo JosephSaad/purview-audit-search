@@ -155,6 +155,13 @@ sealed class PreviewData
                 if (op == "DLPRuleMatch") d["DataClassification"] = "Credit card number";
                 row = new AuditRow { SourceKey = "PowerBI", RecordType = "PowerBIAudit", Service = "PowerBI", Operation = op, ItemName = rep, Location = ws };
             }
+            else if (bucket >= 96)
+            {
+                var org = rnd.Next(2) == 0 ? "contoso" : "contoso-test";
+                d["Workload"] = "CRM"; d["Operation"] = "Update"; d["EntityName"] = "account";
+                d["CrmOrganizationUniqueName"] = "unq" + org.Replace("-", ""); d["InstanceUrl"] = $"https://{org}.crm.dynamics.com/";
+                row = new AuditRow { SourceKey = "Dataverse", RecordType = "CRM", Service = "CRM", Operation = "Update", ItemName = "account", Location = "unq" + org.Replace("-", "") };
+            }
             else
             {
                 var op = Pick(pp);
@@ -407,11 +414,11 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
         return data.Records.Where(r => r.CreatedUtc >= from && r.CreatedUtc < toUtc
                 && (c.Source is null || r.SourceKey == c.Source)
                 && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
-                && (c.Ops.Count == 0 || c.Ops.Contains(r.Operation!))
-                && Text(r.Operation, c.Operation) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
+                && (c.AllOperations() is not { Count: > 0 } ops || ops.Contains(r.Operation!, StringComparer.OrdinalIgnoreCase))
+                && Text(r.Operation, c.OperationStart()) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
                 && (c.RecordId is null || r.RecordId == c.RecordId)
                 && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
-                && c.F.All(f => Refine(r, f)))
+                && c.AllFilters().All(f => Refine(r, f)))
             .ToList();
     }
 

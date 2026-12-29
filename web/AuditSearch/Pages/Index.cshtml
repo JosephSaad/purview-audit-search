@@ -6,6 +6,8 @@
     var q = Model.Q;
     var cat = Model.Cat;
     string Local(DateTime? d) => d?.ToString("yyyy-MM-ddTHH:mm", System.Globalization.CultureInfo.InvariantCulture) ?? "";
+    string Day(DateTime? d) => d?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) ?? "";
+    string TimeOf(DateTime? d) => d?.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) ?? "00:00";
     var facets = Model.Result?.Facets ?? [];
     int CountOf(string? source, string op) => facets.Where(f => f.Dimension == "Interaction" && f.SourceKey == source && f.Value == op).Sum(f => f.Records);
     var choices = Model.FieldChoices();
@@ -13,7 +15,7 @@
         ? cat.Interactions.Where(i => i.SourceKey == q.Source && i.Category == q.Category).OrderBy(i => i.Name).ToList()
         : [];
 }
-<h1>Search audit records</h1>
+<h1>Search</h1>
 <p class="lede">What people did in SharePoint and Power Platform, in plain words. Records are kept @Model.RetentionDays days. Times are @Model.Zone.Name.</p>
 @if (Model.Held.Count > 0)
 {
@@ -22,7 +24,7 @@
         {
             <span class="nowrap"><strong>@Model.SourceName(h.SourceKey)</strong> @Model.Zone.ToLocal(h.OldestUtc).ToString("yyyy-MM-dd HH:mm") to @Model.Zone.ToLocal(h.NewestUtc).ToString("yyyy-MM-dd HH:mm")</span>
         }
-        <span class="hint">A time range outside these dates finds nothing for that service.</span>
+        <span class="hint">A time range outside these dates finds nothing for that workload.</span>
     </p>
 }
 
@@ -67,7 +69,7 @@ else
 
 @if (Model.HeavyRecords is { } heavy)
 {
-    <p class="notice" role="status">This search was not run yet: it looks for text in every one of about @heavy.ToString("N0") records in this time range, which can take longer than the page waits. Run it in the background, or narrow it with a person, a site, an item name or a shorter time range.</p>
+    <p class="notice" role="status">This search was not run yet: it looks for text in every one of about @heavy.ToString("N0") records in this time range, which can take longer than the page waits. Run it in the background, or narrow it with a user, a site, an item name or a shorter time range.</p>
     <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
         <button type="submit">Run it in the background</button>
         <span class="hint">My exports has the results as a file when it is done.</span>
@@ -97,27 +99,41 @@ else
         <div class="row">
             <label>Time range
                 <select name="Range">
+                    <option value="custom" selected="@(q.Range == "custom")">Custom: the Start and End dates</option>
                     @foreach (var r in SearchCriteria.Ranges)
                     {
                         <option value="@r.Code" selected="@(q.Range == r.Code)">@r.Text</option>
                     }
-                    <option value="custom" selected="@(q.Range == "custom")">Custom: the From and To dates</option>
                 </select>
             </label>
-            <label class="date">From <input type="datetime-local" name="From" value="@Local(q.From)" /></label>
-            <label class="date">To <input type="datetime-local" name="To" value="@Local(q.To)" /></label>
+            <span class="moment">
+                <label>Date and time range Start <input type="date" name="FromDay" value="@Day(q.From)" /></label>
+                <label>Time (24-hour)
+                    <select name="FromTime" aria-label="Start time, 24-hour clock">
+                        @foreach (var t in SearchCriteria.TimesOfDay(q.From)) { <option value="@t" selected="@(t == TimeOf(q.From))">@t</option> }
+                    </select>
+                </label>
+            </span>
+            <span class="moment">
+                <label>Date and time range End <input type="date" name="ToDay" value="@Day(q.To)" /></label>
+                <label>Time (24-hour)
+                    <select name="ToTime" aria-label="End time, 24-hour clock">
+                        @foreach (var t in SearchCriteria.TimesOfDay(q.To)) { <option value="@t" selected="@(t == TimeOf(q.To))">@t</option> }
+                    </select>
+                </label>
+            </span>
             <input type="hidden" name="From0" value="@Local(q.From)" />
             <input type="hidden" name="To0" value="@Local(q.To)" />
         </div>
-        <p class="hint">From and To show what the chosen time range covers. Change either one and the search uses your dates: Time range becomes "Custom".</p>
+        <p class="hint">Set Start and End, or pick a time range such as "Last 7 days" and leave the dates as they are. Dates you change are always the ones searched: Time range becomes "Custom". The search stops just before the End time, so for the whole of a day choose the next day at 00:00.</p>
     </fieldset>
 
     <fieldset class="band">
         <legend>What happened</legend>
         <div class="row">
-            <label>Service
+            <label>Workloads
                 <select name="Source">
-                    <option value="">Every service</option>
+                    <option value="">All workloads</option>
                     @for (var si = 0; si < Model.Sources.Count; si++)
                     {
                         var s = Model.Sources[si];
@@ -125,10 +141,10 @@ else
                     }
                 </select>
             </label>
-            @* Every service's kinds are sent; the style sheet shows only the chosen service's (no script), by data-n. *@
-            <label>Kind of activity
+            @* Every workload's groups are sent; the style sheet shows only the chosen workload's (no script), by data-n. *@
+            <label>Activities - friendly names
                 <select name="Kind">
-                    <option value="">Any activity</option>
+                    <option value="">All activities</option>
                     @for (var si = 0; si < Model.Sources.Count; si++)
                     {
                         var s = Model.Sources[si];
@@ -147,12 +163,12 @@ else
         </div>
         @if (kindItems.Count > 0)
         {
-            <div class="choices" role="group" aria-label="Activities of this kind">
+            <div class="choices" role="group" aria-label="Activities of this group">
                 <p class="hint">Tick the activities to see; none ticked shows them all.@(Model.Result is null ? "" : " The numbers count the latest matches.")</p>
                 @foreach (var i in kindItems)
                 {
                     var n = CountOf(i.SourceKey, i.Operation);
-                    <label class="check" title="Purview calls this @i.Operation">
+                    <label class="check" title="Operation name: @i.Operation">
                         <input type="checkbox" name="Ops" value="@i.Operation" checked="@q.Ops.Contains(i.Operation)" />
                         @i.Name @if (n > 0) { <span class="count">@n.ToString("N0")</span> }
                     </label>
@@ -170,26 +186,26 @@ else
         }
         else
         {
-            <p class="hint">Choose a kind of activity and search, and its activities are listed here to tick.</p>
+            <p class="hint">Choose a group of activities and search, and its activities are listed here to tick.</p>
         }
     </fieldset>
 
     <fieldset class="band">
         <legend>Who and where</legend>
         <div class="row">
-            <label>Person <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
-            <label>File, report or item <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
-            <label>Site, workspace or environment <input name="Location" value="@q.Location" placeholder="https://contoso.sharepoint.com/sites/finance*" maxlength="1000" /></label>
+            <label>Users <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
+            <label>Item name <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
+            <label>Site, workspace, or environment <input name="Location" value="@(q.Location ?? q.Environment)" placeholder="Address or name" maxlength="1000" /></label>
             <label>IP address <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
         </div>
-        <p class="hint">These match exactly; end a value with * to match what starts with it. A site matches with or without its last "/".</p>
+        <p class="hint">These match exactly; end a value with * to match what starts with it. For a place, give a SharePoint site's address (https://contoso.sharepoint.com/sites/finance), a Power BI workspace or environment by name, or a Dataverse environment's address (https://contoso.crm.dynamics.com), which may be copied from any of its pages.</p>
     </fieldset>
 
     <details class="band refineband" open="@(q.F.Count > 0)">
         <summary>Refine by anything in the record</summary>
         @if (q.Source is null)
         {
-            <p class="hint">Choose a service or a kind of activity first: the list then offers every value its records hold, named in words, with the most useful for that kind first.</p>
+            <p class="hint">Choose a workload or a group of activities first: the list then offers every value its records hold, named in words, with the most useful for that group first.</p>
         }
         @{ var n0 = 0; }
         @foreach (var f in Model.FormRows())
@@ -232,17 +248,17 @@ else
     <details class="band" open="@(q.Operation is not null || q.ObjectContains is not null || q.RecordId is not null)">
         <summary>By Purview's own terms</summary>
         <div class="row">
-            <label>Operation <input name="Operation" value="@q.Operation" placeholder="FileDownloaded, or File*" maxlength="128" /></label>
-            <label>Object contains <input name="ObjectContains" value="@q.ObjectContains" placeholder="any part of the path or URL" maxlength="400" /></label>
-            <label>Record id <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
+            <label>Activities - operation names <input name="Operation" value="@q.Operation" placeholder="Enter operation values, separated by commas" maxlength="4000" /></label>
+            <label>ObjectId (File, folder, or site) <input name="ObjectContains" value="@q.ObjectContains" placeholder="All or part of the name of a file, folder or site" maxlength="400" /></label>
+            <label>Record ID <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
         </div>
-        <p class="hint">"Object contains" reads every record the other filters leave: pair it with a short time range.</p>
+        <p class="hint">An operation name can also end in *, on its own: File* finds every name that starts with File. ObjectId reads every record the other filters leave: pair it with a short time range.</p>
     </details>
 
     <div class="row">
         <span class="actions">
             <button type="submit">Search</button>
-            <a asp-page="/Index">Start again</a>
+            <a asp-page="/Index">Clear all</a>
         </span>
     </div>
     </details>
@@ -299,13 +315,13 @@ else
     </div>
     <form method="post" asp-page-handler="Save" class="inline save">
         <input type="hidden" name="query" value="@IndexModel.QueryOf(q)" />
-        <label>Save this search as <input name="name" maxlength="100" required /></label>
-        <button type="submit">Save</button>
+        <label>Search name <input name="name" maxlength="100" required /></label>
+        <button type="submit">Save this search</button>
     </form>
 
     @if (res.Matches == 0)
     {
-        <p class="empty">No record matches. Widen the time range, remove a filter, or check that the service has loaded that far (Admin &gt; Health).</p>
+        <p class="empty">No record matches. Widen the time range, remove a filter, or check that the workload has loaded that far (Admin &gt; Health).</p>
     }
     else
     {
@@ -322,7 +338,7 @@ else
                 }
                 @if (q.Category is null && kinds.Count > 1)
                 {
-                    <h3>Kind of activity</h3>
+                    <h3>Activity groups</h3>
                     <ul>
                         @foreach (var g in kinds.Take(12))
                         {
@@ -333,7 +349,7 @@ else
                 }
                 @if (acts.Count > 0)
                 {
-                    <h3>Activity</h3>
+                    <h3>Activities</h3>
                     <ul>
                         @foreach (var f in acts.Take(15))
                         {
@@ -344,7 +360,7 @@ else
                 @{ var people = facets.Where(f => f.Dimension == "Person").ToList(); }
                 @if (people.Count > 1)
                 {
-                    <h3>Person</h3>
+                    <h3>Users</h3>
                     <ul>
                         @foreach (var f in people)
                         {
@@ -370,11 +386,11 @@ else
                     <li>
                         <div class="when nowrap">@Model.Zone.Show(row.CreatedUtc)</div>
                         <div class="what">
-                            <span class="tag" title="Purview calls this @row.Operation">@cat.NameOf(row.SourceKey, row.Operation)</span>
+                            <span class="tag" title="Operation name: @row.Operation">@cat.NameOf(row.SourceKey, row.Operation)</span>
                             <span class="sentence">@cat.Sentence(row)</span>
                             <div class="meta">
                                 @Model.SourceName(row.SourceKey)
-                                @if (row.UserId is not null) { <text> · </text><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.User = row.UserId))" title="Only this person">only this person</a> }
+                                @if (row.UserId is not null) { <text> · </text><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.User = row.UserId))" title="Only this user">only this user</a> }
                                 @if (row.ClientIp is not null) { <text> · from </text>@row.ClientIp }
                                 @if (row.ResultStatus is not null && row.ResultStatus != "Succeeded") { <text> · </text><span class="bad">@cat.ValueOf(row.SourceKey, "ResultStatus", row.ResultStatus)</span> }
                                 · <a asp-page="/Record" asp-route-id="@row.RecordId">details</a>

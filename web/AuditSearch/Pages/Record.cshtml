@@ -21,15 +21,18 @@ else
     <h1>@Model.Name <span class="muted">@Model.Cat.CategoryOf(r.SourceKey, r.Operation)</span></h1>
     <p class="lede">@Model.Sentence</p>
     <dl class="fields">
-        <dt>When (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc) <span class="muted">(@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC)</span></dd>
-        <dt>Person</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({Model.Cat.ValueOf(r.SourceKey, "UserType", r.UserType)})")</dd>
+        <dt>Date (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc) <span class="muted">(@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC)</span></dd>
+        <dt>User</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({Model.Cat.ValueOf(r.SourceKey, "UserType", r.UserType)})")</dd>
         @foreach (var (label, value, cls) in new (string, string?, string)[] {
-            ("File, report or item", r.ItemName, ""), ("Site, workspace or environment", r.Location, ""), ("Full address of the item", r.ObjectId, "wrap"),
+            ("Item", r.ItemName, ""), ("Site, workspace or environment", r.Location, ""), ("ObjectId", r.ObjectId, "wrap"),
             ("IP address", r.ClientIp, ""), ("Outcome", r.ResultStatus is null ? null : Model.Cat.ValueOf(r.SourceKey, "ResultStatus", r.ResultStatus), "") })
         {
             if (!string.IsNullOrWhiteSpace(value)) { <dt>@label</dt><dd class="@cls">@value</dd> }
         }
-        <dt>Purview's names</dt><dd class="muted">@r.Operation · @r.RecordType · @r.Service · record @r.RecordId</dd>
+        <dt>Operation name</dt><dd>@r.Operation</dd>
+        <dt>Record type</dt><dd>@r.RecordType</dd>
+        <dt>Workload</dt><dd>@r.Service</dd>
+        <dt>Record ID</dt><dd>@r.RecordId</dd>
         <dt>Loaded (UTC)</dt><dd>@r.LoadedUtc.ToString("yyyy-MM-dd HH:mm") in load @r.LoadId</dd>
     </dl>
     <h2>Everything the record says</h2>

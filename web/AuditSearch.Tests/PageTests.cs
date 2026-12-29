@@ -43,11 +43,11 @@ public class PageTests : IClassFixture<PreviewFactory>
         var page = await Get("/?run=1&Range=30d&Source=SharePoint");
         Assert.Contains("Held now:", page);
         Assert.Contains("of this time range is held. Nothing before", page);   // the sample records are a week old at most
-        Assert.Contains("Custom: the From and To dates", page);
+        Assert.Contains("Custom: the Start and End dates", page);
         Assert.Contains(@"name=""From0""", page);
         // An error is shown above the form, not under it where it was missed.
         var bad = await Get("/?run=1&Range=custom&From=2026-12-02T00:00&To=2026-12-01T00:00");
-        Assert.True(bad.IndexOf("The start of the time range must be before its end.", StringComparison.Ordinal) is var at and > 0
+        Assert.True(bad.IndexOf("The Start of the date and time range must be before its End.", StringComparison.Ordinal) is var at and > 0
                     && at < bad.IndexOf(@"<form method=""get""", StringComparison.Ordinal));
     }
 
@@ -224,7 +224,7 @@ public class PageTests : IClassFixture<PreviewFactory>
     public async Task A_submitted_search_runs_and_reads_in_sentences()
     {
         var html = await Get("/?run=1&Range=7d");
-        Assert.Contains("Everything in every service, last 7 days.", html);
+        Assert.Contains("Everything in all workloads, last 7 days.", html);
         Assert.Contains("300 records", html);
         Assert.Contains("Narrow to", html);
         Assert.Contains("Change this search", html);
@@ -275,7 +275,7 @@ public class PageTests : IClassFixture<PreviewFactory>
     public async Task A_refine_row_without_a_service_says_what_to_do()
     {
         var html = await Get("/?run=1&Range=7d&F%5B0%5D.Field=SiteUrl&F%5B0%5D.Op=is&F%5B0%5D.Value=x");
-        Assert.Contains("choose a service or a kind of activity first", html);
+        Assert.Contains("choose a workload or a group of activities first", html);
     }
 
     [Fact]

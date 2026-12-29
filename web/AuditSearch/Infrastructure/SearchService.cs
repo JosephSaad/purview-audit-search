@@ -44,16 +44,63 @@ public sealed class SearchCriteria
     /// </summary>
     public DateTime? From0 { get; set; }
     public DateTime? To0 { get; set; }
+    /// <summary>
+    /// The form sends each date and its time of day apart ("2026-12-01" and "14:05"): the browser's own date-and-time
+    /// box shows AM and PM or not as the computer is set, and has nothing to press when done. Read into From and To.
+    /// </summary>
+    public DateTime? FromDay { get; set; }
+    public string? FromTime { get; set; }
+    public DateTime? ToDay { get; set; }
+    public string? ToTime { get; set; }
+
+    /// <summary>The step of the form's times.</summary>
+    public const int MinuteStep = 5;
+
+    /// <summary>The time brought back, or on, to a time the form's list holds.</summary>
+    public static DateTime StepDown(DateTime t) => t.AddTicks(-(t.Ticks % TimeSpan.FromMinutes(MinuteStep).Ticks));
+    public static DateTime StepUp(DateTime t) => StepDown(t) is var d && d == t ? t : d.AddMinutes(MinuteStep);
+
+    /// <summary>
+    /// The times of day the form offers, on the 24-hour clock. A search from an older link may hold a time between
+    /// two steps: it is offered too, so that the form shows what is searched.
+    /// </summary>
+    public static List<string> TimesOfDay(DateTime? chosen)
+    {
+        var minutes = Enumerable.Range(0, 24 * 60 / MinuteStep).Select(i => i * MinuteStep);
+        if (chosen is { } c) minutes = minutes.Append(c.Hour * 60 + c.Minute).Distinct().Order();
+        return minutes.Select(m => $"{m / 60:00}:{m % 60:00}").ToList();
+    }
+
+    static DateTime? Moment(DateTime? day, string? time, DateTime? whole)
+    {
+        if (day is not { } d) return whole;
+        return TimeOnly.TryParseExact(time?.Trim(), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var t) ? d.Date + t.ToTimeSpan() : d.Date;
+    }
     public string? Source { get; set; }
     /// <summary>A kind of interaction, as the form's list sends it: "SharePoint|Sharing and access", or "~other".</summary>
     public string? Kind { get; set; }
-    /// <summary>One operation, exact or ending in * (the field people type).</summary>
+    /// <summary>Operation names as typed: one or several separated by commas, or a single one ending in *.</summary>
     public string? Operation { get; set; }
+
+    static List<string> Names(string? typed) =>
+        (typed ?? "").Split(',').Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxOperations + 1).ToList();
+
+    /// <summary>The start that operation names must have (File*), or null when whole names were typed.</summary>
+    public string? OperationStart() => Names(Operation) is [var one] && one.EndsWith('*') ? one : null;
+
+    /// <summary>A name ending in * typed among others: the search takes such a name only alone.</summary>
+    public bool MixesOperationStart() => Names(Operation) is { Count: > 1 } several && several.Any(o => o.EndsWith('*'));
+
+    /// <summary>The whole operations searched for, any of which matches: those ticked and those typed.</summary>
+    public List<string> AllOperations() => OperationStart() is not null ? Ops : [.. Ops.Union(Names(Operation), StringComparer.OrdinalIgnoreCase)];
     /// <summary>Interactions ticked: exact operations.</summary>
     public List<string> Ops { get; set; } = [];
     public string? User { get; set; }
     public string? Item { get; set; }
+    /// <summary>The form's one box for a place: a site, a workspace, an environment's name, or a Dataverse environment's address.</summary>
     public string? Location { get; set; }
+    /// <summary>The address of a Dataverse environment (https://contoso.crm.dynamics.com), when that is what the place box held.</summary>
+    public string? Environment { get; set; }
     public string? ObjectContains { get; set; }
     public string? ClientIp { get; set; }
     public string? RecordId { get; set; }
@@ -71,6 +118,34 @@ public sealed class SearchCriteria
         if (string.IsNullOrEmpty(s)) return null;
         return s.Length <= max ? s : s[..max];
     }
+
+    /// <summary>The value of a record that holds the address of its environment.</summary>
+    public const string EnvironmentElement = "InstanceUrl";
+
+    /// <summary>
+    /// An environment's address as records hold it: a page's address copied from the browser is cut to its host, and
+    /// https:// is put before a bare host. It is matched by its start, so a * at the end adds nothing.
+    /// </summary>
+    static string? Address(string? typed)
+    {
+        var s = Clean(typed, 1000)?.TrimEnd('*');
+        if (string.IsNullOrEmpty(s)) return null;
+        if (!s.Contains("://")) s = "https://" + s;
+        if (Uri.TryCreate(s, UriKind.Absolute, out var u) && u.Host.Length > 0) s = $"{u.Scheme}://{u.Host}";
+        return Clean(s, 400);
+    }
+
+    /// <summary>
+    /// The place typed is a Dataverse environment's address, told by its host (crm4.dynamics.com and the like, and the
+    /// government and China clouds'). Records keep that address apart from the environment's name.
+    /// </summary>
+    static bool IsEnvironmentAddress(string? address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var u)
+        && System.Text.RegularExpressions.Regex.IsMatch(u.Host, @"\.crm\d*\.(dynamics\.com|dynamics\.cn|microsoftdynamics\.us|appsplatform\.us)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>The refine rows with the environment's address, which is searched as one more of them.</summary>
+    public List<FilterInput> AllFilters() => Environment is null ? F
+        : [new FilterInput { Field = EnvironmentElement, Op = "starts", Value = Environment }, .. F];
 
     /// <summary>Trimmed, blanks to null, each value cut to its parameter's width; empty refine rows dropped; Kind's source made Source.</summary>
     public SearchCriteria Normalized()
@@ -92,22 +167,29 @@ public sealed class SearchCriteria
             filters.Insert(0, fieldValue.EndsWith('*')
                 ? new FilterInput { Field = field, Op = "starts", Value = fieldValue.TrimEnd('*') }
                 : new FilterInput { Field = field, Op = "is", Value = fieldValue });
+        /* One box takes every place: an environment's address is searched as the address, anything else as the place. */
+        var place = Clean(Location, 1000);
+        var address = place is null ? Address(Environment) : Address(place) is { } a && IsEnvironmentAddress(a) ? a : null;
+        if (address is not null) place = null;
+        var from = Moment(FromDay, FromTime, From);
+        var to = Moment(ToDay, ToTime, To);
         var range = Clean(Range, 8);
-        if (range is not null && range != "custom" && From0 is not null && To0 is not null && From is not null && To is not null && (From != From0 || To != To0))
+        if (range is not null && range != "custom" && From0 is not null && To0 is not null && from is not null && to is not null && (from != From0 || to != To0))
             range = "custom";   // the dates were typed over: they are what is meant
         return new()
         {
-            From = From, To = To, Range = range, Source = source, Kind = kind,
-            Operation = Clean(Operation, 128),
+            From = from, To = to, Range = range, Source = source, Kind = kind,
+            Operation = Names(Operation) is { Count: > 0 } names ? string.Join(", ", names) : null,
             Ops = Ops.Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.Ordinal).Take(MaxOperations + 1).ToList(),
-            User = Clean(User, 512), Item = Clean(Item, 400), Location = Clean(Location, 1000), ObjectContains = Clean(ObjectContains, 400),
+            User = Clean(User, 512), Item = Clean(Item, 400), Location = place, Environment = address, ObjectContains = Clean(ObjectContains?.Trim().Trim('*'), 400),   // it matches any part already: a * typed at an end, as in Purview, adds nothing
+           
             ClientIp = Clean(ClientIp, 128), RecordId = Clean(RecordId, 64), F = filters,
         };
     }
 
     /// <summary>The refine rows as the search procedure takes them: a JSON list of {field, op, value}; null for none.</summary>
-    public string? FiltersJson() => F.Count == 0 ? null
-        : JsonSerializer.Serialize(F.Select(f => new Dictionary<string, string?> { ["field"] = f.Field, ["op"] = f.Op, ["value"] = f.Value }));
+    public string? FiltersJson() => AllFilters() is not { Count: > 0 } all ? null
+        : JsonSerializer.Serialize(all.Select(f => new Dictionary<string, string?> { ["field"] = f.Field, ["op"] = f.Op, ["value"] = f.Value }));
 
     /// <summary>The filters as one line of JSON, for the access log: what was searched for, not what was found.</summary>
     public string Describe(DateTime fromUtc, DateTime toUtc) => Describe(fromUtc, toUtc, found: null, page: null);
@@ -123,7 +205,7 @@ public sealed class SearchCriteria
     {
         var d = new Dictionary<string, object> { ["fromUtc"] = fromUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), ["toUtc"] = toUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) };
         void Add(string k, string? v) { if (v is not null) d[k] = v; }
-        Add("source", Source); Add("category", Category); Add("operation", Operation); Add("user", User); Add("item", Item); Add("location", Location);
+        Add("source", Source); Add("category", Category); Add("operation", Operation); Add("user", User); Add("item", Item); Add("location", Location); Add("environment", Environment);
         Add("objectContains", ObjectContains); Add("clientIp", ClientIp); Add("recordId", RecordId);
         if (Ops.Count > 0) d["operations"] = Ops;
         if (F.Count > 0) d["filters"] = F.Select(f => $"{f.Field} {f.Op} {f.Value}".TrimEnd()).ToList();
@@ -143,7 +225,7 @@ public sealed class SearchCriteria
             if (From is { } f) d["From"] = f.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
             if (To is { } t) d["To"] = t.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
         }
-        Add("Source", Source); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location);
+        Add("Source", Source); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location ?? Environment);
         Add("ObjectContains", ObjectContains); Add("ClientIp", ClientIp); Add("RecordId", RecordId);
         for (var i = 0; i < Ops.Count; i++) d[$"Ops[{i}]"] = Ops[i];
         for (var i = 0; i < F.Count; i++)
@@ -161,7 +243,7 @@ public sealed class SearchCriteria
         var c = new SearchCriteria
         {
             From = From, To = To, Range = Range, Source = Source, Kind = Kind, Operation = Operation, Ops = [.. Ops],
-            User = User, Item = Item, Location = Location, ObjectContains = ObjectContains, ClientIp = ClientIp, RecordId = RecordId,
+            User = User, Item = Item, Location = Location, Environment = Environment, ObjectContains = ObjectContains, ClientIp = ClientIp, RecordId = RecordId,
             F = F.Select(f => new FilterInput { Field = f.Field, Op = f.Op, Value = f.Value }).ToList(),
         };
         change(c);
@@ -348,9 +430,9 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         args.Add("FromUtc", fromUtc, DbType.DateTime2);
         args.Add("ToUtc", toUtc, DbType.DateTime2);
         args.Add("SourceKey", c.Source, DbType.AnsiString, size: 32);
-        args.Add("Operation", c.Operation);
+        args.Add("Operation", c.OperationStart());
         args.Add("Category", c.Category);
-        args.Add("Operations", c.Ops.Count == 0 ? null : string.Join(',', c.Ops));
+        args.Add("Operations", c.AllOperations() is { Count: > 0 } ops ? string.Join(',', ops) : null);
         args.Add("Filters", c.FiltersJson());
         args.Add("WithFacets", withFacets);
         args.Add("UserId", c.User);
