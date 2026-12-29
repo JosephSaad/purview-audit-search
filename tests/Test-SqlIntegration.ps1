@@ -295,7 +295,20 @@ EXEC (@s);
     Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 3) 'the purge deletes nothing unless told to (@WhatIf = 1)'
     # Counts for the day the boundary falls in, from hours already gone (as a merge leaves them).
     Invoke-TestSql -Sql "INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records) VALUES (CAST(audit.RetentionCutoffUtc() AS DATE), 'SharePoint', 'GoneBeforeTheBoundary', 1491287);" | Out-Null
-    Invoke-TestSql -Sql 'EXEC audit.usp_PurgeAuditSearch @WhatIf = 0;' | Out-Null
+    # The purge as the pipeline calls it: each batch its own transaction, so a purge that is stopped keeps what it did.
+    # The trigger notes the transaction of each DELETE on the record table (one that deletes r1, one that finds no more).
+    $pipelineSql = [regex]::Matches((Get-Content -LiteralPath (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -Raw), "-Sql '([^']*(?:usp_PurgeAuditSearch|audit\.PurgeRun)[^']*)'") | ForEach-Object { $_.Groups[1].Value }
+    Check (@($pipelineSql).Count -eq 2 -and $pipelineSql[0] -notmatch '(?i)INSERT') 'the pipeline calls the purge on its own, then reads what it deleted'
+    Invoke-TestSql -Sql 'CREATE TABLE dbo.PurgeTranSeen (TranId BIGINT NOT NULL);' | Out-Null
+    Invoke-TestSql -Sql 'CREATE TRIGGER audit.trPurgeTranSeen ON audit.AuditRecord AFTER DELETE AS BEGIN SET NOCOUNT ON; INSERT INTO dbo.PurgeTranSeen (TranId) VALUES (CURRENT_TRANSACTION_ID()); END;' | Out-Null
+    # First inside one transaction, undone: the same purge then shows one transaction, so the check can tell the two apart.
+    $oneTran = Invoke-TestSql -Scalar -Sql 'BEGIN TRANSACTION; DECLARE @t TABLE (PurgeId INT, CutoffUtc DATETIME2(0), RecordsDeleted BIGINT, WhatIf BIT); INSERT INTO @t EXEC audit.usp_PurgeAuditSearch @WhatIf = 0; SELECT CONCAT(COUNT(*), N'' delete(s) in '', COUNT(DISTINCT TranId), N'' transaction(s)'') FROM dbo.PurgeTranSeen; ROLLBACK;'
+    Check ($oneTran -eq '2 delete(s) in 1 transaction(s)') "the check tells the difference: called through INSERT ... EXEC, the purge is one transaction ($oneTran)"
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM audit.AuditRecord') -eq 3 -and [int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(*) FROM dbo.PurgeTranSeen') -eq 0) 'and undone, it deleted nothing'
+    Invoke-TestSql -Sql $pipelineSql[0] | Out-Null
+    Check ([long] (Invoke-TestSql -Scalar -Sql $pipelineSql[1]) -eq 1) 'the pipeline reads the number of records its purge deleted'
+    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT COUNT(DISTINCT TranId) FROM dbo.PurgeTranSeen') -ge 2) 'the purge, as the pipeline calls it, commits each batch on its own'
+    Invoke-TestSql -Sql 'DROP TRIGGER audit.trPurgeTranSeen; DROP TABLE dbo.PurgeTranSeen;' | Out-Null
     Check ([int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.OperationDaily WHERE Operation = 'GoneBeforeTheBoundary'") -eq 0) 'the purge counts the boundary day again from its records'
     Check ([long] (Invoke-TestSql -Scalar -Sql "SELECT ISNULL(SUM(Records), 0) FROM audit.OperationDaily WHERE Day = CAST(audit.RetentionCutoffUtc() AS DATE)") -eq [long] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM audit.AuditRecord WHERE CreatedUtc >= audit.RetentionCutoffUtc() AND CreatedUtc < DATEADD(DAY, 1, CAST(CAST(audit.RetentionCutoffUtc() AS DATE) AS DATETIME2(0)))")) 'so that day counts only the records it still holds'
     Invoke-TestSql -Sql "INSERT INTO audit.OperationDaily (Day, SourceKey, Operation, Records) VALUES (DATEADD(DAY, -1, CAST(audit.RetentionCutoffUtc() AS DATE)), 'Gone', 'X', 5);" | Out-Null

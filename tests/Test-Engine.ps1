@@ -363,6 +363,10 @@ foreach ($pair in @(@('LookbackHours', 0, 168), @('MaxSubmissionsPer24h', 1, 200
 # A stop is asked for by a row, and looked for where stopping loses nothing.
 Assert-That ($params.ContainsKey('RequestStop')) 'the load takes -RequestStop'
 $pipelineText = Get-Content (Join-Path $root 'Invoke-AuditSearchPipeline.ps1') -Raw
+# A procedure called through INSERT ... EXEC runs inside that statement's transaction: its own batches would not commit.
+$insertExec = @('Invoke-AuditSearchPipeline.ps1', 'Invoke-AuditSearchLoad.ps1', 'Start-AuditSearch.ps1', 'AuditSearchEngine.cs') | Where-Object { (Get-Content (Join-Path $root $_) -Raw) -match '(?i)INSERT\s+(INTO\s+)?[@#\[]?\w[\w.\[\]]*\s*(\([^)]*\)\s*)?EXEC' }
+Assert-That (@($insertExec).Count -eq 0) "no load script calls a procedure through INSERT ... EXEC ($($insertExec -join ', '))"
+Assert-That ($pipelineText -match "Invoke-PipelineSql -TimeoutSeconds 0 -Sql 'EXEC audit\.usp_PurgeAuditSearch @WhatIf = 0;'") 'the pipeline calls the purge on its own, so each of its batches is kept'
 Assert-That ($pipelineText -match 'is_read_committed_snapshot_on' -and $pipelineText -match 'SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE') 'the pipeline turns read-committed snapshot on at its start, under its run lock'
 $loadSql = Get-Content (Join-Path $root 'sql/Create-AuditSearchLoadProcedure.sql') -Raw
 Assert-That ($loadSql -match 'COALESCE\(NULLIF\(CASE WHEN s\.Extracted = 1 THEN s\.JsonUserId ELSE x\.JsonUserId END') 'the merge takes the person from the UserId inside the record first'
