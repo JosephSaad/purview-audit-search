@@ -55,6 +55,10 @@ CFG = {
     "inflate_first_count": 0,       # >0: the first succeeded search reports this many times its records, once
     "inflate_counts": 0,            # >0: every search reports this many times its records, as a live tenant's SharePoint did (about 1.4)
     "plain_first_counts": 0,        # with inflate_counts: the first this-many searches to succeed report their true count (quiet hours did)
+    "inflate_by_hour": [],          # 24 numbers: a search reports each record of UTC hour h as this many (quiet hours near 1, busy hours about 1.6)
+    "short_first_query_covering": "",   # the first search covering this instant serves only short_keep of its records,
+    "short_keep": 1.0,                  # ...and reports its count in full: a download that stopped early
+    "page_rate_per_sec": 0,         # >0: pages are served at this rate in all, however many searches are downloading
 }
 if len(sys.argv) > 2:
     CFG.update(json.loads(sys.argv[2]))
@@ -91,6 +95,8 @@ state = {
     "batch_throttled": 0,
     "batch_dropped": 0,
     "pages_stalled": 0,
+    "shorted": None,
+    "next_page_at": 0.0,
 }
 
 
@@ -481,6 +487,8 @@ class Handler(BaseHTTPRequestHandler):
                     n = int(n * CFG["inflate_first_count"])
             obj["recordCountLimit"] = CFG["cap"]
             obj["isRecordCountLimitExceeded"] = n > CFG["cap"]
+            if CFG["inflate_by_hour"] and n > 0:
+                n = int(sum(CFG["inflate_by_hour"][t.hour] for _, t in query_records(q)))
             if CFG["inflate_counts"]:
                 with lock:
                     plain = state.setdefault("plain", [])
@@ -519,8 +527,22 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if q["records"] is None:
                     q["records"] = query_records(q)[: CFG["cap"]]
+                    if CFG["short_first_query_covering"] and state["shorted"] is None:
+                        at = parse_ts(CFG["short_first_query_covering"])
+                        if q["start"] <= at < q["end"]:
+                            state["shorted"] = qid
+                            q["records"] = q["records"][: int(len(q["records"]) * CFG["short_keep"])]
                 recs = q["records"]
+                # One pace for every search together: each page waits its turn, as a service that gives a tenant
+                # so many pages a second whatever the number of streams.
+                wait = 0.0
+                if CFG["page_rate_per_sec"] > 0:
+                    now = time.time()
+                    state["next_page_at"] = max(state["next_page_at"], now) + 1.0 / CFG["page_rate_per_sec"]
+                    wait = state["next_page_at"] - now
 
+            if wait > 0:
+                time.sleep(wait)
             time.sleep(CFG["page_latency_ms"] / 1000.0)
             chunk = recs[skip: skip + top]
             obj = {"value": [record_json(rid, t) for rid, t in chunk]}

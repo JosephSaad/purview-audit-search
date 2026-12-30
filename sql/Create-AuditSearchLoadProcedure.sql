@@ -9,13 +9,15 @@
       2. Keeps each window's final attempt only, one row per RecordId, and
          reads each record's searchable fields once (audit.fnShredAuditRecord).
       3. Leaves out, and counts by reason in audit.LoadExclusion:
-           - records older than the retention boundary (audit.RetentionCutoffUtc);
+           - records older than the source's retention boundary (audit.SourceRetentionCutoffUtc);
            - records of another service than the source requires. This is the
              exact check behind the search's service filter;
            - records on a personal (OneDrive) site, where the source leaves
              them out (audit.Source.ExcludePersonalSites): Microsoft files
              some of them under the service SharePoint;
            - records an enabled exclusion rule matches.
+         A record that is filed under another source (audit.SourceOperationClaim)
+         is judged by that source's four, not by the load's.
       4. Skips the records audit.AuditRecord already holds. Every load searches
          a lookback again, because Purview can deliver a record hours after the
          event; those are counted, never stored twice. The unique index on
@@ -84,6 +86,105 @@ BEGIN
        one inside it would hold every search off the record table until the merge commits). */
     EXEC audit.usp_EnsureDayPartition;
 
+    /* The tables the records are gathered in are made here, before the transaction, and filled inside it. Made
+       inside it, a table that several cores then fill at once (INSERT ... WITH (TABLOCK)) stopped the merge on
+       itself whenever the records were large enough to be stored off the row: every core waited for a page of
+       the new table that the merge's own first thread held until the transaction's end ("deadlocked on lock |
+       communication buffer resources", after minutes of nothing, at the same place however often it was run
+       again, and gone on one core). Seen in step 2 on one source and in step 5, on the first load of a new
+       source, on another. #top is audit.usp_ShredCandidates's, which uses the one it is given. */
+    DROP TABLE IF EXISTS #cand, #top;
+    CREATE TABLE #cand
+    (
+        RecordId            VARCHAR(64)     COLLATE DATABASE_DEFAULT NOT NULL,
+        CreatedDateTime     DATETIME2(7)    NOT NULL,
+        WindowId            BIGINT          NOT NULL,
+        RecordType          VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        Operation           VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        OrganizationId      VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
+        UserType            VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
+        UserId              NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
+        UserPrincipalName   NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
+        Service             VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        ObjectId            NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
+        ClientIp            VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        AdministrativeUnits NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
+        ItemName            NVARCHAR(400)   COLLATE DATABASE_DEFAULT NULL,
+        Location            NVARCHAR(1000)  COLLATE DATABASE_DEFAULT NULL,
+        ResultStatus        NVARCHAR(64)    COLLATE DATABASE_DEFAULT NULL,
+        AuditDataGz         VARBINARY(MAX)  NULL
+    );
+    CREATE TABLE #top (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL,
+                       K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, T TINYINT NOT NULL, V NVARCHAR(MAX) NULL);
+
+    /* Records another source is asked to hold (audit.SourceOperationClaim) are added under that source, so their
+       fields are that source's. Which activities, and whose, is read here once and kept in #claim for the whole
+       merge: Admin > Sources and the source tool can change it at any moment, and a merge that looked for fields by
+       one answer and filed the records by another failed for want of a field table, or left out values that had no
+       column. A change made during a merge holds from the next one. */
+    DROP TABLE IF EXISTS #claim, #judge;
+    CREATE TABLE #claim (Operation VARCHAR(128) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, SourceKey VARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL);
+    INSERT INTO #claim (Operation, SourceKey)
+    SELECT k.Operation, k.SourceKey
+    FROM audit.SourceOperationClaim() AS k
+    WHERE k.SourceKey <> (SELECT SourceKey FROM audit.Load WHERE LoadId = @preLoad);
+    DECLARE @filing BIT = CASE WHEN EXISTS (SELECT 1 FROM #claim) THEN 1 ELSE 0 END;
+    /* What each of those sources leaves out, for the records filed under it (step 3). */
+    CREATE TABLE #judge (SourceKey VARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, CutoffUtc DATETIME2(0) NOT NULL,
+                         RequiredService VARCHAR(128) COLLATE DATABASE_DEFAULT NULL, PersonalOut BIT NOT NULL);
+
+    /* The fields of those records are looked for here, before the transaction, as the load's own are: a column
+       added inside it would keep every search of that source's fields waiting until the merge commits. The
+       windows are the ones this run merges (see #round below), and only the records that source asks for are read. */
+    IF @filing = 1
+    BEGIN
+        DECLARE @fileUnder VARCHAR(32) = '';
+        WHILE 1 = 1
+        BEGIN
+            SET @fileUnder = (SELECT MIN(SourceKey) FROM #claim WHERE SourceKey > @fileUnder);
+            IF @fileUnder IS NULL BREAK;
+            INSERT INTO #cand (RecordId, CreatedDateTime, WindowId, Operation, AuditDataGz)
+            SELECT s.RecordId, s.CreatedDateTime, s.WindowId, s.Operation, s.AuditDataGz
+            FROM (SELECT w.WindowId, w.Attempts,
+                         SUM(ISNULL(w.RowsLoaded, 0)) OVER (ORDER BY w.WindowId ROWS UNBOUNDED PRECEDING) - ISNULL(w.RowsLoaded, 0) AS Before
+                  FROM audit.LoadWindow AS w
+                  WHERE w.Status = 'Loaded' AND (w.MergedAttempt IS NULL OR w.MergedAttempt <> w.Attempts)
+                    AND (@Partial = 0 OR EXISTS (SELECT 1 FROM audit.LoadFieldScan AS f WHERE f.WindowId = w.WindowId AND f.Attempt = w.Attempts))) AS x
+            JOIN audit.LoadStage AS s ON s.WindowId = x.WindowId AND s.Attempt = x.Attempts
+            JOIN #claim AS k ON k.Operation = s.Operation AND k.SourceKey = @fileUnder
+            WHERE @Partial = 0 OR x.Before < @MaxRoundRows;
+            IF @@ROWCOUNT > 0
+            BEGIN
+                EXEC audit.usp_DiscoverShredField @SourceKey = @fileUnder, @LoadId = @preLoad, @FromCand = 1;
+                TRUNCATE TABLE #cand;
+            END;
+        END;
+    END;
+    /* Where those records wait between leaving the load's and being added under their own source. Made here for
+       the reason #cand is, and filled by one thread. */
+    DROP TABLE IF EXISTS #refile;
+    CREATE TABLE #refile
+    (
+        FileUnder           VARCHAR(32)     COLLATE DATABASE_DEFAULT NOT NULL,
+        RecordId            VARCHAR(64)     COLLATE DATABASE_DEFAULT NOT NULL,
+        CreatedDateTime     DATETIME2(7)    NOT NULL,
+        WindowId            BIGINT          NOT NULL,
+        RecordType          VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        Operation           VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        OrganizationId      VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
+        UserType            VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
+        UserId              NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
+        UserPrincipalName   NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
+        Service             VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        ObjectId            NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
+        ClientIp            VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
+        AdministrativeUnits NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
+        ItemName            NVARCHAR(400)   COLLATE DATABASE_DEFAULT NULL,
+        Location            NVARCHAR(1000)  COLLATE DATABASE_DEFAULT NULL,
+        ResultStatus        NVARCHAR(64)    COLLATE DATABASE_DEFAULT NULL,
+        AuditDataGz         VARBINARY(MAX)  NULL
+    );
+
     BEGIN TRANSACTION;
     /* Another merge holding the lock (a run started by hand beside the scheduled one) is waited for, and said. */
     EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive',
@@ -115,6 +216,14 @@ BEGIN
     BEGIN
         ROLLBACK TRANSACTION;
         IF @Partial = 0 RAISERROR('Nothing to merge: no load is waiting.', 0, 1) WITH NOWAIT;
+        RETURN;
+    END;
+    /* Another merge took the load looked through above while this one waited for the lock, and this is the next one:
+       its new fields have no columns yet, so merging it now would leave values out. */
+    IF @preLoad IS NULL OR @loadId <> @preLoad
+    BEGIN
+        ROLLBACK TRANSACTION;
+        IF @Partial = 0 RAISERROR('Merge refused: another run merged the load this one had prepared, and load %d is now the one waiting. Nothing was changed. Run the same command again.', 16, 1, @loadId);
         RETURN;
     END;
 
@@ -194,31 +303,11 @@ BEGIN
                        N' window(s), one per RecordId', CASE WHEN @before > 0 THEN CONCAT(N' (', @before, N' window(s) were merged during the download)') ELSE N'' END, N'.');
     IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
 
-    DROP TABLE IF EXISTS #cand;
-    CREATE TABLE #cand
-    (
-        RecordId            VARCHAR(64)     COLLATE DATABASE_DEFAULT NOT NULL,
-        CreatedDateTime     DATETIME2(7)    NOT NULL,
-        WindowId            BIGINT          NOT NULL,
-        RecordType          VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
-        Operation           VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
-        OrganizationId      VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
-        UserType            VARCHAR(64)     COLLATE DATABASE_DEFAULT NULL,
-        UserId              NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
-        UserPrincipalName   NVARCHAR(512)   COLLATE DATABASE_DEFAULT NULL,
-        Service             VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
-        ObjectId            NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
-        ClientIp            VARCHAR(128)    COLLATE DATABASE_DEFAULT NULL,
-        AdministrativeUnits NVARCHAR(4000)  COLLATE DATABASE_DEFAULT NULL,
-        ItemName            NVARCHAR(400)   COLLATE DATABASE_DEFAULT NULL,
-        Location            NVARCHAR(1000)  COLLATE DATABASE_DEFAULT NULL,
-        ResultStatus        NVARCHAR(64)    COLLATE DATABASE_DEFAULT NULL,
-        AuditDataGz         VARBINARY(MAX)  NULL
-    );
 
     /* The fields the search needs from each record's JSON. The engine reads them as it downloads (Extracted = 1);
        a record it left alone (staged by an older engine, or one whose JSON it could not be sure SQL Server reads the
-       same way) is decompressed and read here, as every record used to be. TABLOCK lets the insert run in parallel. */
+       same way) is decompressed and read here, as every record used to be. TABLOCK lets the insert run in parallel.
+       #cand was made before the transaction, which that needs: see there. */
     INSERT INTO #cand WITH (TABLOCK)
         (RecordId, CreatedDateTime, WindowId, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
          ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
@@ -245,71 +334,162 @@ BEGIN
        later window's is kept. */
     CREATE CLUSTERED INDEX CIX_cand ON #cand (CreatedDateTime, RecordId);
     CREATE INDEX IX_cand_Id ON #cand (RecordId, WindowId DESC);
+
+    /* No statement below reads #cand on several cores while it deletes from it. One that does can stop itself:
+       the threads that read hold their place in the table and wait for the one that deletes to take their
+       rows, and that one waits for a place they hold ("deadlocked on lock | communication buffer resources",
+       with no other session in it; it came back at the same place however often the merge was repeated, and
+       went away on one core). So the rows to go are found first, on as many cores as the database allows, and
+       their keys kept (#gone); the delete then goes by those keys on one core, which is all the deleting itself
+       ever used. The duplicates are the exception: two rows of one record can be the same to the last column,
+       so no key tells them apart, and the statement that numbers them deletes them, on one core. It reads the
+       narrow index on RecordId, not the documents. */
     WITH d AS (SELECT ROW_NUMBER() OVER (PARTITION BY RecordId ORDER BY WindowId DESC) AS rn FROM #cand)
-    DELETE FROM d WHERE rn > 1;
+    DELETE FROM d WHERE rn > 1
+    OPTION (MAXDOP 1);
 
     DECLARE @staged BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
 
+    /* Records another source is asked to hold: see #claim. They leave #cand here, before anything is left out, so
+       that they are judged by the source they are filed under and not by the load's: what is stored is then the
+       same whichever source's load meets a record first. They are added under that source further down, in this
+       transaction, so each is held once and never by neither. */
+    DECLARE @refiled BIGINT = 0;
+    IF @filing = 1
+    BEGIN
+        INSERT INTO #refile (FileUnder, RecordId, CreatedDateTime, WindowId, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName,
+                             Service, ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
+        SELECT k.SourceKey, c.RecordId, c.CreatedDateTime, c.WindowId, c.RecordType, c.Operation, c.OrganizationId, c.UserType, c.UserId, c.UserPrincipalName,
+               c.Service, c.ObjectId, c.ClientIp, c.AdministrativeUnits, c.ItemName, c.Location, c.ResultStatus, c.AuditDataGz
+        FROM #cand AS c
+        JOIN #claim AS k ON k.Operation = c.Operation;
+        SET @refiled = @@ROWCOUNT;
+        IF @refiled > 0
+            DELETE c
+            FROM #cand AS c
+            JOIN #refile AS g ON g.CreatedDateTime = c.CreatedDateTime AND g.RecordId = c.RecordId
+            OPTION (MAXDOP 1);
+    END;
+
     /* ---- 3. What is left out ---------------------------------------------- */
 
-    DROP TABLE IF EXISTS #out;
+    DROP TABLE IF EXISTS #out, #rule, #gone;
     CREATE TABLE #out (Reason NVARCHAR(200) COLLATE DATABASE_DEFAULT NOT NULL, Records BIGINT NOT NULL);
+    CREATE TABLE #rule (SourceKey VARCHAR(32) COLLATE DATABASE_DEFAULT NOT NULL, RuleId INT NOT NULL, Field VARCHAR(16) COLLATE DATABASE_DEFAULT NOT NULL,
+                        MatchValue NVARCHAR(512) COLLATE DATABASE_DEFAULT NOT NULL, PRIMARY KEY (SourceKey, RuleId));   -- a rule for every source is there once for each source judged
+    /* Why: 1 another service, 2 a personal site, 3 a rule (RuleId), 4 already held. */
+    CREATE TABLE #gone (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, Why TINYINT NOT NULL,
+                        RuleId INT NULL, Service VARCHAR(128) COLLATE DATABASE_DEFAULT NULL);
 
-    DECLARE @cutoff DATETIME2(0) = audit.RetentionCutoffUtc();
-    DELETE FROM #cand WHERE CreatedDateTime < @cutoff;
+    /* Past the source's own retention where it has one, else the setting's: what the purge at the end of the same
+       run would delete is not stored first. The oldest end of #cand's own order, so one core reads only that. */
+    DECLARE @cutoff DATETIME2(0) = audit.SourceRetentionCutoffUtc(@source);
+    DELETE FROM #cand WHERE CreatedDateTime < @cutoff OPTION (MAXDOP 1);
     DECLARE @expired BIGINT = @@ROWCOUNT;
 
-    /* Another service than the source requires, by the record's own service. A record that names no service is
-       kept: the search asked for the source's service, and nothing says the record is anything else. */
+    /* The three reasons a record is left out as not relevant, looked for in one reading of the records, and each
+       record counted under the first that holds, in this order:
+         1. Another service than the source requires, by the record's own service. A record that names no service
+            is kept: the search asked for the source's service, and nothing says the record is anything else.
+         2. A personal (OneDrive) site, where the source leaves them out: the host of the record's site, or with no
+            site of its item, holds -my.sharepoint (as contoso-my.sharepoint.com, or -my.sharepoint-mil.us).
+            Microsoft files some of these under the service SharePoint, so the first test keeps them. The same
+            test as audit.usp_RemoveLeftOutRecords.
+         3. An exclusion rule that is on: the first that matches, in RuleId order.
+       A source with none of the three is not read for them at all. */
+    DECLARE @personalOut BIT = CASE WHEN EXISTS (SELECT 1 FROM audit.Source WHERE SourceKey = @source AND ExcludePersonalSites = 1) THEN 1 ELSE 0 END;
     SELECT @required = RequiredService FROM audit.Source WHERE SourceKey = @source;
-    IF @required IS NOT NULL
+    IF @refiled > 0
+        INSERT INTO #judge (SourceKey, CutoffUtc, RequiredService, PersonalOut)
+        SELECT s.SourceKey, audit.SourceRetentionCutoffUtc(s.SourceKey), s.RequiredService, s.ExcludePersonalSites
+        FROM audit.Source AS s
+        WHERE s.SourceKey IN (SELECT FileUnder FROM #refile);
+    /* Every rule needed, read by one statement: a rule edited meanwhile is the same rule for every record. */
+    INSERT INTO #rule (SourceKey, RuleId, Field, MatchValue)
+    SELECT k.SourceKey, r.RuleId, r.Field, r.MatchValue
+    FROM (SELECT @source AS SourceKey UNION SELECT SourceKey FROM #judge) AS k
+    JOIN audit.ExclusionRule AS r ON r.Enabled = 1 AND (r.SourceKey IS NULL OR r.SourceKey = k.SourceKey);
+
+    IF @required IS NOT NULL OR @personalOut = 1 OR EXISTS (SELECT 1 FROM #rule WHERE SourceKey = @source)
+    BEGIN
+        INSERT INTO #gone (CreatedDateTime, RecordId, Why, RuleId, Service)
+        SELECT c.CreatedDateTime, c.RecordId, w.Why, CASE WHEN w.Why = 3 THEN r.RuleId END, CASE WHEN w.Why = 1 THEN c.Service END
+        FROM #cand AS c
+        OUTER APPLY (SELECT MIN(r.RuleId) AS RuleId
+                     FROM #rule AS r
+                     WHERE r.SourceKey = @source
+                       AND (   (r.Field = 'UserId'     AND c.UserId     = r.MatchValue)
+                            OR (r.Field = 'Operation'  AND c.Operation  = r.MatchValue)
+                            OR (r.Field = 'UserType'   AND c.UserType   = r.MatchValue)
+                            OR (r.Field = 'RecordType' AND c.RecordType = r.MatchValue))) AS r
+        CROSS APPLY (SELECT ISNULL(c.Location, c.ObjectId) AS Address) AS x
+        CROSS APPLY (SELECT CASE WHEN @required IS NOT NULL AND c.Service IS NOT NULL AND c.Service <> @required THEN 1
+                                 WHEN @personalOut = 1 AND x.Address LIKE N'https://%-my.sharepoint[.-]%'
+                                      AND CHARINDEX(N'-my.sharepoint', x.Address) < CHARINDEX(N'/', x.Address + N'/', 9) THEN 2   -- in the host, not later in the address
+                                 WHEN r.RuleId IS NOT NULL THEN 3 END AS Why) AS w
+        WHERE w.Why IS NOT NULL;
+    END;
+
+    /* The records filed under another source, by that source's own boundary, service, personal sites and rules: the
+       tests above, in the same order, each source's own values in place of the load's. */
+    IF @refiled > 0
+    BEGIN
+        DELETE f
+        FROM #refile AS f
+        JOIN #judge AS j ON j.SourceKey = f.FileUnder
+        WHERE f.CreatedDateTime < j.CutoffUtc
+        OPTION (MAXDOP 1);
+        SET @expired += @@ROWCOUNT;
+
+        INSERT INTO #gone (CreatedDateTime, RecordId, Why, RuleId, Service)
+        SELECT f.CreatedDateTime, f.RecordId, w.Why, CASE WHEN w.Why = 3 THEN r.RuleId END, CASE WHEN w.Why = 1 THEN f.Service END
+        FROM #refile AS f
+        JOIN #judge AS j ON j.SourceKey = f.FileUnder
+        OUTER APPLY (SELECT MIN(r.RuleId) AS RuleId
+                     FROM #rule AS r
+                     WHERE r.SourceKey = f.FileUnder
+                       AND (   (r.Field = 'UserId'     AND f.UserId     = r.MatchValue)
+                            OR (r.Field = 'Operation'  AND f.Operation  = r.MatchValue)
+                            OR (r.Field = 'UserType'   AND f.UserType   = r.MatchValue)
+                            OR (r.Field = 'RecordType' AND f.RecordType = r.MatchValue))) AS r
+        CROSS APPLY (SELECT ISNULL(f.Location, f.ObjectId) AS Address) AS x
+        CROSS APPLY (SELECT CASE WHEN j.RequiredService IS NOT NULL AND f.Service IS NOT NULL AND f.Service <> j.RequiredService THEN 1
+                                 WHEN j.PersonalOut = 1 AND x.Address LIKE N'https://%-my.sharepoint[.-]%'
+                                      AND CHARINDEX(N'-my.sharepoint', x.Address) < CHARINDEX(N'/', x.Address + N'/', 9) THEN 2
+                                 WHEN r.RuleId IS NOT NULL THEN 3 END AS Why) AS w
+        WHERE w.Why IS NOT NULL;
+        IF @@ROWCOUNT > 0
+            DELETE f
+            FROM #refile AS f
+            JOIN #gone AS g ON g.CreatedDateTime = f.CreatedDateTime AND g.RecordId = f.RecordId
+            OPTION (MAXDOP 1);
+    END;
+
+    /* Both counted together, by reason, and the load's own taken out of #cand. */
+    IF EXISTS (SELECT 1 FROM #gone)
     BEGIN
         INSERT INTO #out (Reason, Records)
         SELECT LEFT(CONCAT(N'Service: ', Service), 200), COUNT_BIG(*)
-        FROM #cand
-        WHERE Service IS NOT NULL AND Service <> @required
+        FROM #gone WHERE Why = 1
         GROUP BY Service;
 
-        DELETE FROM #cand WHERE Service IS NOT NULL AND Service <> @required;
-    END;
+        INSERT INTO #out (Reason, Records)
+        SELECT N'Site: OneDrive personal site', COUNT_BIG(*)
+        FROM #gone WHERE Why = 2
+        HAVING COUNT_BIG(*) > 0;
 
-    /* Records on a personal (OneDrive) site, where the source leaves them out: the host of the record's site, or
-       with no site of its item, holds -my.sharepoint (as contoso-my.sharepoint.com, or -my.sharepoint-mil.us). Microsoft files some of these under the
-       service SharePoint, so the test above keeps them. The same test as audit.usp_RemoveLeftOutRecords. */
-    IF EXISTS (SELECT 1 FROM audit.Source WHERE SourceKey = @source AND ExcludePersonalSites = 1)
-    BEGIN
+        INSERT INTO #out (Reason, Records)
+        SELECT LEFT(CONCAT(N'Rule ', r.RuleId, N': ', r.Field, N' = ', r.MatchValue), 200), COUNT_BIG(*)
+        FROM #gone AS g
+        JOIN (SELECT DISTINCT RuleId, Field, MatchValue FROM #rule) AS r ON r.RuleId = g.RuleId
+        WHERE g.Why = 3
+        GROUP BY r.RuleId, r.Field, r.MatchValue;
+
         DELETE c
         FROM #cand AS c
-        CROSS APPLY (SELECT ISNULL(c.Location, c.ObjectId) AS Address) AS x
-        WHERE x.Address LIKE N'https://%-my.sharepoint[.-]%'
-          AND CHARINDEX(N'-my.sharepoint', x.Address) < CHARINDEX(N'/', x.Address + N'/', 9);   -- in the host, not later in the address
-        DECLARE @personal BIGINT = @@ROWCOUNT;
-        IF @personal > 0
-            INSERT INTO #out (Reason, Records) VALUES (N'Site: OneDrive personal site', @personal);
+        JOIN #gone AS g ON g.CreatedDateTime = c.CreatedDateTime AND g.RecordId = c.RecordId
+        OPTION (MAXDOP 1);
     END;
-
-    /* Exclusion rules, one at a time in RuleId order, so each record is counted under the first rule that matches it. */
-    DECLARE @ruleId INT, @field VARCHAR(16), @value NVARCHAR(512), @n BIGINT;
-    DECLARE rules CURSOR LOCAL FAST_FORWARD FOR
-        SELECT RuleId, Field, MatchValue FROM audit.ExclusionRule
-        WHERE Enabled = 1 AND (SourceKey IS NULL OR SourceKey = @source)
-        ORDER BY RuleId;
-    OPEN rules;
-    FETCH NEXT FROM rules INTO @ruleId, @field, @value;
-    WHILE @@FETCH_STATUS = 0
-    BEGIN
-        DELETE FROM #cand
-        WHERE (@field = 'UserId'     AND UserId     = @value)
-           OR (@field = 'Operation'  AND Operation  = @value)
-           OR (@field = 'UserType'   AND UserType   = @value)
-           OR (@field = 'RecordType' AND RecordType = @value);
-        SET @n = @@ROWCOUNT;
-        IF @n > 0
-            INSERT INTO #out (Reason, Records) VALUES (LEFT(CONCAT(N'Rule ', @ruleId, N': ', @field, N' = ', @value), 200), @n);
-        FETCH NEXT FROM rules INTO @ruleId, @field, @value;
-    END;
-    CLOSE rules;
-    DEALLOCATE rules;
 
     DECLARE @excluded BIGINT = ISNULL((SELECT SUM(Records) FROM #out), 0);
 
@@ -321,23 +501,53 @@ BEGIN
 
     /* Split by day, a record is its RecordId at its time: the index on RecordId holds the day too, and looking a
        RecordId up without its time would read every day's partition for every record. */
+    /* Found first and deleted by key, as above: the looking-up is the work, and it may use every core. */
     DECLARE @already BIGINT;
+    TRUNCATE TABLE #gone;
     IF EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
                WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.type = 'PS')
     BEGIN
-        DELETE c
+        INSERT INTO #gone (CreatedDateTime, RecordId, Why)
+        SELECT c.CreatedDateTime, c.RecordId, 4
         FROM #cand AS c
         WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.CreatedUtc = c.CreatedDateTime AND a.RecordId = c.RecordId);
         SET @already = @@ROWCOUNT;
+        IF @refiled > 0
+            INSERT INTO #gone (CreatedDateTime, RecordId, Why)
+            SELECT f.CreatedDateTime, f.RecordId, 4
+            FROM #refile AS f
+            WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.CreatedUtc = f.CreatedDateTime AND a.RecordId = f.RecordId);
     END
     ELSE
     BEGIN
-        DELETE c
+        INSERT INTO #gone (CreatedDateTime, RecordId, Why)
+        SELECT c.CreatedDateTime, c.RecordId, 4
         FROM #cand AS c
         WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.RecordId = c.RecordId);
         SET @already = @@ROWCOUNT;
+        IF @refiled > 0
+            INSERT INTO #gone (CreatedDateTime, RecordId, Why)
+            SELECT f.CreatedDateTime, f.RecordId, 4
+            FROM #refile AS f
+            WHERE EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.RecordId = f.RecordId);
     END;
-    DECLARE @added BIGINT = (SELECT COUNT_BIG(*) FROM #cand);
+    IF @already > 0
+        DELETE c
+        FROM #cand AS c
+        JOIN #gone AS g ON g.CreatedDateTime = c.CreatedDateTime AND g.RecordId = c.RecordId
+        OPTION (MAXDOP 1);
+
+    IF @refiled > 0
+    BEGIN
+        /* A record another source's load brought first is held already, under whichever source holds it. */
+        DELETE f
+        FROM #refile AS f
+        JOIN #gone AS g ON g.CreatedDateTime = f.CreatedDateTime AND g.RecordId = f.RecordId
+        OPTION (MAXDOP 1);
+        SET @already += @@ROWCOUNT;
+        SET @refiled = (SELECT COUNT_BIG(*) FROM #refile);
+    END;
+    DECLARE @added BIGINT = (SELECT COUNT_BIG(*) FROM #cand) + @refiled;
 
     SET @step = CONCAT(N'Merge step 4 of 5: adding ', FORMAT(@added, 'N0'), N' new record(s) (', FORMAT(@already, 'N0'),
                        N' already held; ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
@@ -345,27 +555,56 @@ BEGIN
 
     /* ---- 5. Append, in the same transaction ------------------------------- */
 
-    INSERT INTO audit.AuditRecord
-        (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, OrganizationId, UserType, UserId, UserPrincipalName,
-         ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz, LoadId)
-    SELECT c.CreatedDateTime, c.RecordId, @source, c.RecordType, c.Operation, c.Service, c.OrganizationId, c.UserType, c.UserId,
-           c.UserPrincipalName, c.ObjectId, c.ClientIp, c.AdministrativeUnits, c.ItemName, c.Location, c.ResultStatus,
-           c.AuditDataGz, @loadId
-    FROM #cand AS c;
+    /* Once for the load's own source, which is all there is unless records are filed under another source: then
+       once more for each such source, with its records in #cand in place of the load's. */
+    DECLARE @fileAs VARCHAR(32) = @source, @lastFiled VARCHAR(32) = '';
+    WHILE @fileAs IS NOT NULL
+    BEGIN
+        INSERT INTO audit.AuditRecord
+            (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, OrganizationId, UserType, UserId, UserPrincipalName,
+             ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz, LoadId)
+        SELECT c.CreatedDateTime, c.RecordId, @fileAs, c.RecordType, c.Operation, c.Service, c.OrganizationId, c.UserType, c.UserId,
+               c.UserPrincipalName, c.ObjectId, c.ClientIp, c.AdministrativeUnits, c.ItemName, c.Location, c.ResultStatus,
+               c.AuditDataGz, @loadId
+        FROM #cand AS c;
 
-    SET @step = CONCAT(N'Merge step 5 of 5: making every field of the new records searchable (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
-    IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
+        IF @fileAs = @source
+        BEGIN
+            SET @step = CONCAT(N'Merge step 5 of 5: making every field of the new records searchable (', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far).');
+            IF @Partial = 0 RAISERROR(@step, 0, 1) WITH NOWAIT;
+        END;
 
-    /* The same records, every element a column. In this transaction: a record and its shredded row arrive together. */
-    EXEC audit.usp_ShredCandidates @SourceKey = @source;
+        /* The same records, every element a column. In this transaction: a record and its shredded row arrive together.
+           None was held a moment ago, so a field row one already has is a purge's leftover: @AllNew. */
+        EXEC audit.usp_ShredCandidates @SourceKey = @fileAs, @AllNew = 1;
 
-    /* What arrived, by day and operation, for Admin > Interactions. */
-    MERGE audit.OperationDaily AS t
-    USING (SELECT CAST(CreatedDateTime AS DATE) AS Day, ISNULL(Operation, '') AS Operation, COUNT_BIG(*) AS Records
-           FROM #cand GROUP BY CAST(CreatedDateTime AS DATE), ISNULL(Operation, '')) AS s
-        ON t.Day = s.Day AND t.SourceKey = @source AND t.Operation = s.Operation
-    WHEN MATCHED THEN UPDATE SET Records = t.Records + s.Records
-    WHEN NOT MATCHED THEN INSERT (Day, SourceKey, Operation, Records) VALUES (s.Day, @source, s.Operation, s.Records);
+        /* What arrived, by day and operation, for Admin > Interactions. */
+        MERGE audit.OperationDaily AS t
+        USING (SELECT CAST(CreatedDateTime AS DATE) AS Day, ISNULL(Operation, '') AS Operation, COUNT_BIG(*) AS Records
+               FROM #cand GROUP BY CAST(CreatedDateTime AS DATE), ISNULL(Operation, '')) AS s
+            ON t.Day = s.Day AND t.SourceKey = @fileAs AND t.Operation = s.Operation
+        WHEN MATCHED THEN UPDATE SET Records = t.Records + s.Records
+        WHEN NOT MATCHED THEN INSERT (Day, SourceKey, Operation, Records) VALUES (s.Day, @fileAs, s.Operation, s.Records);
+
+        SET @fileAs = NULL;
+        IF @refiled > 0
+        BEGIN
+            SELECT @fileAs = MIN(FileUnder) FROM #refile WHERE FileUnder > @lastFiled;
+            IF @fileAs IS NOT NULL
+            BEGIN
+                SET @lastFiled = @fileAs;
+                TRUNCATE TABLE #cand;
+                INSERT INTO #cand (RecordId, CreatedDateTime, WindowId, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
+                                   ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz)
+                SELECT RecordId, CreatedDateTime, WindowId, RecordType, Operation, OrganizationId, UserType, UserId, UserPrincipalName, Service,
+                       ObjectId, ClientIp, AdministrativeUnits, ItemName, Location, ResultStatus, AuditDataGz
+                FROM #refile WHERE FileUnder = @fileAs;
+                /* That source's fields were found before the transaction: see there. */
+                SET @step = CONCAT(FORMAT((SELECT COUNT_BIG(*) FROM #cand), 'N0'), N' of the new record(s) are filed under ', @fileAs, N', which asks for their activities by name.');
+                RAISERROR(@step, 0, 1) WITH NOWAIT;
+            END;
+        END;
+    END;
 
     /* Added to what the load's earlier rounds left out. */
     MERGE audit.LoadExclusion AS t
@@ -472,6 +711,40 @@ AS
 BEGIN
     SET NOCOUNT ON;
     DECLARE @msg NVARCHAR(400), @open BIGINT = 0, @t DATETIME2(7) = SYSUTCDATETIME();
+
+    /* A field table kept as a columnstore (audit.usp_ConvertFieldTable) takes a load's rows the same way: under
+       about 100,000 at a time they wait uncompressed, several times the size, until a million have gathered.
+       Each such table is compressed here by the same rule. There is none unless one was converted. */
+    IF audit.SettingInt(N'CompressSearchIndex', 1) <> 0
+       AND EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.tables AS t ON t.object_id = i.object_id WHERE t.schema_id = SCHEMA_ID(N'shred') AND i.type = 5)
+    BEGIN
+        DECLARE @fieldTable SYSNAME, @fieldIndex SYSNAME, @fieldOpen BIGINT, @sql NVARCHAR(MAX);
+        DECLARE fieldStores CURSOR LOCAL STATIC FOR
+            SELECT t.name, i.name, SUM(g.total_rows)
+            FROM sys.indexes AS i
+            JOIN sys.tables AS t ON t.object_id = i.object_id
+            JOIN sys.dm_db_column_store_row_group_physical_stats AS g ON g.object_id = i.object_id AND g.index_id = i.index_id
+            WHERE t.schema_id = SCHEMA_ID(N'shred') AND i.type = 5 AND g.state_desc IN (N'OPEN', N'CLOSED')
+            GROUP BY t.name, i.name
+            HAVING SUM(g.total_rows) >= @MinOpenRows
+            ORDER BY t.name;
+        OPEN fieldStores;
+        FETCH NEXT FROM fieldStores INTO @fieldTable, @fieldIndex, @fieldOpen;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @t = SYSUTCDATETIME();
+            SET @sql = N'ALTER INDEX ' + QUOTENAME(@fieldIndex) + N' ON shred.' + QUOTENAME(@fieldTable) + N' REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);';
+            EXEC sys.sp_executesql @sql;
+            SET @msg = CONCAT(N'Field table shred.', QUOTENAME(@fieldTable), N': ', FORMAT(@fieldOpen, 'N0'), N' row(s) not yet compressed, compressed in ',
+                              DATEDIFF(SECOND, @t, SYSUTCDATETIME()), N' s.');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            FETCH NEXT FROM fieldStores INTO @fieldTable, @fieldIndex, @fieldOpen;
+        END;
+        CLOSE fieldStores;
+        DEALLOCATE fieldStores;
+        SET @t = SYSUTCDATETIME();
+    END;
+
     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'CS_AuditRecord_Search') RETURN;
 
     IF audit.SettingInt(N'CompressSearchIndex', 1) <> 0
@@ -547,18 +820,27 @@ GO
    on a busy SharePoint day, and cancelling it took as long to undo.
 
    @WhatIf = 1 (the default) counts what would change, a day at a time, and changes nothing.
-   @StopAfterMinutes ends the run by itself at the first hour that starts after that many minutes, so it can be
-   fitted into a load's download. Run it while no load merges: a merge and this write the same table.
+   @StopAfterMinutes ends the run by itself at the first hour that starts after that many minutes.
+   It refuses to change anything while a load is unfinished (audit.Load has a row with no MergedUtc), because a
+   merge and this write the same table, and a load merges its windows in rounds while it still downloads. It
+   stops the same way, between two hours, if a load starts meanwhile. @EvenWithUnfinishedLoad = 1 overrides, for
+   a load that was stopped and will not be resumed meanwhile. Counting (@WhatIf = 1) is never refused.
    ============================================================================================================ */
 CREATE OR ALTER PROCEDURE audit.usp_RepairRecordUser
     @SourceKey        VARCHAR(32) = NULL,
     @WhatIf           BIT = 1,
-    @StopAfterMinutes INT = NULL
+    @StopAfterMinutes INT = NULL,
+    @EvenWithUnfinishedLoad BIT = 0
 AS
 BEGIN
     SET NOCOUNT ON;
     DECLARE @src VARCHAR(32), @table SYSNAME, @col SYSNAME, @sql NVARCHAR(MAX), @msg NVARCHAR(400), @n BIGINT, @total BIGINT = 0;
-    DECLARE @from DATETIME2(0), @to DATETIME2(0), @last DATETIME2(0), @began DATETIME2(7) = SYSUTCDATETIME(), @stopped BIT = 0;
+    DECLARE @from DATETIME2(0), @to DATETIME2(0), @last DATETIME2(0), @began DATETIME2(7) = SYSUTCDATETIME(), @stopped TINYINT = 0;
+    /* A value given as NULL is the safe default, never a way past the check. */
+    SET @WhatIf = ISNULL(@WhatIf, 1);
+    SET @EvenWithUnfinishedLoad = ISNULL(@EvenWithUnfinishedLoad, 0);
+    IF @WhatIf = 0 AND @EvenWithUnfinishedLoad = 0 AND EXISTS (SELECT 1 FROM audit.Load WHERE MergedUtc IS NULL)
+        THROW 50151, N'A load is unfinished (audit.Load has a row with no MergedUtc). Run this when no load is running, or pass @EvenWithUnfinishedLoad = 1 for a load that will not run meanwhile. Nothing was changed.', 1;
     DECLARE c CURSOR LOCAL FAST_FORWARD FOR
         SELECT f.SourceKey, t.TableName, f.ColumnName
         FROM audit.ShredField AS f
@@ -579,6 +861,12 @@ BEGIN
                 SET @stopped = 1;
                 BREAK;
             END;
+            /* A load that started meanwhile merges into the same table: stop here, between two hours, and let it run. */
+            IF @WhatIf = 0 AND @EvenWithUnfinishedLoad = 0 AND EXISTS (SELECT 1 FROM audit.Load WHERE MergedUtc IS NULL)
+            BEGIN
+                SET @stopped = 2;
+                BREAK;
+            END;
             SET @to = CASE WHEN @WhatIf = 1 THEN DATEADD(DAY, 1, @from) ELSE DATEADD(HOUR, 1, @from) END;
             SET @sql = CASE WHEN @WhatIf = 1 THEN N'SELECT @n = COUNT_BIG(*)' ELSE N'UPDATE a SET a.UserId = s.' + QUOTENAME(@col) END + N'
 FROM audit.AuditRecord AS a
@@ -597,13 +885,134 @@ WHERE a.CreatedUtc >= @d AND a.CreatedUtc < @e AND a.SourceKey = @src
             END;
             SET @from = @to;
         END;
-        IF @stopped = 1 BREAK;
+        IF @stopped > 0 BREAK;
         FETCH NEXT FROM c INTO @src, @table, @col;
     END;
     CLOSE c; DEALLOCATE c;
     SET @msg = CONCAT(FORMAT(@total, 'N0'), CASE WHEN @WhatIf = 1 THEN N' record(s) would change. Run it with @WhatIf = 0 to change them.' ELSE N' record(s) changed.' END,
-        CASE WHEN @stopped = 1 THEN CONCAT(N' Stopped after ', @StopAfterMinutes, N' minute(s) as asked: run it again to carry on.') ELSE N'' END);
+        CASE WHEN @stopped = 1 THEN CONCAT(N' Stopped after ', @StopAfterMinutes, N' minute(s) as asked: run it again to carry on.')
+             WHEN @stopped = 2 THEN N' Stopped: a load has started. Run it again when no load is unfinished.' ELSE N'' END);
     RAISERROR(@msg, 0, 1) WITH NOWAIT;
-    SELECT @total AS Records, @WhatIf AS WhatIf, @stopped AS Stopped;
+    SELECT @total AS Records, @WhatIf AS WhatIf, CAST(CASE WHEN @stopped > 0 THEN 1 ELSE 0 END AS BIT) AS Stopped;
+END;
+GO
+
+/*  audit.usp_RefileRecordsByOperation: moves records already held to the source that asks for their activity by name.
+
+    The merge files new records that way once the setting SourcesFiledByOperation names a source (see
+    audit.SourceOperationClaim); this does the same for the records held from before. Run by hand, by a database
+    owner, while no load runs.
+
+    @WhatIf = 1 (the default) changes nothing and returns what would move: the source a record is under, the
+    source it would go to, the activity, and the number of records.
+
+    @WhatIf = 0 moves them, @BatchRows at a time, each batch one transaction under the merge's lock: the
+    record's source is changed, its rows leave the old source's field tables and are made in the new source's
+    from the record's own JSON, and the daily counts follow. A record is under one source before, during and
+    after. Stopped part-way, it leaves whole batches moved; run it again for the rest. Nothing is downloaded and
+    nothing is deleted. Returns the same rows, with the records moved. */
+CREATE OR ALTER PROCEDURE audit.usp_RefileRecordsByOperation
+    @WhatIf    BIT = 1,
+    @BatchRows INT = 20000
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET @WhatIf = ISNULL(@WhatIf, 1);
+    IF @BatchRows IS NULL OR @BatchRows < 100 OR @BatchRows > 1000000 SET @BatchRows = 20000;
+    DECLARE @msg NVARCHAR(600);
+
+    IF NOT EXISTS (SELECT 1 FROM audit.SourceOperationClaim())
+    BEGIN
+        RAISERROR(N'Nothing to do: no source is asked to hold records by their activity. Set SourcesFiledByOperation in audit.PipelineSetting to the source''s key (N''CopilotStudio''); the source must be switched on and made of activity names alone.', 0, 1) WITH NOWAIT;
+        RETURN;
+    END;
+
+    DROP TABLE IF EXISTS #move;
+    SELECT a.SourceKey AS FromSource, k.SourceKey AS ToSource, a.Operation, COUNT_BIG(*) AS Records
+    INTO #move
+    FROM audit.SourceOperationClaim() AS k
+    JOIN audit.AuditRecord AS a ON a.Operation = k.Operation
+    WHERE a.SourceKey <> k.SourceKey
+    GROUP BY a.SourceKey, k.SourceKey, a.Operation;
+
+    IF @WhatIf = 1
+    BEGIN
+        SELECT FromSource, ToSource, Operation, Records, CAST(0 AS BIT) AS Moved FROM #move ORDER BY FromSource, ToSource, Operation;
+        RETURN;
+    END;
+    IF EXISTS (SELECT 1 FROM audit.Load WHERE MergedUtc IS NULL)
+        THROW 50190, N'Nothing was changed: a load is unfinished (audit.Load has a row with no MergedUtc). Move records when no load is running.', 1;
+    IF @@TRANCOUNT > 0
+        THROW 50191, N'Nothing was changed: run this outside a transaction; it commits a batch at a time.', 1;
+
+    CREATE TABLE #cand (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, AuditDataGz VARBINARY(MAX) NULL,
+                        Operation VARCHAR(128) COLLATE DATABASE_DEFAULT NULL, PRIMARY KEY (CreatedDateTime, RecordId));
+    DECLARE @from VARCHAR(32), @to VARCHAR(32), @n BIGINT, @lock INT, @shred NVARCHAR(MAX), @total BIGINT = 0;
+    DECLARE pairs CURSOR LOCAL STATIC FOR SELECT DISTINCT FromSource, ToSource FROM #move ORDER BY FromSource, ToSource;
+    OPEN pairs;
+    FETCH NEXT FROM pairs INTO @from, @to;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        /* The old source's field tables: the record's own, and one for each list. */
+        SET @shred = N'';
+        SELECT @shred += N'DELETE s FROM shred.' + QUOTENAME(t.name) + N' AS s JOIN #cand AS b ON b.CreatedDateTime = s.CreatedUtc AND b.RecordId = s.RecordId;' + NCHAR(10)
+        FROM sys.tables AS t
+        WHERE t.schema_id = SCHEMA_ID(N'shred') AND (t.name = @from OR t.name LIKE REPLACE(@from, N'_', N'[_]') + N'[_][_]%')
+          AND COL_LENGTH(N'shred.' + QUOTENAME(t.name), N'RecordId') IS NOT NULL AND COL_LENGTH(N'shred.' + QUOTENAME(t.name), N'CreatedUtc') IS NOT NULL;
+
+        WHILE 1 = 1
+        BEGIN
+            TRUNCATE TABLE #cand;
+            INSERT INTO #cand (CreatedDateTime, RecordId, AuditDataGz, Operation)
+            SELECT TOP (@BatchRows) a.CreatedUtc, a.RecordId, a.AuditDataGz, a.Operation
+            FROM audit.SourceOperationClaim() AS k
+            JOIN audit.AuditRecord AS a ON a.Operation = k.Operation
+            WHERE a.SourceKey = @from AND k.SourceKey = @to;
+            SET @n = @@ROWCOUNT;
+            IF @n = 0 BREAK;
+
+            /* The new source's fields, from these records; a column it adds is added before the transaction. */
+            EXEC audit.usp_DiscoverShredField @SourceKey = @to, @FromCand = 1, @CountSeen = 0;
+
+            BEGIN TRANSACTION;
+            EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 60000;
+            IF @lock < 0 THROW 50192, N'Stopped: a merge is running. The batches moved so far stay moved; run this again when the load has ended.', 1;
+
+            UPDATE a SET SourceKey = @to
+            FROM audit.AuditRecord AS a
+            JOIN #cand AS b ON b.CreatedDateTime = a.CreatedUtc AND b.RecordId = a.RecordId
+            WHERE a.SourceKey = @from;
+            /* A record the purge took meanwhile is not shredded anew. */
+            IF @@ROWCOUNT <> @n
+                DELETE b FROM #cand AS b
+                WHERE NOT EXISTS (SELECT 1 FROM audit.AuditRecord AS a WHERE a.CreatedUtc = b.CreatedDateTime AND a.RecordId = b.RecordId AND a.SourceKey = @to);
+
+            IF @shred <> N'' EXEC sys.sp_executesql @shred;
+            EXEC audit.usp_ShredCandidates @SourceKey = @to, @AllNew = 1;   -- none of them was this source's until now
+
+            UPDATE t SET Records = CASE WHEN t.Records > s.Records THEN t.Records - s.Records ELSE 0 END
+            FROM audit.OperationDaily AS t
+            JOIN (SELECT CAST(CreatedDateTime AS DATE) AS Day, ISNULL(Operation, '') AS Operation, COUNT_BIG(*) AS Records
+                  FROM #cand GROUP BY CAST(CreatedDateTime AS DATE), ISNULL(Operation, '')) AS s
+              ON t.Day = s.Day AND t.SourceKey = @from AND t.Operation = s.Operation;
+            MERGE audit.OperationDaily AS t
+            USING (SELECT CAST(CreatedDateTime AS DATE) AS Day, ISNULL(Operation, '') AS Operation, COUNT_BIG(*) AS Records
+                   FROM #cand GROUP BY CAST(CreatedDateTime AS DATE), ISNULL(Operation, '')) AS s
+                ON t.Day = s.Day AND t.SourceKey = @to AND t.Operation = s.Operation
+            WHEN MATCHED THEN UPDATE SET Records = t.Records + s.Records
+            WHEN NOT MATCHED THEN INSERT (Day, SourceKey, Operation, Records) VALUES (s.Day, @to, s.Operation, s.Records);
+            COMMIT TRANSACTION;
+
+            SET @total += @n;
+            SET @msg = CONCAT(N'  ', FORMAT(@total, 'N0'), N' record(s) moved so far (', @from, N' to ', @to, N').');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END;
+        FETCH NEXT FROM pairs INTO @from, @to;
+    END;
+    CLOSE pairs;
+    DEALLOCATE pairs;
+
+    SELECT FromSource, ToSource, Operation, Records, CAST(1 AS BIT) AS Moved FROM #move ORDER BY FromSource, ToSource, Operation;
 END;
 GO

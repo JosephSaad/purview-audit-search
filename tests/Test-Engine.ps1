@@ -11,6 +11,10 @@
       F. Each record type on its own: a lane each, sized for its own volume, every record once.
       G. A search that downloads far fewer records than it reported is searched again as two halves, once.
       H. A source never measured: one search first, the rest sized from it.
+      J. A download is held against the share of Microsoft's count that its own hours of the day come to.
+      K. The newest two searches sent first, the rest of the range planned from what they find.
+         With one that hangs, the rest is sent all the same.
+      L. More searches than streams: the streams go to the searches furthest along, which land one after another.
 
     Exit code 1 when any assertion fails.
 #>
@@ -232,6 +236,249 @@ try {
 finally { Stop-MockGraph $mock }
 
 # ---------------------------------------------------------------------------
+Write-Host "`nJ. The share of Microsoft's count by hour of the day" -ForegroundColor Cyan
+$sh = [AuditSearch.BackfillEngine]::HourShares($start.AddHours(22.5), $start.AddHours(25))
+Assert-That ([math]::Abs($sh[22] - 0.2) -lt 1e-9 -and [math]::Abs($sh[23] - 0.4) -lt 1e-9 -and [math]::Abs($sh[0] - 0.4) -lt 1e-9 -and [math]::Abs(($sh | Measure-Object -Sum).Sum - 1) -lt 1e-9) 'a search from 22:30 to 01:00 is 20% hour 22 and 40% each of hours 23 and 0'
+$quietHours = 18..23
+$kr = [long[]]::new(24); $kw = [long[]]::new(24)
+for ($h = 0; $h -lt 24; $h++) { $kr[$h] = 2000000; $kw[$h] = if ($h -in $quietHours) { 2000000 } else { 1250000 } }
+$u = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(18), $start.AddHours(24), 0.63, $kr, $kw, $null, $null)
+Assert-That ([math]::Abs($u - 0.926) -lt 0.001) "quiet hours kept at 100% of their count, in a source at 63%: a search of those hours is held against 93% ($u)"
+$u = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(8), $start.AddHours(12), 0.80, $kr, $kw, $null, $null)
+Assert-That ([math]::Abs($u - 0.66) -lt 0.001) "busy hours kept at 62.5%, in a source whose one share has drifted to 80%: held against 66% ($u)"
+$u = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(8), $start.AddHours(12), 0.63, $null, $null, $null, $null)
+Assert-That ($u -eq 0.63) 'nothing kept by hour: the source''s one share stands'
+$few = [long[]]::new(24); $fewRows = [long[]]::new(24); $few[9] = 20000; $fewRows[9] = 20000
+$u = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(9), $start.AddHours(10), 0.63, $few, $fewRows, $null, $null)
+Assert-That ($u -lt 0.65) "an hour with 20,000 records counted moves little from the source's share ($u)"
+$u = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(9), $start.AddHours(10), 0.63, $few, [long[]]::new(24), $null, $null)
+Assert-That ($u -gt 0.60) "even when none of them was downloaded ($u)"
+
+# Quiet hours (18 to 24) report their true count; the other hours report 1.6 times it. The first search, of quiet
+# hours, stops at 70% of its records.
+$inflate = @(for ($h = 0; $h -lt 24; $h++) { if ($h -in $quietHours) { 1.0 } else { 1.6 } })
+$hourMock = @{ days = 1; first_day_count = 300000; last_day_count = 300000; cap = 1000000; fail_first_query_covering = '2020-01-01T00:00:00Z'
+               inflate_by_hour = $inflate; short_first_query_covering = '2026-08-01T20:00:00Z'; short_keep = 0.7 }
+$hourOverrides = @{ InitialWindowHours = 6; TargetRecordsPerWindow = 80000; AssumedRecordCap = 1000000; MinWindowHours = 0.5 }
+foreach ($byHour in $true, $false) {
+    $mock = Start-MockGraph $hourMock
+    try {
+        $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(1) -Overrides $hourOverrides
+        $o.Services = [string[]] @('SharePoint')
+        $o.ReportedCountRatio = 0.63
+        if ($byHour) { $o.HourCountReported = $kr; $o.HourCountRows = $kw }
+        $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+        $log = [System.Collections.Generic.List[string]]::new()
+        $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+        $splits = @($store.Snapshot() | Where-Object { $_.Status -eq 'Split' -and $_.LastError -like 'fewer records downloaded*' })
+        if ($byHour) {
+            [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(1) -Label 'J, by hour')
+            Assert-That ($splits.Count -eq 1 -and $splits[0].StartUtc -eq $start.AddHours(18)) "held against its own hours, the quiet search that stopped at 70% is searched again, and no busy one at 62.5% is ($($splits.Count) searched again)"
+            $hr = $run.Status.HourCountReported; $hw = $run.Status.HourCountRows
+            Assert-That ($hr[20] -gt 0 -and [math]::Abs($hw[20] / $hr[20] - 1) -lt 0.2 -and $hr[10] -gt 0 -and [math]::Abs($hw[10] / $hr[10] - 0.625) -lt 0.02) "the status gives what the load counted by hour: hour 10 at $([math]::Round(100 * $hw[10] / [math]::Max(1, $hr[10])))%, hour 20 near all"
+        }
+        else {
+            $got = [System.Collections.Generic.HashSet[string]]::new(); foreach ($r in $sink.Rows) { [void] $got.Add($r.RecordId) }
+            $want = (Get-ExpectedId $mock).Count
+            Assert-That ($splits.Count -eq 0 -and $got.Count -lt $want) "held against the source's one share of 63%, the same search passes and its records are missed ($($want - $got.Count) of $want): what the hours are kept for"
+        }
+    }
+    finally { Stop-MockGraph $mock }
+}
+
+# Every hour reports 1.6 times its records; the source's one share has drifted up to 80%.
+$busyMock = @{ days = 1; first_day_count = 300000; last_day_count = 300000; cap = 1000000; fail_first_query_covering = '2020-01-01T00:00:00Z'; inflate_by_hour = @(1..24 | ForEach-Object { 1.6 }) }
+$busyKept = [long[]]::new(24); for ($h = 0; $h -lt 24; $h++) { $busyKept[$h] = 1250000 }
+foreach ($byHour in $true, $false) {
+    $mock = Start-MockGraph $busyMock
+    try {
+        $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(1) -Overrides $hourOverrides
+        $o.Services = [string[]] @('SharePoint')
+        $o.ReportedCountRatio = 0.80
+        if ($byHour) { $o.HourCountReported = $kr; $o.HourCountRows = $busyKept }
+        $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+        $log = [System.Collections.Generic.List[string]]::new()
+        $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+        [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(1) -Label "J, busy hours$(if ($byHour) { ', by hour' })")
+        $splits = @($store.Snapshot() | Where-Object Status -eq 'Split')
+        $n = @((Get-MockStatistic $mock).filters).Count
+        if ($byHour) { Assert-That ($splits.Count -eq 0) "busy hours at 62.5%, held against their own share: nothing is searched twice ($n searches)"; $withHours = $n }
+        else { Assert-That ($splits.Count -ge 1 -and $n -gt $withHours) "the same load held against the one share of 80% searches hours twice ($($splits.Count) time(s), $n searches against $withHours)" }
+    }
+    finally { Stop-MockGraph $mock }
+}
+
+# A search over quiet and busy hours. The quiet ones are kept at all of their count, the busy ones at 62.5%, and nearly
+# all of its records lie in the busy ones: here every record is counted 1.6 times, as if all of them did.
+$long = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(12), $start.AddHours(24), 0.63, $kr, $kw, $null, $null)
+Assert-That ($long -eq 0.63) "a search of 12 hours, 6 quiet and 6 busy, is held to the source's 63%, not to the 78% its hours come to by the clock ($long)"
+$long = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(12), $start.AddHours(24), 0.45, $kr, $kw, $null, $null)
+Assert-That ([math]::Abs($long - 0.59) -lt 0.001) "but never to less than the lowest of its own hours ($long, for a source at 45%)"
+$long = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(18), $start.AddHours(24), 0.63, $kr, $kw, $null, $null)
+Assert-That ($long -gt 0.92) 'and a long search of quiet hours only is still held to theirs'
+$short4 = [AuditSearch.BackfillEngine]::UsualShareOf($start.AddHours(16), $start.AddHours(20), 0.63, $kr, $kw, $null, $null)
+Assert-That ([math]::Abs($short4 - 0.776) -lt 0.002) "a search of 4 hours is held to its hours by the clock, as before ($short4)"
+$mock = Start-MockGraph $busyMock
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(1) -Overrides @{ InitialWindowHours = 12; TargetRecordsPerWindow = 240000; AssumedRecordCap = 1000000; MinWindowHours = 0.5 }
+    $o.Services = [string[]] @('SharePoint')
+    $o.ReportedCountRatio = 0.63; $o.HourCountReported = $kr; $o.HourCountRows = $kw
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $start.AddDays(1) -Label 'J, across a change of volume')
+    $w = @($store.Snapshot())
+    Assert-That (@($w | Where-Object Status -eq 'Split').Count -eq 0 -and @($w | Where-Object { ($_.EndUtc - $_.StartUtc).TotalHours -gt 4 }).Count -ge 1) "a whole download of 12 hours is not searched again ($($w.Count) searches)"
+    Assert-That (@($log | Where-Object { $_ -match '\[INFO *\].*Kept: it crosses quiet and busy hours' }).Count -ge 1) 'and the log says it was kept, with both shares'
+}
+finally { Stop-MockGraph $mock }
+
+# Hours whose kept share has sunk far below the source's own: a download of 60% passes by them. It is kept, and said.
+$sunk = [long[]]::new(24); for ($h = 0; $h -lt 24; $h++) { $sunk[$h] = 800000 }
+$mock = Start-MockGraph (@{ days = 1; first_day_count = 300000; last_day_count = 300000; cap = 1000000; fail_first_query_covering = '2020-01-01T00:00:00Z'
+                            short_first_query_covering = '2026-08-01T20:00:00Z'; short_keep = 0.6 })
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(1) -Overrides $hourOverrides
+    $o.Services = [string[]] @('SharePoint')
+    $o.ReportedCountRatio = 0.95; $o.HourCountReported = $kr; $o.HourCountRows = $sunk
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    $said = @($log | Where-Object { $_ -match '\[WARN *\].*\(60%\)\. Kept, as searches of these hours usually come to \d+% of their count; the source as a whole comes to 9\d%' })
+    Assert-That ($said.Count -eq 1) "a download under the source's own bar that passes by its hours' is a warning in the log, once ($($said.Count))"
+    Assert-That (@($store.Snapshot() | Where-Object { $_.Status -eq 'Loaded' -and $_.LastError -match 'records reported, [\d,]+ downloaded' }).Count -eq 1) 'and its row keeps both numbers'
+}
+finally { Stop-MockGraph $mock }
+
+# A search Microsoft marked failed that served a third of its records. The load is run again over the same windows, as
+# when it is resumed: neither run takes that third for what those hours usually come to.
+$mock = Start-MockGraph (@{ days = 1; first_day_count = 300000; last_day_count = 300000; cap = 1000000; fail_first_query_covering = '2026-08-01T20:00:00Z'; failed_with_records = $true
+                            short_first_query_covering = '2026-08-01T20:00:00Z'; short_keep = 0.33 })
+try {
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    foreach ($pass in 'the load', 'the load resumed') {
+        $o = New-EngineOption -Mock $mock -Start $start -End $start.AddDays(1) -Overrides $hourOverrides
+        $o.Services = [string[]] @('SharePoint')
+        $o.ReportedCountRatio = 1.0
+        $log = [System.Collections.Generic.List[string]]::new()
+        $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+        $noted = @($store.Snapshot() | Where-Object { $_.Status -eq 'Loaded' -and $_.LastError -like 'loaded from a search Microsoft marked failed*' })
+        Assert-That ($noted.Count -eq 1 -and $noted[0].RowsLoaded -lt 0.4 * $noted[0].ApproxRecords) "${pass}: one window holds a third of its records, from a search marked failed"
+        Assert-That ($run.Status.HourCountReported[20] -eq 0 -and $run.Status.HourCountReported[10] -gt 0) "${pass}: its hours learned nothing from it, the others did"
+        Assert-That ($run.Status.ReportedCountRatio -gt 0.99) "${pass}: nor did the source's own share ($($run.Status.ReportedCountRatio))"
+    }
+}
+finally { Stop-MockGraph $mock }
+
+# ---------------------------------------------------------------------------
+Write-Host "`nK. The newest two searches first, the rest planned from their counts" -ForegroundColor Cyan
+# The source's recent loads say 700 records an hour; these days hold 1,250. Planned from the recent loads, every
+# search sent at once is over the record limit and is searched again as halves.
+$probeMock = @{ days = 6; first_day_count = 30000; last_day_count = 30000; cap = 20000; fail_first_query_covering = '2020-01-01T00:00:00Z' }
+$searches = @{}; $over = @{}
+foreach ($probes in 2, 0) {
+    $mock = Start-MockGraph $probeMock
+    try {
+        $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides @{ TargetRecordsPerWindow = 12000; AssumedRecordCap = 20000; SeedRecordsPerHour = 700; ReportedCountRatio = 1.0; ProbeSearches = $probes }
+        $o.Services = [string[]] @('SharePoint')
+        $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+        $log = [System.Collections.Generic.List[string]]::new()
+        $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+        [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $end -Label "K, $probes first")
+        $searches[$probes] = @((Get-MockStatistic $mock).filters).Count
+        $over[$probes] = @($store.Snapshot() | Where-Object Status -eq 'Split').Count
+        if ($probes -gt 0) {
+            Assert-That ($run.Status.ProbeSearches -eq 2 -and @($log | Where-Object { $_ -like '*searches sent first found*' }).Count -eq 1) 'two searches went first, and the log says what they found'
+            $first = @($store.Snapshot() | Sort-Object WindowId | Select-Object -First 2)
+            Assert-That ($first[0].EndUtc -eq $end -and $first[1].EndUtc -eq $first[0].StartUtc) 'they are the newest hours of the range'
+        }
+        else { Assert-That ($run.Status.ProbeSearches -eq 0) 'without the option no search goes first' }
+    }
+    finally { Stop-MockGraph $mock }
+}
+Assert-That ($over[2] -le 2 -and $over[0] -ge 5) "only the two sent first were over the record limit ($($over[2])); planned all at once, $($over[0]) were"
+Assert-That ($searches[2] -lt $searches[0]) "and the load took fewer searches ($($searches[2]) against $($searches[0]))"
+
+# The newest hours can be quiet ones: the rest is never planned for less than the source's recent loads say.
+$mock = Start-MockGraph (@{ days = 6; first_day_count = 3000; last_day_count = 3000; cap = 20000; fail_first_query_covering = '2020-01-01T00:00:00Z' })
+try {
+    $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides @{ TargetRecordsPerWindow = 12000; AssumedRecordCap = 20000; SeedRecordsPerHour = 700; ReportedCountRatio = 1.0; ProbeSearches = 2 }
+    $o.Services = [string[]] @('SharePoint')
+    $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+    $log = [System.Collections.Generic.List[string]]::new()
+    $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log
+    $third = @($store.Snapshot() | Sort-Object WindowId)[2]
+    Assert-That ([math]::Abs(($third.EndUtc - $third.StartUtc).TotalHours - 12000 / 700) -lt 0.6) "two quiet searches first: the third is still sized from the recent loads ($([math]::Round(($third.EndUtc - $third.StartUtc).TotalHours, 1)) h)"
+}
+finally { Stop-MockGraph $mock }
+
+# Searches that are not answered: the rest of the range waits for them so long and no longer.
+$mock = Start-MockGraph (@{ days = 6; first_day_count = 30000; last_day_count = 30000; cap = 20000; fail_first_query_covering = '2020-01-01T00:00:00Z'; polls_to_succeed = 8 })
+try {
+    $sentWhileWaiting = @{}
+    foreach ($minutes in 0.03, 0) {
+        $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides @{ TargetRecordsPerWindow = 12000; AssumedRecordCap = 20000; SeedRecordsPerHour = 1250; ReportedCountRatio = 1.0; ProbeSearches = 2; ProbeWaitMinutes = $minutes }
+        $o.Services = [string[]] @('SharePoint')
+        $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+        $log = [System.Collections.Generic.List[string]]::new()
+        $most = @{ N = 0 }
+        $tick = { $s = @($store.Snapshot()); if (@($s | Where-Object { $_.Status -notin 'Pending', 'Submitted' }).Count -eq 0) { $most.N = [math]::Max($most.N, @($s | Where-Object Status -eq 'Submitted').Count) } }.GetNewClosure()
+        $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log -OnTick $tick
+        [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $end -Label "K, unanswered, wait of $minutes min")
+        $sentWhileWaiting[$minutes] = $most.N
+        $released = @($log | Where-Object { $_ -like '*of the searches sent first still running after*' }).Count
+        Assert-That ($released -eq $(if ($minutes -gt 0) { 1 } else { 0 })) $(if ($minutes -gt 0) { 'the log says, once, that the rest is not kept waiting' } else { 'with no limit set it waits as long as it takes' })
+    }
+    Assert-That ($sentWhileWaiting[0.03] -gt 2 -and $sentWhileWaiting[0] -eq 2) "past the limit the rest was sent before the first two were answered ($($sentWhileWaiting[0.03]) running); with no limit only the two were ($($sentWhileWaiting[0]))"
+}
+finally { Stop-MockGraph $mock }
+Assert-That ([AuditSearch.EngineOptions]::new().ProbeWaitMinutes -eq 60) 'the limit is an hour unless given'
+
+$favorList = $true, $false
+# ---------------------------------------------------------------------------
+Write-Host "`nL. More searches than streams: the streams go to the searches furthest along" -ForegroundColor Cyan
+# Six searches of one size and two streams. Shared evenly, every search lands at the end together and nothing can be
+# merged before then; given to the two furthest along, they land two at a time, in the same time over all.
+$landMock = @{ days = 6; first_day_count = 20000; last_day_count = 20000; cap = 50000; fail_first_query_covering = '2020-01-01T00:00:00Z'; page_latency_ms = 200 }
+$land = @{}
+# Times on a busy machine vary: the pair is run up to three times and has to show it once. Every run has to be complete.
+for ($round = 1; $round -le 3; $round++) {
+foreach ($favor in $favorList) {
+    $mock = Start-MockGraph $landMock
+    try {
+        $o = New-EngineOption -Mock $mock -Start $start -End $end -Overrides @{ TargetRecordsPerWindow = 20000; AssumedRecordCap = 50000; SeedRecordsPerHour = 20000 / 24; ReportedCountRatio = 1.0
+            InitialDownloadStreams = 2; MaxDownloadStreams = 8; IncreaseAfterCleanPages = 1000000; FavorFurthestDownloads = $favor }
+        $o.Services = [string[]] @('SharePoint')
+        $store = [AuditSearch.Tests.MemoryWindowStore]::new(); $sink = [AuditSearch.Tests.MemorySink]::new()
+        $log = [System.Collections.Generic.List[string]]::new()
+        $clock = [System.Diagnostics.Stopwatch]::new()
+        $seen = [System.Collections.Generic.List[object]]::new()
+        $tick = {
+            $snap = @($store.Snapshot())
+            if (-not $clock.IsRunning) { if (@($snap | Where-Object Status -eq 'Downloading').Count -gt 0) { $clock.Start() } else { return } }
+            $seen.Add([pscustomobject]@{ At = $clock.Elapsed.TotalSeconds; Loaded = @($snap | Where-Object Status -eq 'Loaded').Count })
+        }.GetNewClosure()
+        $run = Invoke-EngineRun -Mock $mock -Options $o -Store $store -Sink $sink -Log $log -OnTick $tick
+        [void] (Test-FinalSet -Store $store -Sink $sink -ExpectedIds (Get-ExpectedId $mock) -Start $start -End $end -Label "L, $(if ($favor) { 'furthest first' } else { 'evenly' })")
+        $total = $clock.Elapsed.TotalSeconds
+        $firstAt = ($seen | Where-Object Loaded -ge 1 | Select-Object -First 1).At
+        $half = @($seen | Where-Object { $_.At -le $total * 0.6 } | Select-Object -Last 1)
+        $mean = 0.0; $prevN = 0
+        foreach ($p in $seen) { if ($p.Loaded -gt $prevN) { $mean += ($p.Loaded - $prevN) * $p.At; $prevN = $p.Loaded } }
+        $land[$favor] = [pscustomobject]@{ LastAt = ($seen | Where-Object Loaded -ge 6 | Select-Object -First 1).At; Total = $total; FirstAt = $firstAt; MeanAt = $mean / 6; LoadedBy60 = $(if ($half) { $half[0].Loaded } else { 0 }); Windows = @($store.Snapshot() | Where-Object Status -eq 'Loaded').Count }
+    }
+    finally { Stop-MockGraph $mock }
+}
+$a = $land[$true]; $e = $land[$false]
+if ($a.FirstAt -lt 0.72 * $a.LastAt -and $e.FirstAt / $e.LastAt -ge $a.FirstAt / $a.LastAt + 0.1 -and $a.LastAt -le 1.35 * $e.LastAt) { break }
+if ($round -lt 3) { Write-Host "      (times of run ${round}: first at $([math]::Round($a.FirstAt, 1)) of $([math]::Round($a.LastAt, 1)) s, evenly $([math]::Round($e.FirstAt, 1)) of $([math]::Round($e.LastAt, 1)) s; run again)" }
+}
+Assert-That ($land[$true].Windows -eq 6 -and $land[$false].Windows -eq 6) 'both loads took six searches'
+Assert-That ($land[$true].FirstAt -lt 0.72 * $land[$true].LastAt) ("furthest first: the first search landed {0:N0}% of the way to the last ({1:N1} s of {2:N1} s), and can be merged from then" -f (100 * $land[$true].FirstAt / $land[$true].LastAt), $land[$true].FirstAt, $land[$true].LastAt)
+Assert-That ($land[$false].FirstAt / $land[$false].LastAt -ge $land[$true].FirstAt / $land[$true].LastAt + 0.1) ("shared evenly: {0:N0}% of the way ({1:N1} s of {2:N1} s), with little time left to merge in" -f (100 * $land[$false].FirstAt / $land[$false].LastAt), $land[$false].FirstAt, $land[$false].LastAt)
+Assert-That ($land[$true].LastAt -le 1.35 * $land[$false].LastAt) ("and the last search landed about as soon ({0:N1} s against {1:N1} s; the two differ from run to run by more than they differ from each other)" -f $land[$true].LastAt, $land[$false].LastAt)
+
+# ---------------------------------------------------------------------------
 Write-Host "`nE. The loader's rules" -ForegroundColor Cyan
 . (Join-Path $root 'Invoke-AuditSearchLoad.ps1')
 $nowUtc = [datetime]::new(2026, 12, 16, 14, 37, 12, [DateTimeKind]::Utc)
@@ -252,6 +499,11 @@ Assert-That ($r.Start -eq [datetime]::new(2026, 11, 16, 14, 0, 0, [DateTimeKind]
 
 $r = Resolve-LoadRange -BaseEndUtc $null -NowUtc $nowUtc -RetentionCutoffUtc $cut -LookbackHours 24 -FirstLoadDays 90
 Assert-That ($r.Start -eq [datetime]::new(2026, 11, 16, 14, 0, 0, [DateTimeKind]::Utc)) 'FirstLoadDays past the retention boundary: the first load still starts at the boundary'
+
+$r = Resolve-LoadRange -BaseEndUtc $null -NowUtc $nowUtc -RetentionCutoffUtc $cutFull -LookbackHours 24 -FirstLoadDays 7 -NotBeforeUtc $nowUtc.AddDays(-25)
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 21, 14, 0, 0, [DateTimeKind]::Utc)) 'a start set on the source itself stands in place of FirstLoadDays, further back too'
+$r = Resolve-LoadRange -BaseEndUtc $null -NowUtc $nowUtc -RetentionCutoffUtc $cut -LookbackHours 24 -FirstLoadDays 7 -NotBeforeUtc $nowUtc.AddDays(-90)
+Assert-That ($r.Start -eq [datetime]::new(2026, 11, 16, 14, 0, 0, [DateTimeKind]::Utc)) 'but never past the retention boundary'
 
 $r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 16, 8, 0, 0)) -NowUtc $nowUtc -RetentionCutoffUtc $cutFull -LookbackHours 24 -FirstLoadDays 1
 Assert-That ($r.Start -eq [datetime]::new(2026, 12, 15, 8, 0, 0, [DateTimeKind]::Utc)) 'FirstLoadDays does not touch a source already loaded'
@@ -530,7 +782,32 @@ Assert-That (-not (Test-DeadlockError ([Exception]::new('Merge refused: the load
 Assert-That (-not (Test-DeadlockError ([pscustomobject]@{ Number = 1222; Message = 'Lock request time out period exceeded.'; InnerException = $null }))) 'nor is a lock timeout'
 Assert-That (-not (Test-DeadlockError $null)) 'nor is no error'
 $mergeFn = (Get-Command Invoke-MergeWithProgress).Definition
-Assert-That ($mergeFn -match 'Test-DeadlockError' -and $mergeFn -match 'MaxAttempts' -and $mergeFn -match 'Start-Sleep') 'the merge is run again after a deadlock, a limited number of times, after a wait'
+# The retry itself, with the merge and the database's setting replaced by stand-ins that count.
+function Invoke-RetryTrial([int] $Deadlocks, [string] $Then) {
+    $n = @{ Merges = 0; Serial = 0; Restored = 0; SerialAt = 0; Error = $null }
+    & {
+        function Write-Log { param([Parameter(Position = 0)] $Message, $Level) }
+        function Write-MergeCoreCount { }
+        function Enter-SerialMerge { $n.Serial++; $n.SerialAt = $n.Merges; return $true }
+        function Restore-DatabaseMaxDop { $n.Restored++ }
+        function Invoke-MergeAttempt {
+            param([int] $LoadId, [int] $HeartbeatSeconds, [string] $Sql)
+            $n.Merges++
+            if ($n.Merges -le $Deadlocks) { return [Exception]::new('Transaction was deadlocked on lock | communication buffer resources and has been chosen as the deadlock victim.') }
+            if ($Then) { return [Exception]::new($Then) }
+        }
+        try { Invoke-MergeWithProgress -RetryWaitSeconds 0 -MaxAttempts 4 } catch { $n.Error = $_.Exception.GetBaseException().Message }
+    }
+    return $n
+}
+$n = Invoke-RetryTrial 0
+Assert-That ($n.Merges -eq 1 -and $n.Serial -eq 0 -and -not $n.Error) 'a merge that finishes is run once, on every core'
+$n = Invoke-RetryTrial 2
+Assert-That ($n.Merges -eq 3 -and $n.Serial -eq 1 -and $n.SerialAt -eq 1 -and $n.Restored -eq 1 -and -not $n.Error) "one stopped twice by a deadlock is run a third time, on one core from the second on, and MAXDOP is put back once ($($n.Merges) runs, $($n.Restored) put back)"
+$n = Invoke-RetryTrial 9
+Assert-That ($n.Merges -eq 4 -and $n.Restored -eq 1 -and $n.Error -match 'deadlock victim') "one that never gets through is given up after four, its error thrown and MAXDOP put back ($($n.Merges) runs)"
+$n = Invoke-RetryTrial 0 'Merge refused.'
+Assert-That ($n.Merges -eq 1 -and $n.Error -eq 'Merge refused.') 'and any other error is thrown at once'
 Assert-That ($mergeFn -match 'Enter-SerialMerge' -and $mergeFn -match 'finally \{ if \(\$serial\) \{ Restore-DatabaseMaxDop \} \}') 'on one core, and the database gets its MAXDOP back however the merge ends'
 $serialFn = (Get-Command Enter-SerialMerge).Definition
 Assert-That ($serialFn.IndexOf('MaxDopToRestore') -ge 0 -and $serialFn.IndexOf('MaxDopToRestore') -lt $serialFn.IndexOf('SET MAXDOP = 1')) 'the value to put back is noted before MAXDOP is changed'
@@ -602,6 +879,156 @@ Assert-That $refused 'record types with two services is refused, not sent with o
 $src = [pscustomobject]@{ SourceKey = 'SharePoint'; Services = 'SharePoint'; RecordTypes = [DBNull]::Value; Operations = [DBNull]::Value }
 $ok = $true; try { Assert-SourceFilter -SourceRow $src } catch { $ok = $false }
 Assert-That ($ok -and (Get-SourceFilterText $src) -eq 'Services=SharePoint') 'the SharePoint source passes, and its filter is written as one line'
+
+# --- The day's searches shared by need ---
+$need = @{ SharePoint = 9000000.0; Copilot = 250000.0; PowerPlatform = 250000.0; CopilotStudio = 250000.0; Fabric = 250000.0 }
+Assert-That ([math]::Abs((Get-SourceNeedShare -RecordsPerDay $need -SourceKey 'SharePoint') - 0.55) -lt 1e-9) 'of five sources, the one that brings nine tenths of the records gets 55% of the day''s searches, not 20%'
+Assert-That ([math]::Abs((Get-SourceNeedShare -RecordsPerDay $need -SourceKey 'Fabric') - 0.1125) -lt 1e-9) 'a small source keeps over half of an even part: it is never starved'
+$sum = 0.0; foreach ($k in $need.Keys) { $sum += Get-SourceNeedShare -RecordsPerDay $need -SourceKey $k }
+Assert-That ([math]::Abs($sum - 1) -lt 1e-9) 'the parts add up to the whole'
+Assert-That ((Get-SourceNeedShare -RecordsPerDay @{ A = 0.0; B = 0.0 } -SourceKey 'A') -eq 0.5 -and (Get-SourceNeedShare -RecordsPerDay @{ A = 5.0 } -SourceKey 'A') -eq 1.0) 'nothing known of any source, or one source: an even part'
+Assert-That ((Get-SourceNeedShare -RecordsPerDay @{ A = 100.0; B = 0.0 } -SourceKey 'B') -eq 0.25) 'a source that brought nothing still gets half an even part'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 11000000 -NewHours 24 -Budget 100 -Sources 5) -eq 1000000 -and (Get-AutoSearchSize -ExpectedRecords 11000000 -NewHours 24 -Budget 100 -Sources 5 -NeedShare 0.55) -eq 920000) 'a busy day of 11 million: 12 searches of 920,000 with its part by need, where an even part gave 10 searches that could not hold it'
+Assert-That ((Get-AutoSearchSize -ExpectedRecords 3000000 -NewHours 24 -Budget 180 -Used 0 -Sources 30 -NeedShare 0) -eq 1000000) 'no part given: an even part among the sources, as before'
+Assert-That ($loaderText -match 'Get-AutoSearchSize [^\r\n]*-NeedShare \$needShare') 'the load sizes its searches with the source''s part by need'
+
+# --- The newest two searches first ---
+Assert-That (Test-ProbeFirst -RangeHours 30 -HoursBehindNow 0.5 -ExpectedRecords 9000000 -TargetRecords 840000 -RecentRate 100000 -OlderRate 300000 -HasOlderLoads $true) 'a day''s load after two quiet weeks, where the weeks before were three times as busy: the newest two searches go first'
+Assert-That (Test-ProbeFirst -RangeHours 30 -HoursBehindNow 0.5 -ExpectedRecords 9000000 -TargetRecords 840000 -RecentRate 100000 -OlderRate $null -HasOlderLoads $false) 'and for a source with under 14 days of loads'
+Assert-That (-not (Test-ProbeFirst -RangeHours 30 -HoursBehindNow 0.5 -ExpectedRecords 9000000 -TargetRecords 840000 -RecentRate 300000 -OlderRate 310000 -HasOlderLoads $true)) 'an ordinary day, as busy as the weeks before: no search goes first'
+Assert-That (-not (Test-ProbeFirst -RangeHours 7 -HoursBehindNow 0.5 -ExpectedRecords 9000000 -TargetRecords 840000 -RecentRate 1 -OlderRate 9 -HasOlderLoads $true)) 'a load of a few hours never waits'
+Assert-That (-not (Test-ProbeFirst -RangeHours 48 -HoursBehindNow 0.5 -ExpectedRecords 2000000 -TargetRecords 840000 -RecentRate 1 -OlderRate 9 -HasOlderLoads $true)) 'nor one of under five searches'
+Assert-That (-not (Test-ProbeFirst -RangeHours 48 -HoursBehindNow 30 -ExpectedRecords 9000000 -TargetRecords 840000 -RecentRate 1 -OlderRate 9 -HasOlderLoads $true)) 'nor a piece of a long catch-up, which does not reach the present'
+Assert-That (-not (Test-ProbeFirst -RangeHours 48 -HoursBehindNow 0.5 -ExpectedRecords 9000000 -TargetRecords 840000 -RecentRate 1 -OlderRate 9 -HasOlderLoads $true -MinHours 0)) 'ProbeFirstHours 0 turns it off'
+Assert-That ($loaderText -match '\$o\.ProbeSearches = 2') 'the load asks the engine for two searches first'
+
+# --- Reading back fewer hours, from how late records arrive ---
+$day0 = [datetime]::new(2026, 12, 16, 0, 0, 0, [DateTimeKind]::Utc)
+$hist = @()
+for ($d = 9; $d -ge 1; $d--) { $hist = Update-LateArrival -History $hist -DayUtc $day0.AddDays(-$d) -LateHours 2.4 -SpanHours 6 -Records 1200 }
+$textLate = ConvertTo-LateArrivalText -History $hist
+$back = ConvertFrom-LateArrivalText $textLate
+Assert-That ($back.Count -eq 9 -and $back[0].LateHours -eq 2.4 -and $back[0].SpanHours -eq 6 -and $back[0].Records -eq 1200 -and $textLate.Length -lt 400) "the history is kept as text and read back the same ($($textLate.Length) characters for 9 days)"
+Assert-That ((ConvertFrom-LateArrivalText 'x;1:2;9800:1.5:6:10;;9801:-1:6:1').Count -eq 1) 'an entry that does not read is dropped, the rest kept'
+$a = Get-AdaptiveLookback -FullHours 6 -History $hist -Enabled $true -NowUtc $day0.AddHours(3)
+Assert-That ($a.Hours -eq 6 -and $a.Would -eq 4) 'on, with the furthest late record 2.4 h back: the first load of the day still reads back the full 6 h'
+$hist2 = Update-LateArrival -History $hist -DayUtc $day0.AddHours(3) -LateHours 1.2 -SpanHours 6 -Records 300
+$a = Get-AdaptiveLookback -FullHours 6 -History $hist2 -Enabled $true -NowUtc $day0.AddHours(9)
+Assert-That ($a.Hours -eq 4) "the loads after it that day read back 4 h: 2.4 rounded up, and 1 h of margin ($($a.Hours))"
+$a = Get-AdaptiveLookback -FullHours 6 -History $hist2 -Enabled $false -NowUtc $day0.AddHours(9)
+Assert-That ($a.Hours -eq 6 -and $a.Would -eq 4) 'off: the full 6 h, and what it would read back is still worked out for the log'
+$quiet = @(); for ($d = 9; $d -ge 0; $d--) { $quiet = Update-LateArrival -History $quiet -DayUtc $day0.AddDays(-$d) -LateHours 0 -SpanHours 6 -Records 0 }
+Assert-That ((Get-AdaptiveLookback -FullHours 6 -History $quiet -Enabled $true -NowUtc $day0.AddHours(9)).Hours -eq 2) 'no late record in two weeks: never under the floor of 2 h'
+Assert-That ((Get-AdaptiveLookback -FullHours 6 -History $quiet -Enabled $true -NowUtc $day0.AddHours(9) -FloorHours 3 -MarginHours 0).Hours -eq 3) 'the floor is a setting'
+$edge = Update-LateArrival -History $hist2 -DayUtc $day0.AddHours(4) -LateHours 168 -SpanHours 6 -Records 5
+Assert-That ((Get-AdaptiveLookback -FullHours 6 -History $edge -Enabled $true -NowUtc $day0.AddHours(9)).Hours -eq 6) 'a late record in the oldest hour read (kept as 168 h): the full span, for the 14 days it stays in the history'
+Assert-That ((Get-AdaptiveLookback -FullHours 6 -History @($hist2 | Select-Object -Last 5) -Enabled $true -NowUtc $day0.AddHours(9)).Hours -eq 6) 'under 7 days measured: the full span'
+$short = @(); for ($d = 9; $d -ge 0; $d--) { $short = Update-LateArrival -History $short -DayUtc $day0.AddDays(-$d) -LateHours 1 -SpanHours 3 -Records 10 }
+Assert-That ((Get-AdaptiveLookback -FullHours 6 -History $short -Enabled $true -NowUtc $day0.AddHours(9)).Hours -eq 6) 'days that only read back 3 h do not count as measured: the measure rests on full read-backs'
+$kept = Update-LateArrival -History $hist -DayUtc $day0.AddDays(30) -LateHours 1 -SpanHours 6 -Records 1
+Assert-That ($kept.Count -eq 1) 'days over two weeks old are dropped from the history'
+$same = Update-LateArrival -History (Update-LateArrival -History @() -DayUtc $day0 -LateHours 1 -SpanHours 2 -Records 10) -DayUtc $day0.AddHours(5) -LateHours 3 -SpanHours 6 -Records 5
+Assert-That ($same.Count -eq 1 -and $same[0].LateHours -eq 3 -and $same[0].SpanHours -eq 6 -and $same[0].Records -eq 15) 'a day keeps its latest arrival, its longest read-back and the sum of its records'
+Assert-That ((Test-BusySource -BusyRecordsPerDay 1000000 -LastHours 24 -LastRecords 3000000) -and -not (Test-BusySource -BusyRecordsPerDay 1000000 -LastHours 24 -LastRecords 900000) -and -not (Test-BusySource -LastHours $null -LastRecords $null)) 'only a busy source is fitted: one whose last load averaged BusyRecordsPerDay'
+Assert-That ((Get-Command Complete-Load).Definition -match 'Invoke-MergeWithProgress -LoadId \$Load\.LoadId\s+Measure-LateArrival -SourceKey \$SourceRow\.SourceKey -LoadId \$Load\.LoadId') 'every load measures what its read-back added, right after its merge, whether the setting is on or not'
+
+# --- A shortened read-back that may have missed something: the next load starts where the full one would have ---
+Assert-That ((Test-ReadBackEdge -LoadStartUtc $day0 -OldestUtc $day0.AddMinutes(20)) -and -not (Test-ReadBackEdge -LoadStartUtc $day0 -OldestUtc $day0.AddMinutes(60)) -and -not (Test-ReadBackEdge -LoadStartUtc $day0 -OldestUtc $null)) 'a late record in the oldest hour read is at the edge, however short the read-back; one after it, or none, is not'
+Assert-That ((Test-ReadBackSettled -MarkUtc $day0 -LoadStartUtc $day0 -Edge $true) -and (Test-ReadBackSettled -MarkUtc $day0 -LoadStartUtc $day0.AddHours(3) -Edge $false) -and -not (Test-ReadBackSettled -MarkUtc $day0 -LoadStartUtc $day0.AddHours(3) -Edge $true)) 'the mark goes once a load has read from it, or found nothing at its own edge'
+Assert-That ($null -eq (ConvertFrom-ReadBackMark $null) -and $null -eq (ConvertFrom-ReadBackMark ([DBNull]::Value)) -and $null -eq (ConvertFrom-ReadBackMark 'soon') -and (ConvertFrom-ReadBackMark '2026-12-16T02:00:00Z') -eq $day0.AddHours(2) -and (ConvertFrom-ReadBackMark '2026-12-16T02:00:00Z').Kind -eq 'Utc') 'the mark is kept as text and read back as the same UTC time'
+
+function Invoke-ReadBackCase {
+    <#
+        Three loads in a row of one busy source, by the loader's own New-SourceLoad and Measure-LateArrival over a
+        stand-in for the database: a full read-back, a shortened one, and the one after it. LateHours: how far
+        before the data's end the oldest late record of the second load lies ($null: none; Fails: not measured).
+        Returns where each load started, and whether the mark stood after each.
+    #>
+    param([Nullable[double]] $LateHours, [switch] $Fails, [int] $Floor = 2, [double] $CutoffDaysBack = 30)
+    $db = @{ Setting = @{}; Loads = [System.Collections.Generic.List[object]]::new(); Now = $day0.AddHours(1); Late = $null; Fail = $false; Cutoff = $day0.AddDays(-$CutoffDaysBack) }
+    $past = @(); for ($d = 9; $d -ge 1; $d--) { $past = Update-LateArrival -History $past -DayUtc $day0.AddDays(-$d) -LateHours 0 -SpanHours 6 -Records 0 }
+    $db.Setting['LateArrival.S'] = ConvertTo-LateArrivalText -History $past
+    $db.Loads.Add(@{ Id = 1; Start = $day0.AddHours(-7); End = $day0.AddHours(-1); Started = $day0.AddHours(-1) })
+    function Write-Log { param($Message, $Level) }
+    function Get-SourceCutoff { param($SourceKey) $db.Cutoff }
+    function Get-FirstLoadSetting { 0 }
+    function Get-BusySetting { [pscustomobject]@{ Hours = 6; RecordsPerDay = 1000000 } }
+    function Get-AdaptiveSetting { [pscustomobject]@{ Enabled = $true; FloorHours = $Floor; MarginHours = 0 } }
+    function Get-LoadLane { param($RecordTypes, $ExpectedRecords, $TargetRecords, $Mode, $SpanHours, $Budget) , [string[]] @() }
+    function Write-SourceTypeHint { param($SourceRow) }
+    function Invoke-Sql {
+        param([string] $Sql, [string] $As, [hashtable] $Parameters = @{}, [int] $TimeoutSeconds)
+        $t = [System.Data.DataTable]::new()
+        $row = { param([System.Collections.Specialized.OrderedDictionary] $v) foreach ($k in $v.Keys) { [void] $t.Columns.Add($k, [object]) }; [void] $t.Rows.Add([object[]] @($v.Values | ForEach-Object { if ($null -eq $_) { [DBNull]::Value } else { $_ } })) }
+        $l = $db.Loads[$db.Loads.Count - 1]
+        switch -Regex ($Sql) {
+            'ORDER BY RangeEndUtc DESC;$'       { & $row ([ordered]@{ RangeStartUtc = $l.Start; RangeEndUtc = $l.End; StartedUtc = $l.Started; MergedUtc = $l.Started; RowsStaged = [long] (300000 * ($l.End - $l.Start).TotalHours) }); return , $t }
+            '^INSERT INTO audit\.Load '         { $db.Loads.Add(@{ Id = $db.Loads.Count + 1; Start = $Parameters['@s']; End = $Parameters['@e']; Started = $db.Now }); return $db.Loads.Count }
+            '^SELECT Value FROM audit\.Pipe'    { return $db.Setting[$Parameters['@n']] }
+            '^MERGE audit\.PipelineSetting'     { $db.Setting[$Parameters['@n']] = $Parameters['@v']; return }
+            '^DELETE FROM audit\.PipelineSet'   { $db.Setting.Remove($Parameters['@n']); return }
+            'AS HoursBack'                      {
+                if ($db.Fail) { throw 'timeout' }
+                $base = $db.Loads[$db.Loads.Count - 2].End
+                & $row ([ordered]@{ RangeStartUtc = $l.Start; RangeEndUtc = $l.End; BaseUtc = $base; StartedUtc = $l.Started; HoursBack = $(if ($null -ne $db.Late) { [int] [math]::Floor($db.Late) }); Records = $(if ($null -ne $db.Late) { 5L }); Oldest = $(if ($null -ne $db.Late) { $base.AddHours(-$db.Late) }) })
+                return , $t
+            }
+        }
+    }
+    $src = [pscustomobject]@{ SourceKey = 'S'; Services = 'SharePoint'; RecordTypes = [DBNull]::Value; Operations = [DBNull]::Value; SkipToUtc = [DBNull]::Value }
+    $out = foreach ($n in 1..3) {
+        $db.Now = $day0.AddHours(1 + 4 * ($n - 1)).AddMinutes(10)
+        $db.Late = if ($n -eq 2) { $LateHours } else { $null }; $db.Fail = $n -eq 2 -and $Fails
+        $load = New-SourceLoad -SourceRow $src -NowUtc $db.Now
+        $stood = $db.Setting['ReadBackFrom.S']
+        Measure-LateArrival -SourceKey 'S' -LoadId $load.LoadId
+        [pscustomobject]@{ Start = $load.Start; End = $load.End; MarkSet = $stood; MarkAfter = $db.Setting['ReadBackFrom.S'] }
+    }
+    return , @($out)
+}
+# The loader takes today's date from the clock, so the case is played on the real one.
+$day0 = [datetime]::UtcNow.Date
+$case = Invoke-ReadBackCase -LateHours $null
+Assert-That ($case[0].Start -eq $case[0].End.AddHours(-8) -and $case[1].Start -eq $case[0].End.AddHours(-2)) "the first load of the day reads back 6 h, the second 2 h (from $($case[1].Start.ToString('HH:mm')), data to $($case[0].End.ToString('HH:mm')))"
+Assert-That ($case[1].MarkSet -and -not $case[1].MarkAfter -and $case[2].Start -eq $case[1].End.AddHours(-2)) 'nothing late at its edge: the mark goes, and the third load reads back 2 h again'
+$case = Invoke-ReadBackCase -LateHours 1.5
+Assert-That ($case[1].MarkAfter -and $case[2].Start -eq $case[0].End.AddHours(-6) -and $case[2].End -gt $case[1].End) "a late record in the oldest hour of the second: the third starts 6 h before where the second's data ended ($($case[2].Start.ToString('dd HH:mm'))), so nothing between is left unread, and still reaches the present"
+Assert-That (-not $case[2].MarkAfter) 'and once it has, the mark goes'
+$case = Invoke-ReadBackCase -LateHours 0.5 -Floor 1
+Assert-That ($case[1].Start -eq $case[0].End.AddHours(-1) -and $case[2].Start -eq $case[0].End.AddHours(-6)) 'the same for a read-back of a single hour, where any late record is at the edge'
+$case = Invoke-ReadBackCase -LateHours $null -Fails
+Assert-That ($case[1].MarkAfter -and $case[2].Start -eq $case[0].End.AddHours(-6)) 'a shortened read-back that could not be measured is not taken for one that missed nothing'
+$case = Invoke-ReadBackCase -LateHours 1.5 -CutoffDaysBack 0
+Assert-That ($case[2].Start -ge $day0 -and -not $case[2].MarkAfter) 'never from before the retention boundary, and the mark does not stand for ever because of it'
+
+# --- Why sources did not load, in the run's last error ---
+$cert = "Certificate with thumbprint '0123' was not found."
+$keys9 = 'SharePoint', 'PowerBI', 'Copilot', 'CopilotStudio', 'PowerPlatform', 'Teams', 'Exchange', 'EntraID', 'OneDrive'
+$m = Format-LoadFailure -Failures @($keys9 | ForEach-Object { [pscustomobject]@{ Source = $_; Reason = $cert } })
+Assert-That ($m -like 'These sources did not load: SharePoint, *OneDrive. Run the same command again; it resumes.*' -and @($m -split "`n").Count -eq 2 -and $m.Contains($cert)) 'nine sources with one reason: named together, with the reason once'
+$m = Format-LoadFailure -Failures @($keys9 | ForEach-Object { [pscustomobject]@{ Source = $_; Reason = "$_ said`r`n" + ('x' * 900) } })
+Assert-That (@($keys9 | Where-Object { -not $m.Contains("${_}: $_ said x") }).Count -eq 0 -and $m.Length -lt 1800) "nine reasons: each is there, cut to fit ($($m.Length) characters)"
+Assert-That ((Get-Command Invoke-SourceDownload).Definition -match 'if \(-not \$script:StopNow -and \$final\.WindowsFailed -eq 0\) \{\s+Save-ReportedCountRatio') 'the shares of a load that a failed window leaves to be resumed are not kept: the resumed load counts them'
+Assert-That ((Get-Command Invoke-SourceDownload).Definition -match 'if \(-not \$resumed -and \$null -ne \$rate') 'a resumed load does not say it sends the newest searches first: it does not'
+
+# --- The share of Microsoft's count by hour, as the settings keep it ---
+$hrRep = [long[]]::new(24); $hrRows = [long[]]::new(24)
+for ($h = 0; $h -lt 24; $h++) { $hrRep[$h] = 1500000; $hrRows[$h] = if ($h -lt 6) { 1455000 } else { 945000 } }
+$m = Merge-HourShare -Kept $null -Reported $hrRep -Rows $hrRows
+$hourText = ConvertTo-HourShareText -Reported $m.Reported -Rows $m.Rows
+$read = ConvertFrom-HourShareText $hourText
+Assert-That ($hourText.Length -le 400 -and $read.Reported[3] -eq 1500000 -and [math]::Abs($read.Rows[3] / $read.Reported[3] - 0.97) -lt 0.001 -and [math]::Abs($read.Rows[12] / $read.Reported[12] - 0.63) -lt 0.001) "24 hours fit one setting ($($hourText.Length) characters) and read back the same: hour 3 at 97%, hour 12 at 63%"
+$m2 = Merge-HourShare -Kept $read -Reported $hrRep -Rows $hrRep
+Assert-That ($m2.Reported[12] -eq 2000000 -and [math]::Abs($m2.Rows[12] / $m2.Reported[12] - 0.815) -lt 0.001) 'an hour keeps at most 2,000,000 records of count: a new load is added and both numbers brought down together'
+$one = [long[]]::new(24); $oneRows = [long[]]::new(24); $one[12] = 60000; $oneRows[12] = 60000
+$m3 = Merge-HourShare -Kept $read -Reported $one -Rows $oneRows
+Assert-That ([math]::Abs($m3.Rows[12] / $m3.Reported[12] - 0.63) -lt 0.02 -and $m3.Reported[3] -eq 1500000) 'one small search at all of its count moves a kept hour little, and leaves the other hours alone'
+Assert-That ($null -eq (ConvertFrom-HourShareText '0.6:100,0.7:100') -and $null -eq (ConvertFrom-HourShareText (($hourText -split ',' | Select-Object -First 23) -join ',') ) -and $null -eq (ConvertFrom-HourShareText ($hourText -replace '^[^,]+', '1.7:100')) -and $null -eq (ConvertFrom-HourShareText '')) 'text that is not 24 shares with their counts is not used'
+Assert-That ((Format-HourShare -Kept $read) -match '24 hour\(s\).*63% \(hour \d\d UTC\) to 97% \(hour 0\d UTC\)') 'the log says the lowest and the highest hour'
+Assert-That ($loaderText -match '\$hourShare = if \(\$ratio -gt 0\) \{ Get-HourShare' -and $loaderText -match 'Save-HourShare -SourceKey \$SourceRow\.SourceKey -Kept \$hourShare -Reported \$final\.HourCountReported -Rows \$final\.HourCountRows') 'the load gives the engine the kept hours and keeps what it counted, only after a whole download'
+
+# --- A source's own retention ---
+Assert-That ((Get-Command New-SourceLoad).Definition -match '\$cutoff = Get-SourceCutoff -SourceKey \$SourceRow\.SourceKey' -and (Get-Command Get-SourceCutoff).Definition -match "IF OBJECT_ID\(N'audit\.SourceRetentionCutoffUtc'\) IS NOT NULL") 'a load starts from the source''s own retention boundary where the database has one, and from the setting''s where it has not'
 
 Write-Host ''
 if ($script:Failures.Count -gt 0) { Write-Host "$($script:Failures.Count) FAILED" -ForegroundColor Red; exit 1 }

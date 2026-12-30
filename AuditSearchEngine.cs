@@ -87,6 +87,25 @@ namespace AuditSearch
         // steady share: a download is held against that share of the count, not the count itself, before its hours
         // are searched again.
         public double   ReportedCountRatio      { get; set; }
+        // The same share kept by hour of the day (UTC), when the caller has it from the source's earlier loads: for
+        // each of the 24 hours, what the searches of that hour reported and what was downloaded of it. Quiet hours can
+        // come to nearly all of their count where busy hours of the same source come to two thirds, so a download is
+        // held against the share of its own hours. Null, or an hour with little counted: the source's share stands.
+        public long[]   HourCountReported       { get; set; }
+        public long[]   HourCountRows           { get; set; }
+        // Searches to send first, newest hours first, before the rest of the range is planned (0: none first). Their
+        // counts then size the rest: for a long load whose volume the source's recent loads may not show, as on the
+        // first working day after a holiday. Used only for a single lane whose volume the caller gave.
+        public int      ProbeSearches           { get; set; }
+        // How long the rest of the range waits for the counts of the searches sent first. A search can hang for hours
+        // (QueryTimeoutMinutes, and again at each new try): after this many minutes the rest is planned from the
+        // counts in hand, and the search still running is waited for like any other. 0: no limit.
+        public double   ProbeWaitMinutes        { get; set; } = 60;
+        // With more searches downloading than there are streams, the streams go first to the searches furthest along
+        // and the others take what is left over, so searches land one after another and can be merged while the rest
+        // download, where sharing the streams evenly made every search land at the end together. The same streams
+        // are in use either way. False: evenly, in the order asked.
+        public bool     FavorFurthestDownloads  { get; set; } = true;
 
         // Service limits (documented floors: 200 submissions per rolling 24h and
         // 50 queued/running queries, both tenant-wide; the portal allows 10 per user).
@@ -964,9 +983,33 @@ namespace AuditSearch
 
         public DateTime PausedUntilUtc => new DateTime(Interlocked.Read(ref _pauseUntilTicks), DateTimeKind.Utc);
 
-        public async Task WaitAsync(CancellationToken ct)
+        int _favoredWaiting;
+        public const int YieldPollMs = 5;
+        public const int YieldMaxSeconds = 60;
+
+        /// <summary>
+        /// Waits for a stream. With mustYield given and true, the caller takes a stream only when one is free and no
+        /// caller that need not yield is waiting for it; it asks again every YieldPollMs, and after YieldMaxSeconds
+        /// waits in line like any other, so a download that has begun is never left without a page for long.
+        /// </summary>
+        public async Task WaitAsync(CancellationToken ct, Func<bool> mustYield = null)
         {
-            await _sem.WaitAsync(ct).ConfigureAwait(false);
+            bool have = false;
+            if (mustYield != null)
+            {
+                var until = DateTime.UtcNow.AddSeconds(YieldMaxSeconds);
+                while (mustYield() && DateTime.UtcNow < until)
+                {
+                    if (Volatile.Read(ref _favoredWaiting) == 0 && _sem.Wait(0)) { have = true; break; }
+                    await Task.Delay(YieldPollMs, ct).ConfigureAwait(false);
+                }
+            }
+            if (!have)
+            {
+                Interlocked.Increment(ref _favoredWaiting);
+                try { await _sem.WaitAsync(ct).ConfigureAwait(false); }
+                finally { Interlocked.Decrement(ref _favoredWaiting); }
+            }
             var wait = PausedUntilUtc - DateTime.UtcNow;
             if (wait > TimeSpan.Zero)
             {
@@ -1065,6 +1108,12 @@ namespace AuditSearch
         // The share of the searches' reported counts that was downloaded, over the searches loaded so far (0: none
         // large enough to tell yet). The caller keeps it for the source's next load.
         public double ReportedCountRatio { get; set; }
+        // What this load's own searches reported and brought, by hour of the day (UTC), 24 values each: the caller
+        // adds them to what it keeps for the source. Searches longer than HourTeachMaxHours are not counted here.
+        public long[] HourCountReported { get; set; }
+        public long[] HourCountRows { get; set; }
+        // Searches that were sent first to measure the range before the rest was planned.
+        public int ProbeSearches { get; set; }
         public DateTime  RangeStartUtc { get; set; }
         public DateTime  RangeEndUtc { get; set; }
     }
@@ -1124,10 +1173,22 @@ namespace AuditSearch
             // dozen more searches are judged by the wrong one and searched twice.
             public volatile bool VerifyingShort;
             public volatile bool LoadedAny;   // a search of the lane has been downloaded and kept
+            // What the lane's loaded searches reported and brought in this load, by hour of the day (UTC). Read and
+            // written under a lock on the lane.
+            public readonly double[] HourReported = new double[24];
+            public readonly double[] HourRows = new double[24];
+            // The newest searches sent first to measure the range: how many are still to plan, and whether the lane
+            // is waiting for their counts before it plans the rest.
+            public int ProbeLeft;
+            public bool ProbeWait;
+            public DateTime? ProbeWaitFrom;   // when that wait began
+            public readonly List<AuditWindow> Probes = new List<AuditWindow>();
         }
         readonly List<LaneState> _lanes = new List<LaneState>();
         LaneState LaneOf(AuditWindow w) => _lanes.FirstOrDefault(l => l.Name == w.Lane) ?? _lanes[0];
         long _rowsBefore;
+        int _probesSent;
+        readonly ConcurrentDictionary<long, AttemptState> _downloading = new ConcurrentDictionary<long, AttemptState>();
 
         /// <summary>
         /// What a search is expected to bring, for the progress line: what it brought once it is loaded, and until then
@@ -1256,7 +1317,7 @@ namespace AuditSearch
                 SubmitBlockedUntilUtc = new DateTime(Interlocked.Read(ref _submitBlockedUntilTicks), DateTimeKind.Utc),
                 AuditBytesRaw    = Interlocked.Read(ref _auditBytesRaw),
                 AuditBytesCompressed = Interlocked.Read(ref _auditBytesPacked),
-                RowsExpected     = all.Sum(w => ExpectedRows(w, _lanes.Count == 0 ? 1.0 : Volatile.Read(ref LaneOf(w).CountRatio))),
+                RowsExpected     = all.Sum(w => ExpectedRows(w, _lanes.Count == 0 ? 1.0 : UsualShare(w))),
                 RowsLoadedBefore = Interlocked.Read(ref _rowsBefore),
                 SearchesDone     = all.Count(w => w.Status == WindowStatus.Ready || w.Status == WindowStatus.Downloading || w.Status == WindowStatus.Loaded),
                 OldestSearchSubmittedUtc = all.Where(w => w.Status == WindowStatus.Submitted && w.SubmittedUtc.HasValue)
@@ -1264,9 +1325,20 @@ namespace AuditSearch
                 CursorUtc        = _lanes.Count == 0 ? (DateTime?)null : _lanes.Max(l => l.Cursor),   // the lane furthest behind
                 Lanes            = Math.Max(1, _lanes.Count),
                 ReportedCountRatio = RatioOf(_lanes.Sum(l => Interlocked.Read(ref l.CountedRows)), _lanes.Sum(l => Interlocked.Read(ref l.CountedReported))),
+                HourCountReported = HourTotals(l => l.HourReported),
+                HourCountRows    = HourTotals(l => l.HourRows),
+                ProbeSearches    = Volatile.Read(ref _probesSent),
                 RangeStartUtc    = _o.RangeStartUtc,
                 RangeEndUtc      = _o.RangeEndUtc,
             };
+        }
+
+        long[] HourTotals(Func<LaneState, double[]> pick)
+        {
+            var total = new long[24];
+            foreach (var l in _lanes.ToArray())
+                lock (l) { var a = pick(l); for (int h = 0; h < 24; h++) total[h] += (long)Math.Round(a[h]); }
+            return total;
         }
 
         public void Dispose()
@@ -1435,7 +1507,23 @@ namespace AuditSearch
                     lane.CountedRows = (long)Math.Round(prior * ClampRatio(_o.ReportedCountRatio));
                 }
                 foreach (var w in existing.Where(w => w.Lane == lane.Name && w.Status == WindowStatus.Loaded && w.RowsLoaded.HasValue))
-                    { ObserveCount(lane, w, w.RowsLoaded.Value); lane.LoadedAny = true; }
+                {
+                    // A search Microsoft marked failed may have brought a part of its records only. The run that loaded
+                    // it learned nothing from it, and neither may this one: a third of an hour's records taken as that
+                    // hour's usual share would let every later download of a third pass as whole. The flag is not kept
+                    // in the control table; the note in the window's row is.
+                    if (w.LastError != null && w.LastError.StartsWith(FailedSearchNote, StringComparison.Ordinal)) w.FromFailedSearch = true;
+                    ObserveCount(lane, w, w.RowsLoaded.Value);
+                    lane.LoadedAny = true;
+                }
+            }
+            // The newest searches first, where the caller asked: a new load of one lane whose volume it gave, and whose
+            // share of the counts is known (a lane with neither already sends one search before the rest).
+            if (_o.ProbeSearches > 0 && existing.Count == 0 && _lanes.Count == 1 && _lanes[0].Density > 0 && _o.ReportedCountRatio > 0)
+            {
+                _lanes[0].ProbeLeft = _o.ProbeSearches;
+                Log("INFO", string.Format(CultureInfo.InvariantCulture,
+                    "The newest {0} search(es) are sent first; the rest of the range is planned from what they find.", _o.ProbeSearches));
             }
             if (_o.ReportedCountRatio > 0 && _o.ReportedCountRatio < 0.95)
                 Log("INFO", string.Format(CultureInfo.InvariantCulture,
@@ -1585,6 +1673,13 @@ namespace AuditSearch
                         next = PlanNext(lane);
                         await _store.InsertAsync(next, ct).ConfigureAwait(false);
                         _windows[next.WindowId] = next;
+                        if (lane.ProbeLeft > 0)
+                        {
+                            lane.Probes.Add(next);
+                            Interlocked.Increment(ref _probesSent);
+                            // The last of them is out, or the range is used up: wait for their counts.
+                            if (--lane.ProbeLeft == 0 || lane.Cursor <= _o.RangeStartUtc) { lane.ProbeLeft = 0; lane.ProbeWait = true; }
+                        }
                     }
                     else break;
 
@@ -1648,6 +1743,20 @@ namespace AuditSearch
             foreach (var l in _lanes)
             {
                 if (l.Cursor <= _o.RangeStartUtc) continue;
+                if (l.ProbeWait)
+                {
+                    // The searches sent first are still being run (or a half of one over the record limit is): the
+                    // rest is not planned until every one has said what it found.
+                    if (l.InFlight > 0)
+                    {
+                        if (!l.ProbeWaitFrom.HasValue) l.ProbeWaitFrom = DateTime.UtcNow;
+                        if (_o.ProbeWaitMinutes <= 0 || (DateTime.UtcNow - l.ProbeWaitFrom.Value).TotalMinutes < _o.ProbeWaitMinutes) continue;
+                        Log("WARN", string.Format(CultureInfo.InvariantCulture,
+                            "{0} of the searches sent first still running after {1:0.##} minutes: the rest of the range is not kept waiting for it.", l.InFlight, _o.ProbeWaitMinutes));
+                    }
+                    l.ProbeWait = false;
+                    ProbesAnswered(l);
+                }
                 if (l.VerifyingShort)
                 {
                     if (l.InFlight > 0 || Measuring(l) || !_resplitShort.IsEmpty) continue;
@@ -1668,6 +1777,36 @@ namespace AuditSearch
                 if (left > bestLeft) { best = l; bestLeft = left; }
             }
             return best;
+        }
+
+        // The searches sent first have all been answered: the rest of the range is sized from the busier of them, by
+        // Microsoft's count, so a day busier than the source's recent loads is not planned in searches over the limit.
+        // Never from less than the caller gave: the newest hours can be quiet ones, and say nothing of the day before.
+        void ProbesAnswered(LaneState l)
+        {
+            double busiest = -1, hours = 0; long found = 0;
+            foreach (var p in l.Probes)
+            {
+                // A search over the record limit was split: its halves say what its hours hold.
+                var parts = p.Status == WindowStatus.Split ? _windows.Values.Where(w => w.ParentWindowId == p.WindowId).ToList() : new List<AuditWindow> { p };
+                foreach (var w in parts)
+                {
+                    if (!w.ApproxRecords.HasValue || w.Hours <= 0) continue;
+                    found += w.ApproxRecords.Value; hours += w.Hours;
+                    busiest = Math.Max(busiest, w.ApproxRecords.Value / w.Hours);
+                }
+            }
+            double given = Math.Max(0, _o.SeedRecordsPerHour);
+            Volatile.Write(ref l.Density, Math.Max(given, busiest));
+            if (busiest < 0)
+            {
+                Log("INFO", string.Format(CultureInfo.InvariantCulture,
+                    "The searches sent first gave no count: the rest of the range is planned for the {0:N0} an hour the source's recent loads brought.", given));
+                return;
+            }
+            Log("INFO", string.Format(CultureInfo.InvariantCulture,
+                "The searches sent first found ~{0:N0} records in {1:N1} h ({2:N0} an hour at the busiest, {3:N0} expected from the source's recent loads): the rest of the range is planned for {4:N0} an hour.",
+                found, hours, Math.Max(0, busiest), given, Math.Max(given, busiest)));
         }
 
         bool Measuring(LaneState l) =>
@@ -2009,9 +2148,29 @@ namespace AuditSearch
                 }
                 finally
                 {
+                    _downloading.TryRemove(w.WindowId, out _);
                     Interlocked.Decrement(ref _downloadingNow);
                 }
             }
+        }
+
+        // Whether a download leaves the streams to others for now: more searches are downloading than there are
+        // streams, and as many as there are streams are further along than this one (by records so far, the older
+        // search first where they are level).
+        bool MustYield(AttemptState st)
+        {
+            if (!_o.FavorFurthestDownloads) return false;
+            int streams = _limiter.Limit;
+            if (_downloading.Count <= streams) return false;
+            long mine = Volatile.Read(ref st.Rows);
+            int ahead = 0;
+            foreach (var other in _downloading.Values)
+            {
+                if (ReferenceEquals(other, st)) continue;
+                long rows = Volatile.Read(ref other.Rows);
+                if (rows > mine || (rows == mine && other.Window.WindowId < st.Window.WindowId)) ahead++;
+            }
+            return ahead >= streams;
         }
 
         async Task DownloadWindowAsync(AuditWindow w, CancellationToken ct)
@@ -2021,6 +2180,7 @@ namespace AuditSearch
             await _store.UpdateAsync(w, ct).ConfigureAwait(false);
 
             var st = new AttemptState(w, w.Attempts);
+            _downloading[w.WindowId] = st;
             string baseUrl = _o.GraphBaseUrl + "/v1.0/security/auditLog/queries/" + w.QueryId + "/records";
             string url = _useTop ? baseUrl + "?$top=" + _o.PageSize.ToString(CultureInfo.InvariantCulture) : baseUrl;
             bool firstPage = true;
@@ -2031,7 +2191,7 @@ namespace AuditSearch
                 JsonDocument doc;
                 try
                 {
-                    doc = await GetPageAsync(url, ct).ConfigureAwait(false);
+                    doc = await GetPageAsync(url, ct, st).ConfigureAwait(false);
                 }
                 catch (GraphRequestException gx) when (firstPage && gx.StatusCode == 400 && _useTop)
                 {
@@ -2061,7 +2221,7 @@ namespace AuditSearch
                             }
                         }
                     }
-                    st.Rows += n;
+                    Volatile.Write(ref st.Rows, st.Rows + n);
                     Interlocked.Add(ref _rowsDownloaded, n);
                     Interlocked.Increment(ref _pages);
 
@@ -2078,7 +2238,7 @@ namespace AuditSearch
 
             // Fallback truncation check when the service did not report the cap flag.
             long cap = w.RecordCap > 0 ? w.RecordCap : _o.AssumedRecordCap;
-            double usual = Volatile.Read(ref LaneOf(w).CountRatio);
+            double usual = UsualShare(w);
             if (IsAtCapUnreported(w, st.Rows, cap, usual) && w.Hours > _o.MinWindowHours * 2)
             {
                 Log("WARN", string.Format(CultureInfo.InvariantCulture,
@@ -2118,6 +2278,7 @@ namespace AuditSearch
              (_windows.TryGetValue(w.ParentWindowId.Value, out var p) && p.LastError != null && p.LastError.StartsWith(ShortSplitReason, StringComparison.Ordinal)));
 
         const string ShortSplitReason = "fewer records downloaded than the search reported";
+        const string FailedSearchNote = "loaded from a search Microsoft marked failed";   // read back when a load is resumed
 
         /// <summary>
         /// A download that may have been cut off at the record cap with nothing from the service to say so: no cap flag,
@@ -2147,6 +2308,92 @@ namespace AuditSearch
         /// <summary>Downloaded of reported, as a share; 0 when too little was reported to tell.</summary>
         internal static double RatioOf(long rows, long reported) => reported < MinCountToLearn ? 0 : ClampRatio((double)rows / reported);
 
+        public const long HourPriorCount = 500000;   // what the source's share weighs in each hour of the day, beside that hour's own count
+        public const double HourTeachMaxHours = 6;   // a longer search says nothing of one hour of the day, and is not counted by hour
+        public const double HourJudgeMaxHours = 4;   // in a longer search the hours' shares, weighed by time, are no measure on their own
+
+        /// <summary>
+        /// The share of each hour of the day (UTC) in a search's range, 24 values that add up to 1: a search from
+        /// 22:30 to 01:00 is 0.2 in hour 22 and 0.4 in each of hours 23 and 0.
+        /// </summary>
+        public static double[] HourShares(DateTime startUtc, DateTime endUtc)
+        {
+            var share = new double[24];
+            double total = (endUtc - startUtc).TotalMinutes;
+            if (total <= 0) return share;
+            if (total >= 24 * 60 * 30) { for (int h = 0; h < 24; h++) share[h] = 1.0 / 24; return share; }   // a month or more: every hour alike
+            var at = startUtc;
+            while (at < endUtc)
+            {
+                var next = new DateTime(at.Year, at.Month, at.Day, at.Hour, 0, 0, at.Kind).AddHours(1);
+                if (next > endUtc) next = endUtc;
+                share[at.Hour] += (next - at).TotalMinutes / total;
+                at = next;
+            }
+            return share;
+        }
+
+        /// <summary>
+        /// The share of its count a search of these hours usually comes to: for each hour of the day it covers, that
+        /// hour's own share (what earlier loads kept, priorReported and priorRows, plus what this load has counted),
+        /// with the source's share (sourceRatio) weighing as HourPriorCount records beside it, so an hour with little
+        /// counted stays at the source's share. Any array may be null. Between 40% and 100%, as every share is.
+        /// The hours are weighed by time, as how many records each brought is not known. In a search of over
+        /// HourJudgeMaxHours that crosses from quiet hours (nearly all of their count) into busy ones (two thirds of
+        /// it), the few records of the quiet hours then weigh as much as the many of the busy ones: a whole download
+        /// was judged short, and searched again at every load. There the share is the source's own where that is lower,
+        /// but never under the lowest of its hours: weighed by records, it cannot be under that.
+        /// </summary>
+        public static double UsualShareOf(DateTime startUtc, DateTime endUtc, double sourceRatio, long[] priorReported, long[] priorRows, double[] seenReported, double[] seenRows)
+        {
+            double byTime = ShareByTime(startUtc, endUtc, sourceRatio, priorReported, priorRows, seenReported, seenRows, out double lowest);
+            if ((endUtc - startUtc).TotalHours <= HourJudgeMaxHours) return byTime;
+            return Math.Min(byTime, Math.Max(ClampRatio(sourceRatio), ClampRatio(lowest)));
+        }
+
+        // The shares of a search's hours weighed by time, and the lowest of them.
+        static double ShareByTime(DateTime startUtc, DateTime endUtc, double sourceRatio, long[] priorReported, long[] priorRows, double[] seenReported, double[] seenRows, out double lowest)
+        {
+            double source = ClampRatio(sourceRatio);
+            var hours = HourShares(startUtc, endUtc);
+            double share = 0, weight = 0;
+            lowest = 1;
+            for (int h = 0; h < 24; h++)
+            {
+                if (hours[h] <= 0) continue;
+                double reported = 0, rows = 0;
+                if (priorReported != null && priorRows != null && priorReported.Length == 24 && priorRows.Length == 24 && priorReported[h] > 0)
+                {
+                    reported += priorReported[h];
+                    rows += Math.Max(0, Math.Min(priorRows[h], priorReported[h]));
+                }
+                if (seenReported != null && seenRows != null) { reported += seenReported[h]; rows += seenRows[h]; }
+                double ofHour = (rows + HourPriorCount * source) / (reported + HourPriorCount);
+                lowest = Math.Min(lowest, ofHour);
+                share += hours[h] * ofHour;
+                weight += hours[h];
+            }
+            if (weight <= 0) lowest = source;
+            return weight <= 0 ? source : ClampRatio(share / weight);
+        }
+
+        // What a search's download is held against: the usual share of the hours of the day it covers, in its lane.
+        double UsualShare(AuditWindow w)
+        {
+            var lane = LaneOf(w);
+            double source = Volatile.Read(ref lane.CountRatio);
+            lock (lane) return UsualShareOf(w.StartUtc, w.EndUtc, source, _o.HourCountReported, _o.HourCountRows, lane.HourReported, lane.HourRows);
+        }
+
+        // The two other shares a search could be held to: the source's own, and its hours' weighed by time only. A
+        // download kept although it is short by one of them is said in the log, with both numbers.
+        (double Source, double ByTime) OtherShares(AuditWindow w)
+        {
+            var lane = LaneOf(w);
+            double source = ClampRatio(Volatile.Read(ref lane.CountRatio));
+            lock (lane) return (source, ShareByTime(w.StartUtc, w.EndUtc, source, _o.HourCountReported, _o.HourCountRows, lane.HourReported, lane.HourRows, out _));
+        }
+
         // A loaded search teaches the lane what share of a count its downloads come to. Only searches that were kept
         // count: one whose download was short was searched again as two halves, and it is the halves, which bring the
         // same hours back, that say whether records were missing (their share is near 1) or the count ran high (it is
@@ -2157,6 +2404,14 @@ namespace AuditSearch
             long reported = Interlocked.Add(ref lane.CountedReported, w.ApproxRecords.Value);
             long got = Interlocked.Add(ref lane.CountedRows, Math.Min(rows, w.ApproxRecords.Value));
             Volatile.Write(ref lane.CountRatio, ClampRatio((double)got / reported));
+            if (w.Hours > HourTeachMaxHours) return;
+            var hours = HourShares(w.StartUtc, w.EndUtc);
+            lock (lane)
+                for (int h = 0; h < 24; h++)
+                {
+                    lane.HourReported[h] += hours[h] * w.ApproxRecords.Value;
+                    lane.HourRows[h] += hours[h] * Math.Min(rows, w.ApproxRecords.Value);
+                }
         }
 
         static RowBatch NewBatch(AttemptState st) => new RowBatch { State = st, Rows = new List<object[]>() };
@@ -2175,12 +2430,13 @@ namespace AuditSearch
             }
         }
 
-        async Task<JsonDocument> GetPageAsync(string url, CancellationToken ct)
+        async Task<JsonDocument> GetPageAsync(string url, CancellationToken ct, AttemptState st)
         {
             int transient = 0;
+            Func<bool> mustYield = () => MustYield(st);
             while (true)
             {
-                await _limiter.WaitAsync(ct).ConfigureAwait(false);
+                await _limiter.WaitAsync(ct, mustYield).ConfigureAwait(false);
                 long tv = Interlocked.Read(ref _tokenVersion);
                 HttpResponseMessage resp = null;
                 // Each page has a time limit of its own, body included. HttpClient's timeout ends once the
@@ -2409,7 +2665,7 @@ namespace AuditSearch
             if (w.FromFailedSearch)
             {
                 w.LastError = string.Format(CultureInfo.InvariantCulture,
-                    "loaded from a search Microsoft marked failed: ~{0:N0} records reported, {1:N0} loaded", w.ApproxRecords ?? 0, st.Rows);
+                    FailedSearchNote + ": ~{0:N0} records reported, {1:N0} loaded", w.ApproxRecords ?? 0, st.Rows);
                 if (w.ApproxRecords.HasValue && st.Rows < w.ApproxRecords.Value * 0.9)
                     Log("WARN", w + ": " + w.LastError + ". Fewer than reported: those hours may be incomplete. The next -Incremental run searches them again if they are inside its -LookbackHours (RUNBOOK section 8).");
             }
@@ -2418,7 +2674,8 @@ namespace AuditSearch
             // search, Copilot and Entra alike. Without this, a fresh run plans every
             // window at InitialWindowHours and only a restart (which reads the last
             // loaded window) lets them grow.
-            double usual = Volatile.Read(ref LaneOf(w).CountRatio);
+            double usual = UsualShare(w);
+            var other = OtherShares(w);   // both before this download is counted in them
             ObserveCount(LaneOf(w), w, st.Rows);
             LaneOf(w).LoadedAny = true;
             if (!w.ApproxRecords.HasValue) ObserveDensity(w, st.Rows);
@@ -2430,6 +2687,18 @@ namespace AuditSearch
                 w.LastError = string.Format(CultureInfo.InvariantCulture, "~{0:N0} records reported, {1:N0} downloaded", w.ApproxRecords.Value, st.Rows);
                 Log("WARN", w + ": " + w.LastError + " (" + (100.0 * st.Rows / w.ApproxRecords.Value).ToString("N0", CultureInfo.InvariantCulture) +
                     "%)" + (HalfOfShortSplit(w) ? ", after searching again in halves" : ", at the smallest window") + ". Microsoft's count is approximate and can run high; check these hours if the gap matters.");
+            }
+            // Whole by the bar of its own hours, but not by the source's. Those hours may simply come to less of their
+            // count; or downloads cut short have taught them so, one after another, and each made room for the next.
+            // Nothing else would say so: the bar only moves.
+            else if (IsShortDownload(w, st.Rows, Math.Max(other.Source, other.ByTime)))
+            {
+                w.LastError = string.Format(CultureInfo.InvariantCulture, "~{0:N0} records reported, {1:N0} downloaded", w.ApproxRecords.Value, st.Rows);
+                bool bySource = IsShortDownload(w, st.Rows, other.Source);
+                Log(bySource ? "WARN" : "INFO", string.Format(CultureInfo.InvariantCulture,
+                    bySource ? "{0}: {1} ({2:N0}%). Kept, as searches of these hours usually come to {3:N0}% of their count; the source as a whole comes to {4:N0}%, and by that this one is short. If the same hours show this at every load, compare one of them with Purview's own export."
+                             : "{0}: {1} ({2:N0}%). Kept: it crosses quiet and busy hours, whose shares differ, and is held to {3:N0}%. Weighed by time alone they come to {4:N0}%, and by that it is short.",
+                    w, w.LastError, 100.0 * st.Rows / w.ApproxRecords.Value, 100 * usual, 100 * (bySource ? other.Source : other.ByTime)));
             }
             var paths = st.Walk.Paths();
             if (paths != null && _store is IFieldPathStore fp) await fp.FinishAsync(w, st.Attempt, paths, ct).ConfigureAwait(false);

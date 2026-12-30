@@ -31,39 +31,71 @@ footer { padding: 12px 24px; color: var(--muted); border-top: 1px solid var(--li
 h1 { font-size: 22px; margin: 0 0 6px; font-weight: 600; }
 h2 { font-size: 16px; margin: 28px 0 8px; font-weight: 600; }
 .lede { color: var(--muted); margin: 0 0 16px; max-width: 90ch; }
-/* Activities - friendly names lists only the groups of the workload chosen, as it is chosen. No script: the page sends every
-   service's kinds, each service's option and its group of kinds share a number (data-n), and the chosen option hides
-   the other groups. Past 30 services every group stays shown. "Every service" shows them all. */
-.filters:has(select[name="Source"] option[data-n="1"]:checked) select[name="Kind"] optgroup:not([data-n="1"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="2"]:checked) select[name="Kind"] optgroup:not([data-n="2"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="3"]:checked) select[name="Kind"] optgroup:not([data-n="3"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="4"]:checked) select[name="Kind"] optgroup:not([data-n="4"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="5"]:checked) select[name="Kind"] optgroup:not([data-n="5"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="6"]:checked) select[name="Kind"] optgroup:not([data-n="6"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="7"]:checked) select[name="Kind"] optgroup:not([data-n="7"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="8"]:checked) select[name="Kind"] optgroup:not([data-n="8"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="9"]:checked) select[name="Kind"] optgroup:not([data-n="9"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="10"]:checked) select[name="Kind"] optgroup:not([data-n="10"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="11"]:checked) select[name="Kind"] optgroup:not([data-n="11"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="12"]:checked) select[name="Kind"] optgroup:not([data-n="12"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="13"]:checked) select[name="Kind"] optgroup:not([data-n="13"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="14"]:checked) select[name="Kind"] optgroup:not([data-n="14"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="15"]:checked) select[name="Kind"] optgroup:not([data-n="15"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="16"]:checked) select[name="Kind"] optgroup:not([data-n="16"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="17"]:checked) select[name="Kind"] optgroup:not([data-n="17"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="18"]:checked) select[name="Kind"] optgroup:not([data-n="18"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="19"]:checked) select[name="Kind"] optgroup:not([data-n="19"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="20"]:checked) select[name="Kind"] optgroup:not([data-n="20"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="21"]:checked) select[name="Kind"] optgroup:not([data-n="21"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="22"]:checked) select[name="Kind"] optgroup:not([data-n="22"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="23"]:checked) select[name="Kind"] optgroup:not([data-n="23"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="24"]:checked) select[name="Kind"] optgroup:not([data-n="24"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="25"]:checked) select[name="Kind"] optgroup:not([data-n="25"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="26"]:checked) select[name="Kind"] optgroup:not([data-n="26"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="27"]:checked) select[name="Kind"] optgroup:not([data-n="27"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="28"]:checked) select[name="Kind"] optgroup:not([data-n="28"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="29"]:checked) select[name="Kind"] optgroup:not([data-n="29"]) { display: none; }
-.filters:has(select[name="Source"] option[data-n="30"]:checked) select[name="Kind"] optgroup:not([data-n="30"]) { display: none; }
+/* Activities - friendly names lists only the groups of the workloads ticked, as they are ticked, and Record types only
+   the types those workloads hold. No script: the page sends every workload's groups and types, each workload's box and
+   its group share a number (data-n), a record type carries the numbers of the workloads that hold it (data-w), and a
+   ticked box shows what is its own. With no box ticked everything is listed. A record type that is ticked stays listed. */
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="1"]:checked)) select[name="Kind"] optgroup[data-n="1"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="2"]:checked)) select[name="Kind"] optgroup[data-n="2"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="3"]:checked)) select[name="Kind"] optgroup[data-n="3"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="4"]:checked)) select[name="Kind"] optgroup[data-n="4"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="5"]:checked)) select[name="Kind"] optgroup[data-n="5"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="6"]:checked)) select[name="Kind"] optgroup[data-n="6"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="7"]:checked)) select[name="Kind"] optgroup[data-n="7"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="8"]:checked)) select[name="Kind"] optgroup[data-n="8"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="9"]:checked)) select[name="Kind"] optgroup[data-n="9"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="10"]:checked)) select[name="Kind"] optgroup[data-n="10"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="11"]:checked)) select[name="Kind"] optgroup[data-n="11"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="12"]:checked)) select[name="Kind"] optgroup[data-n="12"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="13"]:checked)) select[name="Kind"] optgroup[data-n="13"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="14"]:checked)) select[name="Kind"] optgroup[data-n="14"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="15"]:checked)) select[name="Kind"] optgroup[data-n="15"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="16"]:checked)) select[name="Kind"] optgroup[data-n="16"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="17"]:checked)) select[name="Kind"] optgroup[data-n="17"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="18"]:checked)) select[name="Kind"] optgroup[data-n="18"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="19"]:checked)) select[name="Kind"] optgroup[data-n="19"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="20"]:checked)) select[name="Kind"] optgroup[data-n="20"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="21"]:checked)) select[name="Kind"] optgroup[data-n="21"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="22"]:checked)) select[name="Kind"] optgroup[data-n="22"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="23"]:checked)) select[name="Kind"] optgroup[data-n="23"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="24"]:checked)) select[name="Kind"] optgroup[data-n="24"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="25"]:checked)) select[name="Kind"] optgroup[data-n="25"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="26"]:checked)) select[name="Kind"] optgroup[data-n="26"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="27"]:checked)) select[name="Kind"] optgroup[data-n="27"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="28"]:checked)) select[name="Kind"] optgroup[data-n="28"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="29"]:checked)) select[name="Kind"] optgroup[data-n="29"] { display: none; }
+.filters:has(input[name="Source"]:checked):not(:has(input[name="Source"][data-n="30"]:checked)) select[name="Kind"] optgroup[data-n="30"] { display: none; }
+.filters:has(input[name="Source"]:checked) label.rt:not(:has(input:checked)) { display: none; }
+.filters:has(input[name="Source"][data-n="1"]:checked) label.rt[data-w~="1"] { display: flex; }
+.filters:has(input[name="Source"][data-n="2"]:checked) label.rt[data-w~="2"] { display: flex; }
+.filters:has(input[name="Source"][data-n="3"]:checked) label.rt[data-w~="3"] { display: flex; }
+.filters:has(input[name="Source"][data-n="4"]:checked) label.rt[data-w~="4"] { display: flex; }
+.filters:has(input[name="Source"][data-n="5"]:checked) label.rt[data-w~="5"] { display: flex; }
+.filters:has(input[name="Source"][data-n="6"]:checked) label.rt[data-w~="6"] { display: flex; }
+.filters:has(input[name="Source"][data-n="7"]:checked) label.rt[data-w~="7"] { display: flex; }
+.filters:has(input[name="Source"][data-n="8"]:checked) label.rt[data-w~="8"] { display: flex; }
+.filters:has(input[name="Source"][data-n="9"]:checked) label.rt[data-w~="9"] { display: flex; }
+.filters:has(input[name="Source"][data-n="10"]:checked) label.rt[data-w~="10"] { display: flex; }
+.filters:has(input[name="Source"][data-n="11"]:checked) label.rt[data-w~="11"] { display: flex; }
+.filters:has(input[name="Source"][data-n="12"]:checked) label.rt[data-w~="12"] { display: flex; }
+.filters:has(input[name="Source"][data-n="13"]:checked) label.rt[data-w~="13"] { display: flex; }
+.filters:has(input[name="Source"][data-n="14"]:checked) label.rt[data-w~="14"] { display: flex; }
+.filters:has(input[name="Source"][data-n="15"]:checked) label.rt[data-w~="15"] { display: flex; }
+.filters:has(input[name="Source"][data-n="16"]:checked) label.rt[data-w~="16"] { display: flex; }
+.filters:has(input[name="Source"][data-n="17"]:checked) label.rt[data-w~="17"] { display: flex; }
+.filters:has(input[name="Source"][data-n="18"]:checked) label.rt[data-w~="18"] { display: flex; }
+.filters:has(input[name="Source"][data-n="19"]:checked) label.rt[data-w~="19"] { display: flex; }
+.filters:has(input[name="Source"][data-n="20"]:checked) label.rt[data-w~="20"] { display: flex; }
+.filters:has(input[name="Source"][data-n="21"]:checked) label.rt[data-w~="21"] { display: flex; }
+.filters:has(input[name="Source"][data-n="22"]:checked) label.rt[data-w~="22"] { display: flex; }
+.filters:has(input[name="Source"][data-n="23"]:checked) label.rt[data-w~="23"] { display: flex; }
+.filters:has(input[name="Source"][data-n="24"]:checked) label.rt[data-w~="24"] { display: flex; }
+.filters:has(input[name="Source"][data-n="25"]:checked) label.rt[data-w~="25"] { display: flex; }
+.filters:has(input[name="Source"][data-n="26"]:checked) label.rt[data-w~="26"] { display: flex; }
+.filters:has(input[name="Source"][data-n="27"]:checked) label.rt[data-w~="27"] { display: flex; }
+.filters:has(input[name="Source"][data-n="28"]:checked) label.rt[data-w~="28"] { display: flex; }
+.filters:has(input[name="Source"][data-n="29"]:checked) label.rt[data-w~="29"] { display: flex; }
+.filters:has(input[name="Source"][data-n="30"]:checked) label.rt[data-w~="30"] { display: flex; }
 .held { margin: -8px 0 16px; font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; }
 .muted { color: var(--muted); font-weight: 400; font-size: 14px; }
 .hint { color: var(--muted); font-size: 12.5px; max-width: 110ch; }
@@ -117,6 +149,7 @@ tbody tr:hover { background: var(--head); }
 .filters .moment label { flex: 0 0 auto; min-width: 0; }
 .choices { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 10px; }
 .choices .hint { flex-basis: 100%; margin: 0 0 4px; }
+.choices .groupname { flex-basis: 100%; font-size: 12.5px; color: var(--muted); }
 .filters label.check { flex: 0 1 auto; min-width: 0; flex-direction: row; align-items: center; gap: 6px; color: var(--ink); font-size: 13.5px; }
 .count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .saved ul, .facets ul { list-style: none; margin: 0; padding: 0; }
@@ -167,3 +200,18 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); tex
 .grantform output { font-size: 14px; color: var(--ink); min-height: 32px; padding: 6px 0; }
 .grantform:has(select[name="type"] option[value="Org"]:checked) .onerole { display: flex; }
 .grantform:has(select[name="type"] option[value="Org"]:checked) .rolelist { display: none; }
+
+/* Admin: the load in progress and the purge that is running (Health), and the load settings. */
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px; margin: 0 0 16px; max-width: 120ch; }
+.panel h2 { margin-top: 0; }
+.panel .fields { border: 0; padding: 0; margin: 8px 0; background: none; }
+form.setting { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+form.setting .state { flex-basis: 100%; }
+form.setting input.number { width: 120px; }
+form.setting .unit { color: var(--muted); }
+table.settings td.what { min-width: 34ch; max-width: 70ch; }
+table.settings td:nth-child(2) { min-width: 32ch; }
+td.how { min-width: 40ch; max-width: 70ch; overflow-wrap: anywhere; }
+table.settings .help { margin: 4px 0 0; }
+.i { display: inline-block; width: 15px; height: 15px; line-height: 15px; border-radius: 50%; border: 1px solid var(--muted); text-align: center; font-size: 11px; font-weight: 600; font-style: normal; }
+.inline label.override { gap: 6px; }

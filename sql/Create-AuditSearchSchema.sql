@@ -17,7 +17,8 @@
       audit.AuditRecord      the records: one row per RecordId, raw JSON gzip-compressed
       audit.PipelineSetting  settings, one row each; audit.SettingInt / audit.ReportingTimeZone read them
       audit.PipelineRun      one row per pipeline run, audit.PipelineRunStep one per step
-      audit.PurgeRun         one row per retention purge
+      audit.PurgeRun         one row per retention purge: how far it got, and how it ended
+      audit.PurgeUnfinished  one row per source while a purge has deleted records and not yet all their field rows
 
     Design decisions:
 
@@ -75,6 +76,20 @@ BEGIN
 END;
 GO
 
+/*  1 for an index of the record table that an administrator dropped on purpose (audit.usp_SetRecordIndex,
+    tools/Set-AuditSearchIndexes.ps1). The setting RecordIndexesLeftOut lists them, comma-separated, and
+    nothing in this script builds one that is listed: an index is put back only by the same procedure. Not
+    set, which is every database until someone drops one: every index is built as before. */
+CREATE OR ALTER FUNCTION audit.RecordIndexLeftOut (@IndexName SYSNAME)
+RETURNS BIT
+AS
+BEGIN
+    RETURN CASE WHEN EXISTS (SELECT 1 FROM audit.PipelineSetting AS p
+                             CROSS APPLY STRING_SPLIT(p.Value, N',') AS k
+                             WHERE p.Name = N'RecordIndexesLeftOut' AND LTRIM(RTRIM(k.value)) = @IndexName) THEN 1 ELSE 0 END;
+END;
+GO
+
 /*  The retention boundary: a record created before it is not loaded, not kept
     and not shown. RetentionDays is 180 unless set, which is as long as Purview
     itself keeps these records; a value outside 1 to 180 is read as 180
@@ -118,8 +133,9 @@ IF OBJECT_ID(N'audit.Source', N'U') IS NULL
     );
 GO
 
-/*  The sources as shipped. A row is added only when its key is missing: a
-    source someone changed or switched off stays as they left it. */
+/*  The sources switched on as shipped. A row is added only when its key is
+    missing: a source someone changed or switched off stays as they left it.
+    Four more are offered switched off, below. */
 INSERT INTO audit.Source (SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, SortOrder, Note)
 SELECT v.SourceKey, v.DisplayName, v.Services, v.RecordTypes, v.Operations, v.RequiredService, v.SortOrder, v.Note
 FROM (VALUES
@@ -137,6 +153,28 @@ FROM (VALUES
         NULL, 50, N'Copilot Studio authoring: agents created, published, shared, changed and deleted.')
 ) AS v (SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, SortOrder, Note)
 WHERE NOT EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey);
+GO
+
+/*  Sources offered switched off: OneDrive, Teams, Exchange and Entra ID. A row is added only when its key is
+    missing AND no source already asks for that service by itself, so a source someone added by hand, under this
+    key or another, stays as they made it and gets no twin. Off as added: each takes its share of the day's audit
+    searches and of the disk once it is switched on (Admin > Sources, or tools/Set-AuditSearchSource.ps1 -Enable),
+    and Exchange and Entra ID are large in most tenants. RequiredService keeps only the records whose own service
+    is the one named. OneDrive keeps personal sites (ExcludePersonalSites stays 0): they are where its records are. */
+INSERT INTO audit.Source (SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, SortOrder, Enabled, Note)
+SELECT v.SourceKey, v.DisplayName, v.Services, NULL, NULL, v.RequiredService, v.SortOrder, 0, v.Note
+FROM (VALUES
+    ('OneDrive', N'OneDrive', N'OneDrive', 'OneDrive', 60,
+        N'Off as shipped. Every record whose service is OneDrive: files, sharing and sync on personal sites. Records on a personal site that Microsoft labels SharePoint are in neither source.'),
+    ('Teams', N'Microsoft Teams', N'MicrosoftTeams', 'MicrosoftTeams', 70,
+        N'Off as shipped. Every record whose service is MicrosoftTeams: teams, channels, members, meetings, chats, apps.'),
+    ('Exchange', N'Exchange Online', N'Exchange', 'Exchange', 80,
+        N'Off as shipped. Every record whose service is Exchange: mailbox activity and admin changes. Large: read the rule for MailItemsAccessed before switching it on.'),
+    ('Entra', N'Microsoft Entra ID', N'AzureActiveDirectory', 'AzureActiveDirectory', 90,
+        N'Off as shipped. Every record whose service is AzureActiveDirectory: sign-ins and directory changes. Large in most tenants.')
+) AS v (SourceKey, DisplayName, Services, RequiredService, SortOrder, Note)
+WHERE NOT EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey)
+  AND NOT EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.Services = v.Services AND s.RecordTypes IS NULL AND s.Operations IS NULL);
 GO
 
 /* Skip ahead: the source's next load starts no earlier than this (tools/Set-AuditSearchSource.ps1 -StartDaysBack),
@@ -172,6 +210,65 @@ IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJE
         CHECK (SourceKey COLLATE Latin1_General_100_BIN2 LIKE '[A-Za-z]%'
                AND SourceKey COLLATE Latin1_General_100_BIN2 NOT LIKE '%[^A-Za-z0-9_]%'
                AND CHARINDEX('__', SourceKey) = 0);
+GO
+
+/*  A source's own retention, in days: NULL keeps its records as long as the setting RetentionDays says, which is
+    every source as installed. A source can be kept shorter than the setting, never longer: RetentionDays stays the
+    outer boundary that the load, the search and the whole-day purge go by, and a value above it is read as the
+    setting. The purge deletes each source's records past its own boundary (audit.SourceRetentionCutoffUtc). */
+IF COL_LENGTH(N'audit.Source', N'RetentionDays') IS NULL
+    ALTER TABLE audit.Source ADD RetentionDays INT NULL CONSTRAINT CK_Source_Retention CHECK (RetentionDays IS NULL OR RetentionDays BETWEEN 1 AND 180);
+GO
+
+/* The days a source's records are kept: its own RetentionDays where that is set and no more than the setting,
+   else the setting. A key that is no source gets the setting. */
+CREATE OR ALTER FUNCTION audit.SourceRetentionDays (@SourceKey VARCHAR(32))
+RETURNS INT
+AS
+BEGIN
+    DECLARE @days INT = audit.SettingInt(N'RetentionDays', 180);
+    IF @days < 1 OR @days > 180 SET @days = 180;
+    DECLARE @own INT = (SELECT RetentionDays FROM audit.Source WHERE SourceKey = @SourceKey);
+    RETURN CASE WHEN @own >= 1 AND @own < @days THEN @own ELSE @days END;
+END;
+GO
+
+/* A source's retention boundary: never earlier than audit.RetentionCutoffUtc(). */
+CREATE OR ALTER FUNCTION audit.SourceRetentionCutoffUtc (@SourceKey VARCHAR(32))
+RETURNS DATETIME2(0)
+AS
+BEGIN
+    RETURN DATEADD(DAY, -audit.SourceRetentionDays(@SourceKey), SYSUTCDATETIME());
+END;
+GO
+
+/*  Records filed under the source that asks for them by name.
+    A source made of activity names alone (Operations, with no service and no record type: Copilot Studio as
+    shipped) asks for records that another source's search brings too: Copilot Studio's arrive among Power
+    Platform's record types. A record is its RecordId and is held once, by the load that met it first, so the
+    Copilot Studio source stayed empty while its records sat under Power Platform.
+
+    The setting SourcesFiledByOperation names such sources, comma-separated (N'CopilotStudio'). While a source
+    named there is switched on, the merge of any other source's load files the new records whose activity is
+    on that source's list under that source: its SourceKey, its field tables, its counts. Whichever load meets
+    a record first, it is held once and under the source that names its activity. An activity on two such
+    sources' lists goes to the first by key. Not set, which is every database until someone sets it: nothing is
+    filed elsewhere, and the merge asks no more than whether the setting is there. Records already held are
+    moved only by audit.usp_RefileRecordsByOperation. */
+CREATE OR ALTER FUNCTION audit.SourceOperationClaim ()
+RETURNS TABLE
+AS
+RETURN
+    SELECT o.Operation, MIN(s.SourceKey) AS SourceKey
+    FROM audit.PipelineSetting AS p
+    CROSS APPLY STRING_SPLIT(p.Value, N',') AS k
+    JOIN audit.Source AS s ON s.SourceKey = LTRIM(RTRIM(k.value)) AND s.Enabled = 1
+                          AND s.Services IS NULL AND s.RecordTypes IS NULL AND s.Operations IS NOT NULL
+    CROSS APPLY (SELECT DISTINCT CAST(LTRIM(RTRIM(x.value)) AS VARCHAR(128)) AS Operation
+                 FROM STRING_SPLIT(s.Operations, N',') AS x
+                 WHERE LTRIM(RTRIM(x.value)) <> N'') AS o
+    WHERE p.Name = N'SourcesFiledByOperation'
+    GROUP BY o.Operation;
 GO
 
 /*  What is left out as not relevant. A rule names a field and one value,
@@ -223,6 +320,52 @@ BEGIN
     WHERE EXISTS (SELECT 1 FROM audit.Source AS s WHERE s.SourceKey = v.SourceKey)
       AND NOT EXISTS (SELECT 1 FROM audit.ExclusionRule AS r WHERE r.Field = 'Operation' AND r.MatchValue = v.MatchValue AND (r.SourceKey IS NULL OR r.SourceKey = v.SourceKey));
     INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'NoiseRulesSeededUtc', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126));
+END;
+GO
+
+/*  Exchange's mail-read activity, offered as a rule that is OFF, as the noise rules above are. MailItemsAccessed is
+    written each time a mail item is read or synchronized: on one small tenant it was 120,528 of about 142,000
+    Exchange records in 180 days (85%). It is also the record an investigation of a broken-into mailbox reads to
+    say which mail was seen, so leaving it out is the customer's call, not the product's. Added once, under a mark
+    of its own, for the Exchange source that asks for the service Exchange, and only where no rule for the activity
+    is there already. The mark is set when that source is there, so a database whose Exchange source arrives
+    later is still offered the rule; after that a rule an administrator deleted is not put back. */
+IF NOT EXISTS (SELECT 1 FROM audit.PipelineSetting WHERE Name = N'ExchangeRulesSeededUtc')
+   AND EXISTS (SELECT 1 FROM audit.Source WHERE SourceKey = 'Exchange' AND Services = N'Exchange')
+BEGIN
+    INSERT INTO audit.ExclusionRule (SourceKey, Field, MatchValue, Enabled, Note)
+    SELECT s.SourceKey, 'Operation', N'MailItemsAccessed', 0,
+           N'Off as shipped. Mail read or synchronized: about 85% of Exchange records where measured. Switch on to leave it out; leave off where mailbox investigations need it.'
+    FROM audit.Source AS s
+    WHERE s.SourceKey = 'Exchange' AND s.Services = N'Exchange'
+      AND NOT EXISTS (SELECT 1 FROM audit.ExclusionRule AS r WHERE r.Field = 'Operation' AND r.MatchValue = N'MailItemsAccessed' AND (r.SourceKey IS NULL OR r.SourceKey = s.SourceKey));
+    INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'ExchangeRulesSeededUtc', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126));
+END;
+GO
+
+/*  Teams' noisy activities, offered as rules that are OFF, as the Exchange rule above is. Measured on one small
+    tenant over 180 days (7,563 Teams records): a session starting 24.1%, messages listed through the API 23.8%,
+    read receipts 16.6%, reactions 6.6%, a message read through the API 1.9%. MessagesListed and MessageRead are
+    also the record of an app reading chats in bulk, so leaving them out is the customer's call. Added once,
+    under a mark of their own, for the Teams source that asks for the service MicrosoftTeams, and only where no
+    rule for the activity is there already. The mark is set when that source is there, so a database whose
+    Teams source arrives later is still offered them; after that a rule an administrator deleted is not put back. */
+IF NOT EXISTS (SELECT 1 FROM audit.PipelineSetting WHERE Name = N'TeamsRulesSeededUtc')
+   AND EXISTS (SELECT 1 FROM audit.Source WHERE SourceKey = 'Teams' AND Services = N'MicrosoftTeams')
+BEGIN
+    INSERT INTO audit.ExclusionRule (SourceKey, Field, MatchValue, Enabled, Note)
+    SELECT s.SourceKey, 'Operation', v.MatchValue, 0, v.Note
+    FROM audit.Source AS s
+    CROSS JOIN (VALUES
+        (N'TeamsSessionStarted',        N'Off as shipped. A Teams session starting: 24.1% of Teams records where measured. Switch on to leave it out.'),
+        (N'MessagesListed',             N'Off as shipped. Messages listed through the API by an app or an administrator: 23.8% of Teams records where measured. Also the record of an app reading chats in bulk: leave off where that matters.'),
+        (N'MessageReadReceiptReceived', N'Off as shipped. Read receipts: 16.6% of Teams records where measured. Switch on to leave them out.'),
+        (N'ReactedToMessage',           N'Off as shipped. Reactions to messages: 6.6% of Teams records where measured. Switch on to leave them out.'),
+        (N'MessageRead',                N'Off as shipped. A message read through the API: 1.9% of Teams records where measured. Also the record of an app reading chats: leave off where that matters.')
+    ) AS v (MatchValue, Note)
+    WHERE s.SourceKey = 'Teams' AND s.Services = N'MicrosoftTeams'
+      AND NOT EXISTS (SELECT 1 FROM audit.ExclusionRule AS r WHERE r.Field = 'Operation' AND r.MatchValue = v.MatchValue AND (r.SourceKey IS NULL OR r.SourceKey = s.SourceKey));
+    INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'TeamsRulesSeededUtc', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 126));
 END;
 GO
 
@@ -436,20 +579,27 @@ GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'UX_AuditRecord_RecordId')
     CREATE UNIQUE INDEX UX_AuditRecord_RecordId ON audit.AuditRecord (RecordId) WITH (DATA_COMPRESSION = PAGE);
 GO
-/* What people search by. Each ends in CreatedUtc, so a filter and a date range are one seek. */
+/* What people search by. Each ends in CreatedUtc, so a filter and a date range are one seek. Each is also written
+   by every merge, and on a busy installation some are hardly read: one an administrator dropped
+   (audit.usp_SetRecordIndex) is left out here, and by every later run of this script. */
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_User')
+   AND audit.RecordIndexLeftOut(N'IX_AuditRecord_User') = 0
     CREATE INDEX IX_AuditRecord_User ON audit.AuditRecord (UserId, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Operation')
+   AND audit.RecordIndexLeftOut(N'IX_AuditRecord_Operation') = 0
     CREATE INDEX IX_AuditRecord_Operation ON audit.AuditRecord (Operation, CreatedUtc) INCLUDE (SourceKey) WITH (DATA_COMPRESSION = PAGE);
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Source')
+   AND audit.RecordIndexLeftOut(N'IX_AuditRecord_Source') = 0
     CREATE INDEX IX_AuditRecord_Source ON audit.AuditRecord (SourceKey, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Item')
+   AND audit.RecordIndexLeftOut(N'IX_AuditRecord_Item') = 0
     CREATE INDEX IX_AuditRecord_Item ON audit.AuditRecord (ItemName, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_ClientIp')
+   AND audit.RecordIndexLeftOut(N'IX_AuditRecord_ClientIp') = 0
     CREATE INDEX IX_AuditRecord_ClientIp ON audit.AuditRecord (ClientIp, CreatedUtc) WITH (DATA_COMPRESSION = PAGE);
 GO
 /* A site and a date range are one seek, with the columns a search's first look takes carried in the index, so a
@@ -469,6 +619,7 @@ IF EXISTS (SELECT 1 FROM sys.indexes AS i
     DROP INDEX IX_AuditRecord_Location ON audit.AuditRecord;
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Location')
+   AND audit.RecordIndexLeftOut(N'IX_AuditRecord_Location') = 0
 BEGIN
     DECLARE @lrows BIGINT = (SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1);
     IF ISNULL(@lrows, 0) > 1000000
@@ -488,6 +639,193 @@ BEGIN
     RAISERROR(@m, 0, 1) WITH NOWAIT;
     CREATE NONCLUSTERED COLUMNSTORE INDEX CS_AuditRecord_Search ON audit.AuditRecord
         (CreatedUtc, RecordId, SourceKey, RecordType, Operation, Service, UserType, UserId, ObjectId, ClientIp, ItemName, Location, ResultStatus, LoadId);
+END;
+GO
+
+/*  The record table's indexes that an administrator may drop, and put back.
+    ------------------------------------------------------------------------
+    Every new record is written to the table and to each of its indexes. Measured over 28 days on an installation
+    holding 237 million records: searches read the columnstore 253,091 times, the index on the person 111 times,
+    on the site 34, on the IP address 18, and those on the activity and the item never; the five took 92 GB.
+    Nothing here drops one by itself, and no install or upgrade does: audit.usp_SetRecordIndex is run by a
+    database owner who has looked at audit.usp_ListRecordIndexes first. What each is for:
+
+      IX_AuditRecord_Operation  no search needs it: a search by activity goes through the columnstore.
+      IX_AuditRecord_Location   a search for one site alone; without it the search page sends that search
+                                through the columnstore by itself (about 4 s where it took 1 on 113 million).
+      IX_AuditRecord_User       a search by person,
+      IX_AuditRecord_Item       by the start of an item's name,
+      IX_AuditRecord_ClientIp   by IP address. Without one of these three the search page sends that search
+                                through the columnstore, which reads the whole time range. Dropped only with
+                                @Force = 1.
+      The rest are needed and are never dropped here: the table's own key, the unique index on RecordId (no
+      record twice), the index on the source (Health's first and last record) and the search columnstore.
+
+    Dropping takes the table for an instant and waits up to 30 seconds for a merge or a search to let go; it
+    fails, and changes nothing, if they do not. Putting an index back builds it over every record (about 3
+    minutes for each 25 million, online where the edition can), split by day where the table is. */
+CREATE OR ALTER FUNCTION audit.RecordIndexCatalog ()
+RETURNS TABLE
+AS
+RETURN
+    SELECT v.IndexName, v.Columns, v.CanDrop, v.Purpose
+    FROM (VALUES
+        (N'PK_AuditRecord',           CAST(NULL AS NVARCHAR(400)), 'No',        N'The table itself, in the order of the records'' time: every search and the purge.'),
+        (N'UX_AuditRecord_RecordId',  NULL, 'No',        N'No record twice: the merge looks each new record up here.'),
+        (N'IX_AuditRecord_Source',    NULL, 'No',        N'Health''s first and last record of each source.'),
+        (N'CS_AuditRecord_Search',    NULL, 'No',        N'The search columnstore: every search that reads a range of records.'),
+        (N'IX_AuditRecord_Operation', N'(Operation, CreatedUtc) INCLUDE (SourceKey)', 'Yes', N'No search needs it: a search by activity goes through the columnstore.'),
+        (N'IX_AuditRecord_Location',  N'(LocationKey, CreatedUtc) INCLUDE (SourceKey, Operation, UserId, Location)', 'Yes', N'A search for one site alone. Without it that search goes through the columnstore: seconds, not a fraction of one.'),
+        (N'IX_AuditRecord_User',      N'(UserId, CreatedUtc)',   'WithForce', N'A search by person. Without it that search goes through the columnstore and reads the whole time range: seconds, not a fraction of one.'),
+        (N'IX_AuditRecord_Item',      N'(ItemName, CreatedUtc)', 'WithForce', N'A search by the start of an item''s name. Without it that search goes through the columnstore and reads the whole time range.'),
+        (N'IX_AuditRecord_ClientIp',  N'(ClientIp, CreatedUtc)', 'WithForce', N'A search by IP address. Without it that search goes through the columnstore and reads the whole time range.')
+    ) AS v (IndexName, Columns, CanDrop, Purpose);
+GO
+
+/* The record table's indexes: size, whether each may be dropped and what it is for, and how often it was read
+   since SQL Server last started. The reads come from SQL Server's count of queries where the account may see it
+   (VIEW SERVER STATE, or VIEW SERVER PERFORMANCE STATE on 2022), else from its count of rows and ranges touched
+   (VIEW DATABASE STATE), else they are NULL and UseCounted says 'not visible'. An index that was dropped is
+   listed with Present = 0. */
+CREATE OR ALTER PROCEDURE audit.usp_ListRecordIndexes
+AS
+BEGIN
+    SET NOCOUNT ON;
+    CREATE TABLE #use (IndexName SYSNAME COLLATE DATABASE_DEFAULT NOT NULL, Reads BIGINT NULL, Writes BIGINT NULL, LastRead DATETIME NULL);
+    DECLARE @counted VARCHAR(16) = 'not visible';
+    BEGIN TRY
+        INSERT INTO #use (IndexName, Reads, Writes, LastRead)
+        EXEC (N'SELECT i.name, ISNULL(s.user_seeks, 0) + ISNULL(s.user_scans, 0) + ISNULL(s.user_lookups, 0), ISNULL(s.user_updates, 0),
+                       (SELECT MAX(v) FROM (VALUES (s.last_user_seek), (s.last_user_scan), (s.last_user_lookup)) AS x(v))
+                FROM sys.indexes AS i
+                LEFT JOIN sys.dm_db_index_usage_stats AS s ON s.object_id = i.object_id AND s.index_id = i.index_id AND s.database_id = DB_ID()
+                WHERE i.object_id = OBJECT_ID(N''audit.AuditRecord'');');
+        SET @counted = 'queries';
+    END TRY
+    BEGIN CATCH
+        BEGIN TRY
+            INSERT INTO #use (IndexName, Reads, Writes, LastRead)
+            EXEC (N'SELECT i.name, ISNULL(SUM(o.range_scan_count + o.singleton_lookup_count), 0), ISNULL(SUM(o.leaf_insert_count + o.leaf_update_count + o.leaf_delete_count + o.leaf_ghost_count), 0), NULL
+                    FROM sys.indexes AS i
+                    LEFT JOIN sys.dm_db_index_operational_stats(DB_ID(), OBJECT_ID(N''audit.AuditRecord''), NULL, NULL) AS o ON o.object_id = i.object_id AND o.index_id = i.index_id
+                    WHERE i.object_id = OBJECT_ID(N''audit.AuditRecord'')
+                    GROUP BY i.name;');
+            SET @counted = 'rows';
+        END TRY
+        BEGIN CATCH
+            SET @counted = 'not visible';
+        END CATCH;
+    END CATCH;
+
+    SELECT ISNULL(i.name, c.IndexName) AS IndexName, ISNULL(i.type_desc, N'') AS IndexType, ISNULL(i.is_unique, 0) AS IsUnique,
+           CAST(CASE WHEN i.index_id IS NULL THEN 0 ELSE 1 END AS BIT) AS Present,
+           CAST(audit.RecordIndexLeftOut(ISNULL(i.name, c.IndexName)) AS BIT) AS LeftOut,
+           CAST(ISNULL(z.SizeMB, 0) AS DECIMAL(14, 1)) AS SizeMB, ISNULL(z.Records, 0) AS Records,
+           ISNULL(c.CanDrop, 'No') AS CanDrop,
+           ISNULL(c.Purpose, N'Not one of this application''s indexes: someone added it. It is left alone.') AS Purpose,
+           @counted AS UseCounted, u.Reads, u.Writes, u.LastRead,
+           (SELECT create_date FROM sys.databases WHERE name = N'tempdb') AS CountingSince
+    FROM (SELECT * FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord')) AS i
+    FULL JOIN audit.RecordIndexCatalog() AS c ON c.IndexName = i.name
+    OUTER APPLY (SELECT SUM(a.total_pages) / 128.0 AS SizeMB, MAX(r.Records) AS Records
+                 FROM sys.partitions AS p
+                 JOIN sys.allocation_units AS a ON a.container_id = p.partition_id
+                 CROSS APPLY (SELECT SUM(p2.rows) AS Records FROM sys.partitions AS p2 WHERE p2.object_id = i.object_id AND p2.index_id = i.index_id) AS r
+                 WHERE p.object_id = i.object_id AND p.index_id = i.index_id) AS z
+    LEFT JOIN #use AS u ON u.IndexName = i.name
+    ORDER BY CASE WHEN i.index_id IS NULL THEN 1 ELSE 0 END, i.index_id, c.IndexName;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE audit.usp_SetRecordIndex
+    @IndexName SYSNAME,
+    @Action    VARCHAR(8),      -- Drop | Create
+    @Force     BIT = 0,         -- Drop: also an index a kind of search is slow without (CanDrop = WithForce)
+    @Online    BIT = NULL       -- Create: NULL builds online where the edition can (Enterprise, Developer, Azure SQL)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    DECLARE @columns NVARCHAR(400), @canDrop VARCHAR(16), @purpose NVARCHAR(400), @msg NVARCHAR(900), @sql NVARCHAR(MAX), @list NVARCHAR(400),
+            @there BIT = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = @IndexName) THEN 1 ELSE 0 END;
+    SELECT @columns = Columns, @canDrop = CanDrop, @purpose = Purpose FROM audit.RecordIndexCatalog() WHERE IndexName = @IndexName;
+    SET @Force = ISNULL(@Force, 0);
+
+    IF @Action IS NULL OR @Action NOT IN ('Drop', 'Create')
+        THROW 50160, N'Nothing was changed: @Action is Drop or Create.', 1;
+    IF @canDrop IS NULL
+    BEGIN
+        SET @msg = CONCAT(N'Nothing was changed: ', @IndexName, N' is not an index of the record table this application makes. EXEC audit.usp_ListRecordIndexes; lists them.');
+        THROW 50161, @msg, 1;
+    END;
+    IF @canDrop = 'No'
+    BEGIN
+        SET @msg = CONCAT(N'Nothing was changed: ', @IndexName, N' is needed and is not dropped or rebuilt here. ', @purpose);
+        THROW 50162, @msg, 1;
+    END;
+
+    /* The names left out, without this one: the list as it will be after a Create, and before this name is added for a Drop. */
+    SELECT @list = STRING_AGG(x.v, N',')
+    FROM (SELECT DISTINCT LTRIM(RTRIM(k.value)) AS v
+          FROM audit.PipelineSetting AS p CROSS APPLY STRING_SPLIT(p.Value, N',') AS k
+          WHERE p.Name = N'RecordIndexesLeftOut' AND LTRIM(RTRIM(k.value)) NOT IN (N'', @IndexName)) AS x;
+
+    IF @Action = 'Drop'
+    BEGIN
+        IF @canDrop = 'WithForce' AND @Force = 0
+        BEGIN
+            SET @msg = CONCAT(N'Nothing was changed: ', @IndexName, N' is what a kind of search goes by. ', @purpose, N' To drop it all the same, pass @Force = 1 (the tool: -Force), and try that search afterwards.');
+            THROW 50163, @msg, 1;
+        END;
+        SET @list = CONCAT(@list + N',', @IndexName);
+        /* The mark and the drop together: an index dropped without its mark would be built again by the next
+           load, and a mark without the drop would say something untrue. */
+        SET LOCK_TIMEOUT 30000;
+        BEGIN TRY
+            BEGIN TRANSACTION;
+            MERGE audit.PipelineSetting WITH (HOLDLOCK) AS t
+            USING (SELECT N'RecordIndexesLeftOut' AS Name, @list AS Value) AS s ON t.Name = s.Name
+            WHEN MATCHED THEN UPDATE SET Value = s.Value, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME()
+            WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
+            IF @there = 1
+            BEGIN
+                SET @sql = N'DROP INDEX ' + QUOTENAME(@IndexName) + N' ON audit.AuditRecord;';
+                EXEC sys.sp_executesql @sql;
+            END;
+            COMMIT TRANSACTION;
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            SET LOCK_TIMEOUT -1;
+            SET @msg = LEFT(CONCAT(N'Nothing was changed: ', @IndexName, N' could not be dropped. If a merge or a long search held the record table, run this again when it has ended. ', ERROR_MESSAGE()), 900);
+            THROW 50164, @msg, 1;
+        END CATCH;
+        SET LOCK_TIMEOUT -1;
+        SET @msg = CONCAT(@IndexName, CASE WHEN @there = 1 THEN N' is dropped' ELSE N' was not there' END, N' and will not be built again by an install, an upgrade or a load. To put it back: EXEC audit.usp_SetRecordIndex @IndexName = N''', @IndexName, N''', @Action = ''Create'';');
+        RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    END
+    ELSE
+    BEGIN
+        IF @there = 0
+        BEGIN
+            DECLARE @canOnline BIT = CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS INT) IN (3, 5, 8) THEN 1 ELSE 0 END;
+            IF @Online IS NULL OR (@Online = 1 AND @canOnline = 0) SET @Online = @canOnline;
+            DECLARE @rows BIGINT = ISNULL((SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'audit.AuditRecord') AND p.index_id = 1), 0);
+            SET @msg = CONCAT(N'Building ', @IndexName, N' over ', FORMAT(@rows, 'N0'), N' record(s), ', CASE WHEN @Online = 1 THEN N'online (searches and loads go on)' ELSE N'offline (searches and loads wait)' END, N'; about 3 minutes for each 25 million.');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            SET @sql = N'CREATE INDEX ' + QUOTENAME(@IndexName) + N' ON audit.AuditRecord ' + @columns + N' WITH (DATA_COMPRESSION = PAGE' + CASE WHEN @Online = 1 THEN N', ONLINE = ON' ELSE N'' END + N')'
+                     + CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+                                         WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay')
+                            THEN N' ON psAuditDay (CreatedUtc)' ELSE N'' END + N';';
+            EXEC sys.sp_executesql @sql;
+        END;
+        /* After the build: a build that fails leaves the mark, and the index stays left out. */
+        IF @list IS NULL DELETE FROM audit.PipelineSetting WHERE Name = N'RecordIndexesLeftOut';
+        ELSE UPDATE audit.PipelineSetting SET Value = @list, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME() WHERE Name = N'RecordIndexesLeftOut';
+        SET @msg = CONCAT(@IndexName, CASE WHEN @there = 1 THEN N' was there already' ELSE N' is built' END, N', and is kept by installs and upgrades again.');
+        RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    END;
+    SELECT @IndexName AS IndexName, @Action AS Action, audit.RecordIndexLeftOut(@IndexName) AS LeftOut;
 END;
 GO
 
@@ -617,12 +955,58 @@ IF OBJECT_ID(N'audit.PurgeRun', N'U') IS NULL
         RunBy          NVARCHAR(256)   NOT NULL CONSTRAINT DF_PurgeRun_By DEFAULT (SUSER_SNAME())
     );
 GO
+/*  How far a purge has got and how it ended, for Admin > Health. The purge writes them after every batch.
 
-/*  Records by day (optional: Install-AuditSearch.ps1 -PartitionByDay).
+      Phase             what it is doing: Days (whole days emptied at once, in a database split by day), Records,
+                        Fields (the field tables, shred.*), Counts (the daily counts and old run rows); NULL once ended
+      FieldTable        the field table in hand, as shred.<name>; NULL when it is in none
+      FieldTablesDone   field tables finished, of FieldTablesTotal
+      FieldRowsDeleted  rows deleted from the field tables so far
+      LastProgressUtc   when it last finished a batch
+      Outcome           NULL while it runs; then Completed, Stopped (asked to stop: the setting PurgeStopRequested),
+                        Failed (an error, in Detail) or Abandoned (its session ended without a word: a closed window,
+                        a restart; marked by the next purge, which gives it the time of its last batch as its end)
+      Detail            the error, who asked for the stop, or the sources purged at a retention of their own
+      SessionId         the session that ran it
+
+    A row from before these columns has them NULL. A row with no EndedUtc and no Outcome is running if a purge
+    is, and otherwise stopped without a word and not yet marked. Whether a purge is running is asked of its
+    application lock (AuditSearch.Purge), which the purge holds from its first statement to its last and SQL
+    Server frees when its session ends however it ends, so it cannot be left saying yes by a purge that died, as
+    a mark in a table could. Any user of the database may ask, in a query (SQL Server refuses it in a function):
+      SELECT CASE WHEN APPLOCK_TEST(N'public', N'AuditSearch.Purge', N'Exclusive', N'Session') = 0 THEN 1 ELSE 0 END */
+IF COL_LENGTH(N'audit.PurgeRun', N'Outcome') IS NULL
+    ALTER TABLE audit.PurgeRun ADD
+        Phase            VARCHAR(16)   NULL,
+        FieldTable       NVARCHAR(300) NULL,
+        FieldTablesDone  INT           NULL,
+        FieldTablesTotal INT           NULL,
+        FieldRowsDeleted BIGINT        NULL,
+        LastProgressUtc  DATETIME2(0)  NULL,
+        Outcome          VARCHAR(16)   NULL,
+        Detail           NVARCHAR(400) NULL,
+        SessionId        INT           NULL;
+GO
+
+/*  How far a purge has deleted a source's records while their field rows (shred.*) may still stand. The purge writes
+    it with each batch of records and empties the table once every field table has been through, so a row here means
+    a purge that is running or one that ended early. The next purge reads it: where the retention was made longer in
+    between, the field rows up to DeletedToUtc are past no boundary any more, and those with no record are deleted. */
+IF OBJECT_ID(N'audit.PurgeUnfinished', N'U') IS NULL
+    CREATE TABLE audit.PurgeUnfinished
+    (
+        SourceKey    VARCHAR(32)  NOT NULL CONSTRAINT PK_PurgeUnfinished PRIMARY KEY,
+        DeletedToUtc DATETIME2(7) NOT NULL,       -- the newest record deleted, by the record's own time
+        NotedUtc     DATETIME2(0) NOT NULL CONSTRAINT DF_PurgeUnfinished_Noted DEFAULT (SYSUTCDATETIME())
+    );
+GO
+
+/*  Records by day (a new database is split as it is installed; one already in use only when asked:
+    tools/Convert-AuditSearchToDaily.ps1, or Install-AuditSearch.ps1 -PartitionByDay).
     ------------------------------------------------------------------------
     The record table and the sources' field tables can be split by the day of the record (UTC), one partition a
     day, so the purge empties whole days at once (TRUNCATE ... WITH (PARTITIONS)) in place of deleting their rows
-    in batches. For a database that takes in millions of records a day. Nothing here runs unless asked:
+    in batches. Nothing here runs by itself: this script never splits a database.
 
       audit.usp_PartitionByDay        makes the split, once: every index of the record table and each field
                                       table's key is rebuilt on the partition scheme. One way: there is no
@@ -651,6 +1035,10 @@ BEGIN
 
     DECLARE @d DATE = CAST(@FromUtc AS DATE), @last DATE = CAST(@ToUtc AS DATE), @b DATETIME2(7);
     IF DATEDIFF(DAY, @d, @last) > 400 SET @d = DATEADD(DAY, -400, @last);
+    /* A new partition needs the record table and the field tables to itself for a moment. While it waits for a
+       long search (a keyword export reads for up to an hour), every search and page that comes after waits behind
+       it. So it waits three seconds and no more: days are made a week ahead, and the next merge or purge asks again. */
+    SET LOCK_TIMEOUT 3000;
     WHILE @d <= @last
     BEGIN
         SET @b = CAST(@d AS DATETIME2(7));
@@ -667,12 +1055,18 @@ BEGIN
                 ALTER PARTITION FUNCTION pfAuditDay() SPLIT RANGE (@b);
             END TRY
             BEGIN CATCH
+                IF ERROR_NUMBER() = 1222
+                BEGIN
+                    RAISERROR(N'A search in progress holds the records: the partitions of the days ahead are left to the next merge or purge.', 0, 1) WITH NOWAIT;
+                    BREAK;
+                END;
                 DECLARE @why NVARCHAR(400) = LEFT(CONCAT(N'No partition of its own for ', CONVERT(NVARCHAR(10), @d, 120), N' (its records are kept in a wider one): ', ERROR_MESSAGE()), 400);
                 RAISERROR(@why, 0, 1) WITH NOWAIT;
             END CATCH;
         END;
         SET @d = DATEADD(DAY, 1, @d);
     END;
+    SET LOCK_TIMEOUT -1;
 END;
 GO
 
@@ -729,8 +1123,9 @@ BEGIN
     DECLARE @cs NVARCHAR(MAX) = REPLACE(REPLACE((SELECT Sql FROM @todo WHERE Name = N'CS_AuditRecord_Search'), N'DROP_EXISTING = ON, ', N''), N' WITH (DROP_EXISTING = ON)', N'');
 
     /* SQL Server will not move a table's key onto a partition scheme while a columnstore over it is not on it:
-       the search columnstore goes first and is built again last. Until then the searches that read it (a
-       "contains", a filter on a field) fail; the rest go on. */
+       the search columnstore goes first and is built again last. Until then searches read the table and its other
+       indexes (app.usp_SearchAuditRecords looks whether it is there): slower, and one over many records can time
+       out. */
     IF EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
                WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.name = N'CS_AuditRecord_Search' AND d.name <> N'psAuditDay')
         DROP INDEX CS_AuditRecord_Search ON audit.AuditRecord;
@@ -764,7 +1159,7 @@ BEGIN
                 FROM sys.index_columns AS ic JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
                 WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0)
         FROM sys.tables AS t
-        JOIN sys.indexes AS i ON i.object_id = t.object_id AND i.index_id = 1
+        JOIN sys.indexes AS i ON i.object_id = t.object_id AND i.index_id = 1 AND i.type = 1
         JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
         WHERE t.schema_id = SCHEMA_ID(N'shred') AND d.name <> N'psAuditDay'
           AND EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = t.object_id AND c.name = N'CreatedUtc')
@@ -780,6 +1175,28 @@ BEGIN
     END;
     CLOSE shredKeys;
     DEALLOCATE shredKeys;
+
+    /* A field table kept as a columnstore (audit.usp_ConvertFieldTable) stays one. SQL Server does not move a
+       columnstore onto a partition scheme by rebuilding it, so the table is copied into a new one that is split
+       by day, as its conversion copied it: a day at a time, the two changing places at the end. */
+    DECLARE shredColumnstore CURSOR LOCAL STATIC FOR
+        SELECT t.name
+        FROM sys.tables AS t
+        JOIN sys.indexes AS i ON i.object_id = t.object_id AND i.type = 5
+        JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+        WHERE t.schema_id = SCHEMA_ID(N'shred') AND d.name <> N'psAuditDay'
+          AND EXISTS (SELECT 1 FROM audit.ShredTable AS s WHERE s.TableName = t.name AND s.Status = 'Table')
+        ORDER BY t.name;
+    OPEN shredColumnstore;
+    FETCH NEXT FROM shredColumnstore INTO @tbl;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        EXEC audit.usp_ConvertFieldTable @TableName = @tbl, @To = 'Columnstore', @WhatIf = 0, @Rebuild = 1;
+        SET @done += 1;
+        FETCH NEXT FROM shredColumnstore INTO @tbl;
+    END;
+    CLOSE shredColumnstore;
+    DEALLOCATE shredColumnstore;
 
     SET @msg = CONCAT(N'Records are split by day: the record table and ', (SELECT COUNT(*) FROM sys.tables WHERE schema_id = SCHEMA_ID(N'shred')),
                       N' field table(s) (', @done, N' now), in ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s. The purge now empties whole days at once.');

@@ -2,6 +2,7 @@ using System.Data;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Dapper;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
@@ -21,6 +22,12 @@ public sealed class SearchCriteria
 {
     public const int MaxFilters = 10;
     public const int MaxOperations = 60;
+    /// <summary>Whole user names in one search. The procedure takes up to 200.</summary>
+    public const int MaxUsers = 50;
+    public const int MaxRecordTypes = 60;
+    public const int MaxSources = 30;
+    /// <summary>A keyword shorter than this is in nearly every record.</summary>
+    public const int MinKeyword = 3;
 
     /// <summary>The quick ranges the form offers, and how far back each reaches.</summary>
     public static readonly (string Code, string Text, TimeSpan Span)[] Ranges =
@@ -76,7 +83,41 @@ public sealed class SearchCriteria
         if (day is not { } d) return whole;
         return TimeOnly.TryParseExact(time?.Trim(), "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var t) ? d.Date + t.ToTimeSpan() : d.Date;
     }
+    /// <summary>
+    /// The workload searched when it is one. A link may give several here, separated by commas, as the form's ticked
+    /// boxes arrive; <see cref="Normalized"/> moves them to <see cref="Sources"/> and leaves this for exactly one.
+    /// </summary>
     public string? Source { get; set; }
+    /// <summary>The workloads ticked. None is every workload.</summary>
+    public List<string> Sources { get; set; } = [];
+    /// <summary>The workloads searched: the one, or the several. Empty for every workload.</summary>
+    public List<string> AllSources() => Source is not null ? [Source] : Sources;
+
+    /// <summary>Record types ticked (Purview's "Record types"): a record of any of them matches. A link gives them separated by commas.</summary>
+    public List<string> RecordTypes { get; set; } = [];
+
+    /// <summary>
+    /// Text looked for anywhere in the record's own JSON (Purview's "Keyword Search"). It reads the whole of every
+    /// record the other filters leave, so it is run only in the background.
+    /// </summary>
+    public string? Keyword { get; set; }
+
+    /// <summary>
+    /// The keyword as the record's JSON would hold it: a backslash and a double quote are written there with a
+    /// backslash before them (CONTOSO\ann).
+    /// </summary>
+    public string? KeywordText() => Keyword?.Replace("\\", "\\\\").Replace("\"", "\\\"");
+
+    /// <summary>
+    /// "1" when the dates the form showed (From0, To0) were filled in by the site, not chosen by the person. Sent
+    /// back untouched, they are filled in again from now: a form left open would otherwise search up to the time
+    /// it was opened.
+    /// </summary>
+    public string? Auto { get; set; }
+
+    /// <summary>The dates the form had filled in, when they were left untouched and so are filled in again.</summary>
+    [JsonIgnore] public (DateTime From, DateTime To)? DatesWere { get; private set; }
+
     /// <summary>A kind of interaction, as the form's list sends it: "SharePoint|Sharing and access", or "~other".</summary>
     public string? Kind { get; set; }
     /// <summary>Operation names as typed: one or several separated by commas, or a single one ending in *.</summary>
@@ -84,6 +125,43 @@ public sealed class SearchCriteria
 
     static List<string> Names(string? typed) =>
         (typed ?? "").Split(',').Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxOperations + 1).ToList();
+
+    /// <summary>Values given one by one or several in one, separated by commas: each trimmed and cut, no blank, none twice.</summary>
+    static List<string> Parts(IEnumerable<string?> given, int width, int most, StringComparer same, params char[] separators) =>
+        given.SelectMany(g => (g ?? "").Split(separators)).Select(p => Clean(p, width)).OfType<string>().Distinct(same).Take(most).ToList();
+
+    /// <summary>
+    /// The users typed: one, or several separated by commas or semicolons, as Purview's Users box takes them. Whole
+    /// names, any of which matches; or one name ending in *, alone.
+    /// </summary>
+    List<string> UsersTyped() => Parts([User], 512, MaxUsers + 1, StringComparer.OrdinalIgnoreCase, ',', ';');
+
+    /// <summary>
+    /// One user's whole name as a record holds it, never split and never taken as the start of a name. Set by the
+    /// page's own links for a name the Users box cannot hold: one with a comma or a semicolon in it, or ending in *.
+    /// </summary>
+    public string? UserIs { get; set; }
+
+    /// <summary>The users searched for, any of which matches: those typed, and the one a link named whole.</summary>
+    public List<string> Users() => UserIs is null ? UsersTyped() : [.. UsersTyped().Where(u => !u.Equals(UserIs, StringComparison.OrdinalIgnoreCase)), UserIs];
+
+    /// <summary>Makes this a search for one user, by the name a record holds: the Users box where it can hold the name.</summary>
+    public void OnlyUser(string? name)
+    {
+        var whole = name is not null && (name.AsSpan().IndexOfAny(',', ';') >= 0 || name.TrimEnd().EndsWith('*'));
+        User = whole ? null : name;
+        UserIs = whole ? name : null;
+    }
+
+    /// <summary>Takes one user out of those searched for.</summary>
+    public void RemoveUser(string name)
+    {
+        if (name == UserIs) UserIs = null;
+        else User = string.Join(", ", UsersTyped().Where(u => u != name));
+    }
+
+    /// <summary>A user name ending in * typed among others: the search takes such a name only alone.</summary>
+    public bool MixesUserStart() => Users().Count > 1 && UsersTyped().Any(u => u.EndsWith('*'));
 
     /// <summary>The start that operation names must have (File*), or null when whole names were typed.</summary>
     public string? OperationStart() => Names(Operation) is [var one] && one.EndsWith('*') ? one : null;
@@ -151,12 +229,12 @@ public sealed class SearchCriteria
     public SearchCriteria Normalized()
     {
         var kind = Clean(Kind, 140);
-        var source = Clean(Source, 32);
+        var sources = Parts([Source, .. Sources], 32, MaxSources + 1, StringComparer.Ordinal, ',');
         if (kind is not null && kind.Contains('|'))
         {
             var ks = kind[..kind.IndexOf('|')];
-            if (ks.Length > 0) source ??= ks;
-            if (!string.Equals(ks, source, StringComparison.Ordinal)) kind = null;   // a kind of another source than the one chosen
+            if (ks.Length > 0 && sources.Count == 0) sources.Add(ks);
+            if (!sources.Contains(ks, StringComparer.Ordinal)) kind = null;   // a kind of another workload than those chosen
         }
         var filters = F.Select(f => new FilterInput { Field = Clean(f.Field, 1200), Op = Clean(f.Op, 16)?.ToLowerInvariant(), Value = Clean(f.Value, 400) })
                        .Where(f => f.Field is not null)
@@ -176,12 +254,24 @@ public sealed class SearchCriteria
         var range = Clean(Range, 8);
         if (range is not null && range != "custom" && From0 is not null && To0 is not null && from is not null && to is not null && (from != From0 || to != To0))
             range = "custom";   // the dates were typed over: they are what is meant
+        /* The dates the site filled in, sent back as they were: nobody chose them, so they are filled in again from
+           now. A date or a time the person changed is never touched: it no longer equals what the form showed. */
+        (DateTime, DateTime)? were = null;
+        if (Auto == "1" && range is null or "custom" && From0 is { } f0 && To0 is { } t0 && from == f0 && to == t0)
+        {
+            were = (f0, t0);
+            from = to = null;
+        }
+        var users = UsersTyped();
         return new()
         {
-            From = from, To = to, Range = range, Source = source, Kind = kind,
+            DatesWere = were,
+            Sources = sources, RecordTypes = Parts(RecordTypes, 128, MaxRecordTypes + 1, StringComparer.OrdinalIgnoreCase, ','),
+            Keyword = Clean(Keyword?.Trim().Trim('*'), 150),   // it matches any part already
+            From = from, To = to, Range = range, Source = sources is [var one] ? one : null, Kind = kind,
             Operation = Names(Operation) is { Count: > 0 } names ? string.Join(", ", names) : null,
             Ops = Ops.Select(o => Clean(o, 128)).OfType<string>().Distinct(StringComparer.Ordinal).Take(MaxOperations + 1).ToList(),
-            User = Clean(User, 512), Item = Clean(Item, 400), Location = place, Environment = address, ObjectContains = Clean(ObjectContains?.Trim().Trim('*'), 400),   // it matches any part already: a * typed at an end, as in Purview, adds nothing
+            User = users.Count > 0 ? string.Join(", ", users) : null, UserIs = Clean(UserIs, 512), Item = Clean(Item, 400), Location = place, Environment = address, ObjectContains = Clean(ObjectContains?.Trim().Trim('*'), 400),   // it matches any part already: a * typed at an end, as in Purview, adds nothing
            
             ClientIp = Clean(ClientIp, 128), RecordId = Clean(RecordId, 64), F = filters,
         };
@@ -205,8 +295,9 @@ public sealed class SearchCriteria
     {
         var d = new Dictionary<string, object> { ["fromUtc"] = fromUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture), ["toUtc"] = toUtc.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) };
         void Add(string k, string? v) { if (v is not null) d[k] = v; }
-        Add("source", Source); Add("category", Category); Add("operation", Operation); Add("user", User); Add("item", Item); Add("location", Location); Add("environment", Environment);
-        Add("objectContains", ObjectContains); Add("clientIp", ClientIp); Add("recordId", RecordId);
+        Add("source", AllSources() is { Count: > 0 } s ? string.Join(", ", s) : null); Add("category", Category); Add("operation", Operation); Add("user", UserIs is null ? User : string.Join(", ", UsersTyped().Append($"\"{UserIs}\""))); Add("item", Item); Add("location", Location); Add("environment", Environment);
+        Add("objectContains", ObjectContains); Add("clientIp", ClientIp); Add("recordId", RecordId); Add("keyword", Keyword);
+        if (RecordTypes.Count > 0) d["recordTypes"] = RecordTypes;
         if (Ops.Count > 0) d["operations"] = Ops;
         if (F.Count > 0) d["filters"] = F.Select(f => $"{f.Field} {f.Op} {f.Value}".TrimEnd()).ToList();
         Add("found", found);
@@ -225,8 +316,9 @@ public sealed class SearchCriteria
             if (From is { } f) d["From"] = f.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
             if (To is { } t) d["To"] = t.ToString("yyyy-MM-ddTHH:mm", CultureInfo.InvariantCulture);
         }
-        Add("Source", Source); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("Item", Item); Add("Location", Location ?? Environment);
+        Add("Source", string.Join(",", AllSources())); Add("Kind", Kind); Add("Operation", Operation); Add("User", User); Add("UserIs", UserIs); Add("Item", Item); Add("Location", Location ?? Environment);
         Add("ObjectContains", ObjectContains); Add("ClientIp", ClientIp); Add("RecordId", RecordId);
+        Add("RecordTypes", string.Join(",", RecordTypes)); Add("Keyword", Keyword);
         for (var i = 0; i < Ops.Count; i++) d[$"Ops[{i}]"] = Ops[i];
         for (var i = 0; i < F.Count; i++)
         {
@@ -242,8 +334,9 @@ public sealed class SearchCriteria
     {
         var c = new SearchCriteria
         {
-            From = From, To = To, Range = Range, Source = Source, Kind = Kind, Operation = Operation, Ops = [.. Ops],
-            User = User, Item = Item, Location = Location, Environment = Environment, ObjectContains = ObjectContains, ClientIp = ClientIp, RecordId = RecordId,
+            From = From, To = To, Range = Range, Source = Source, Sources = [.. Sources], RecordTypes = [.. RecordTypes], Keyword = Keyword,
+            Kind = Kind, Operation = Operation, Ops = [.. Ops],
+            User = User, UserIs = UserIs, Item = Item, Location = Location, Environment = Environment, ObjectContains = ObjectContains, ClientIp = ClientIp, RecordId = RecordId,
             F = F.Select(f => new FilterInput { Field = f.Field, Op = f.Op, Value = f.Value }).ToList(),
         };
         change(c);
@@ -304,6 +397,9 @@ public sealed record SearchResult(List<AuditRow> Rows, int Matches, int CountCap
     public bool CountCapped => Matches > CountCap;
 }
 
+/// <summary>A record type a source holds, and how many records of it.</summary>
+public sealed record RecordTypeHeld(string SourceKey, string RecordType, long Records);
+
 /// <summary>What an export wrote: the rows in the file, and the matches counted up to one past its limit.</summary>
 public sealed record ExportResult(int Written, int Matches, DateTime FromUtc, DateTime ToUtc);
 
@@ -331,6 +427,8 @@ public class SearchService(Db db, IOptions<AppOptions> options)
     /// <param name="criteria">Normalized criteria (SearchCriteria.Normalized).</param>
     public virtual async Task<SearchResult> SearchAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
     {
+        /* A page never looks for a keyword: that reads the whole of every record, and runs only as a background export. */
+        if (criteria.Keyword is not null) throw new SearchRefusedException("a keyword search runs in the background only.");
         var timeout = Timeout(pageSize);
         var args = Args(criteria, fromUtc, toUtc, page, pageSize, includeRaw, withFacets);
         args.Add("CountCap", PageCountCap(options.Value.BackgroundExportRows));
@@ -385,6 +483,8 @@ public class SearchService(Db db, IOptions<AppOptions> options)
     public virtual async Task<ExportResult> ExportAsync(SearchCriteria criteria, DateTime fromUtc, DateTime toUtc, int maxRows, bool includeRaw, Func<AuditRow, Task> write, int? timeoutSeconds = null)
     {
         var timeout = timeoutSeconds ?? Timeout(maxRows);
+        /* 0 is "no limit" to SQL Server: a keyword search never runs without one, whatever the settings file says. */
+        if (criteria.Keyword is not null && timeout <= 0) timeout = KeywordTimeoutSeconds;
         var args = Args(criteria, fromUtc, toUtc, 1, maxRows, includeRaw, withFacets: false);
         args.Add("CountCap", maxRows);
         try
@@ -424,18 +524,42 @@ public class SearchService(Db db, IOptions<AppOptions> options)
     /// </summary>
     public static int PageCountCap(long backgroundExportRows) => (int)Math.Clamp(backgroundExportRows, 10_000, 500_000);
 
-    static DynamicParameters Args(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets)
+    /// <summary>The time limit of a keyword search where the settings give none.</summary>
+    public const int KeywordTimeoutSeconds = 3600;
+
+    /// <summary>The longest time range a keyword search may have, in days: the setting, between 1 and 180.</summary>
+    public int KeywordMaxDays => Math.Clamp(options.Value.KeywordSearchMaxDays, 1, 180);
+
+    internal DynamicParameters Args(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets)
     {
         var args = new DynamicParameters();
         args.Add("FromUtc", fromUtc, DbType.DateTime2);
         args.Add("ToUtc", toUtc, DbType.DateTime2);
-        args.Add("SourceKey", c.Source, DbType.AnsiString, size: 32);
+        var sources = c.AllSources();
+        var users = c.Users();
+        args.Add("SourceKey", sources is [var oneSource] ? oneSource : null, DbType.AnsiString, size: 32);
+        /* The parameters for several at once, record types and a keyword are sent only when used, so a search
+           without them is the call it always was. */
+        if (sources.Count > 1) args.Add("SourceKeys", string.Join(',', sources), DbType.AnsiString, size: 4000);
+        /* A name taken whole goes in the list too when it is alone: the list matches exactly, where UserId takes a
+           name ending in * as the start of one. */
+        var listed = users.Count > 1 || c.UserIs is not null;
+        if (listed) args.Add("UserIds", JsonSerializer.Serialize(users));
+        if (c.RecordTypes.Count > 0) args.Add("RecordTypes", string.Join(',', c.RecordTypes), DbType.AnsiString, size: 4000);
+        if (c.Keyword is not null)
+        {
+            args.Add("Keyword", c.KeywordText());
+            /* A day over the setting: a quick range reaches up to 5 minutes further at each end (StepDown, StepUp),
+               and "Last 30 days" was refused at a limit of 30. The page holds the dates a person typed to the exact
+               number; this one keeps the procedure from reading far more than was meant. */
+            args.Add("KeywordMaxDays", KeywordMaxDays + 1);
+        }
         args.Add("Operation", c.OperationStart());
         args.Add("Category", c.Category);
         args.Add("Operations", c.AllOperations() is { Count: > 0 } ops ? string.Join(',', ops) : null);
         args.Add("Filters", c.FiltersJson());
         args.Add("WithFacets", withFacets);
-        args.Add("UserId", c.User);
+        args.Add("UserId", !listed && users is [var oneUser] ? oneUser : null);
         args.Add("ItemName", c.Item);
         args.Add("Location", c.Location);
         args.Add("ObjectContains", c.ObjectContains);
@@ -446,6 +570,35 @@ public class SearchService(Db db, IOptions<AppOptions> options)
         args.Add("IncludeRaw", includeRaw);
         return args;
     }
+
+    /// <summary>
+    /// The record types held, by source, for the form's "Record types" list. Read from the search index over the
+    /// whole of retention, so it is asked at most every ten minutes and kept; an empty list when the database does
+    /// not answer or does not have the procedure yet, and the form then offers no record types.
+    /// </summary>
+    public virtual async Task<List<RecordTypeHeld>> RecordTypesAsync()
+    {
+        var key = options.Value.ConnectionString;
+        lock (TypesGate)
+            if (_types is { } kept && kept.Key == key && kept.At > DateTime.UtcNow.AddMinutes(-10)) return kept.Rows;
+        List<RecordTypeHeld> rows;
+        try { rows = await db.QueryAsync<RecordTypeHeld>("EXEC app.usp_ListRecordTypes", timeout: 30); }
+        catch (SqlException)
+        {
+            /* Not asked again for a minute: the page does not wait 30 seconds on every view of a busy database. */
+            lock (TypesGate)
+            {
+                rows = _types is { } old && old.Key == key ? old.Rows : [];
+                _types = (key, DateTime.UtcNow.AddMinutes(-9), rows);
+            }
+            return rows;
+        }
+        lock (TypesGate) _types = (key, DateTime.UtcNow, rows);
+        return rows;
+    }
+
+    static readonly object TypesGate = new();
+    static (string Key, DateTime At, List<RecordTypeHeld> Rows)? _types;
 
     public virtual async Task<AuditRecordDetail?> GetAsync(string recordId)
     {

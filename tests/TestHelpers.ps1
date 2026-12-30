@@ -15,11 +15,23 @@ function Assert-That {
 # Helpers
 # ---------------------------------------------------------------------------
 
+function Get-PythonCommand {
+    <# python3 where it runs, else python: on Windows python3 can be a stub that only points at the Store. #>
+    $known = Get-Variable -Name PythonCommand -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($known) { return $known }
+    foreach ($name in 'python3', 'python') {
+        if (-not (Get-Command -Name $name -ErrorAction SilentlyContinue)) { continue }
+        try { $v = & $name --version 2>$null; if ($LASTEXITCODE -eq 0 -and "$v" -match '^Python 3') { $script:PythonCommand = $name; return $name } }
+        catch { Write-Verbose "$name did not run: $($_.Exception.Message)" }
+    }
+    throw 'Python 3 was not found on PATH (python3 or python): the mock of the audit API needs it.'
+}
+
 function Start-MockGraph {
     param([hashtable] $Config = @{})
     $portFile = [System.IO.Path]::GetTempFileName()
     Remove-Item $portFile
-    $psi = [System.Diagnostics.ProcessStartInfo]::new('python3')
+    $psi = [System.Diagnostics.ProcessStartInfo]::new((Get-PythonCommand))
     $psi.ArgumentList.Add((Join-Path $PSScriptRoot 'mock_graph.py'))
     $psi.ArgumentList.Add($portFile)
     $psi.ArgumentList.Add(($Config | ConvertTo-Json -Compress))

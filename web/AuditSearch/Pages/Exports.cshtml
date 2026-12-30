@@ -5,7 +5,7 @@
     ViewData["Title"] = "My exports";
 }
 <h1>My exports</h1>
-<p class="lede">Exports run in the background, for searches too big to answer while a page waits. Each runs on the server without the page's time limit, and its file waits here for a day. Only you see and download yours; each download is logged. Times are @Model.Zone.Name. Reload the page to see the latest.</p>
+<p class="lede">Exports run in the background: for searches too big to answer while a page waits, and for every search with a keyword. Each runs on the server without the page's time limit, and its file waits here for a day. Only you see and download yours; each download is logged. Times are @Model.Zone.Name. Reload the page to see the latest.</p>
 @if (Model.Message is not null)
 {
     <p class="notice" role="status">@Model.Message</p>

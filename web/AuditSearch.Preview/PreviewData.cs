@@ -18,7 +18,18 @@ sealed class PreviewData
     public Catalog Catalog => new(Interactions, Filters, Labels, Values);
 
     public static readonly (string Key, string Name)[] Sources =
-        [("SharePoint", "SharePoint"), ("PowerBI", "Power BI"), ("PowerPlatform", "Power Platform"), ("Dataverse", "Dataverse"), ("CopilotStudio", "Copilot Studio")];
+        [("SharePoint", "SharePoint"), ("PowerBI", "Power BI"), ("PowerPlatform", "Power Platform"), ("Dataverse", "Dataverse"), ("CopilotStudio", "Copilot Studio"),
+         ("Exchange", "Exchange Online")];
+
+    /// <summary>The sources switched on. Exchange is off as shipped, with no records: the search form does not offer it, Admin > Sources does.</summary>
+    public HashSet<string> SourcesOn { get; } = ["SharePoint", "PowerBI", "PowerPlatform", "Dataverse", "CopilotStudio"];
+    /// <summary>Sources kept shorter than the database's retention, as an administrator set them while the preview ran.</summary>
+    public Dictionary<string, int> SourceDays { get; } = [];
+    /// <summary>What holds the purge's lock: a purge, as Health's sample shows, or a field table's conversion.</summary>
+    public string PurgeLock { get; set; } = "Purge";
+    /// <summary>audit.PipelineSetting as the preview's pages wrote it: empty at the start, so every setting reads as its default.</summary>
+    public Dictionary<string, SettingRow> Settings { get; } = [];
+    public int RetentionDays => Settings.TryGetValue("RetentionDays", out var r) && int.TryParse(r.Value, out var d) && d is >= 1 and <= 180 ? d : 180;
 
     public static PreviewData Load()
     {
@@ -29,6 +40,7 @@ sealed class PreviewData
         var id = 0;
         return new PreviewData
         {
+            /* The activities the catalog script marks hidden (its UPDATE ... SET Hidden = 1) are not read here: the preview starts with none. */
             Interactions = Block(sql, "@interaction").Select(v => new InteractionRow(v[0], v[1], v[2], v[3], v[4], v[5] == "1", false)).ToList(),
             Filters = Block(sql, "@filter").Select(v => new FilterRow(++id, v[0], v[1], v[2], v[3], v[4], int.Parse(v[5], CultureInfo.InvariantCulture), v[6] == "1", false)).ToList(),
             Labels = Block(sql, "@label").Select(v => new LabelRow(v[0], v[1], v[2], false)).ToList(),
@@ -221,6 +233,17 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
         if (sql.StartsWith("SELECT PrincipalSid, Role, PrincipalType FROM app.RoleGrant")) return L<T>(Grants.Select(g => (g.PrincipalSid, g.Role, g.PrincipalType)));
         if (sql.Contains("FROM app.RoleGrant"))
             return L<T>(Grants.Where(g => !sql.Contains("WHERE GrantId = @id") || Args(args).GetValueOrDefault("id") == g.GrantId.ToString()));
+        /* The sources the search form offers: on, or holding records. */
+        if (sql.Contains("s.RetentionDays AS Days"))
+            return L<T>(PreviewData.Sources.Where(s => data.SourceDays.TryGetValue(s.Key, out var d) && d < data.RetentionDays && (data.SourcesOn.Contains(s.Key) || data.Records.Any(r => r.SourceKey == s.Key)))
+                .Select(s => new OwnRetention(s.Key, s.Name, data.SourceDays[s.Key])));
+        if (sql.Contains("SELECT s.SourceKey, s.DisplayName FROM audit.Source AS s"))
+            return L<T>(PreviewData.Sources.Where(s => data.SourcesOn.Contains(s.Key) || data.Records.Any(r => r.SourceKey == s.Key)).Select(s => (s.Key, s.Name)));
+        if (sql.Contains("FROM audit.PipelineSetting WHERE Name IN"))
+        {
+            var names = JsonSerializer.SerializeToElement(args).GetProperty("names").EnumerateArray().Select(n => n.GetString()).ToHashSet();
+            return L<T>(data.Settings.Values.Where(r => names.Contains(r.Name)));
+        }
         if (sql.Contains("FROM audit.Source AS s"))
             return L<T>(PreviewData.Sources.Select((src, i) =>
             {
@@ -228,12 +251,23 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
                 var on = held.Count > 0;
                 return new SourceRow
                 {
-                    SourceKey = src.Key, DisplayName = src.Name, Enabled = on, Note = on ? null : "Switched off in the preview: no sample records.",
+                    SourceKey = src.Key, DisplayName = src.Name, Enabled = data.SourcesOn.Contains(src.Key),
+                    Note = on ? null : data.SourcesOn.Contains(src.Key) ? "On in the preview, with no sample records." : "Off as shipped. Large: read the rule for MailItemsAccessed before switching it on.",
+                    RetentionDays = data.SourceDays.TryGetValue(src.Key, out var own) ? own : null, EverMerged = on,
                     Services = src.Key, DataEndsUtc = on ? Today.AddHours(now.Hour) : null, LastMergedUtc = on ? Today.AddHours(now.Hour).AddMinutes(12) : null,
                     LastAdded = on ? held.Count / 7 : null, LastAlreadyLoaded = on ? 3 : null, LastExcluded = src.Key == "SharePoint" ? 41 : on ? 0 : null,
                     LastExpired = on ? 0 : null, LastSearches = on ? 1 : null, ExcludePersonalSites = src.Key == "SharePoint",
                 };
             }));
+        /* About how many records a shorter retention would delete: the sample records past the boundary's day, and that day whole. */
+        if (sql.Contains("FROM audit.OperationDaily AS d WITH (NOLOCK)"))
+        {
+            var a = Args(args);
+            var day = DateTime.Parse(a["day"]!, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).Date;
+            var days = int.Parse(a["days"]!, CultureInfo.InvariantCulture);
+            return L<T>(data.Records.Where(r => r.CreatedUtc.Date <= day && (a.GetValueOrDefault("source") is { } one ? r.SourceKey == one : !data.SourceDays.TryGetValue(r.SourceKey, out var own) || own > days))
+                .GroupBy(r => r.SourceKey).Select(g => new RecordsPast(g.Key, g.Count())).OrderByDescending(r => r.Records));
+        }
         if (sql.Contains("usp_RecordCounts"))
             return L<T>(data.Records.GroupBy(r => r.SourceKey).Select(g => (g.Key, (long)g.Count(), (DateTime?)g.Min(r => r.CreatedUtc), (DateTime?)g.Max(r => r.CreatedUtc))));
         if (sql.Contains("FROM audit.Source ORDER BY")) return L<T>(PreviewData.Sources.Select(s => (s.Key, s.Name)));
@@ -246,11 +280,29 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
                 new RuleRow(1, "SharePoint", "UserId", "app@sharepoint", true, "SharePoint's own app-only account: background jobs, not a person.", Today.AddDays(-20), "Install-AuditSearch.ps1"),
                 new RuleRow(2, "SharePoint", "UserId", @"SHAREPOINT\system", true, "SharePoint's system account: timer jobs and maintenance.", Today.AddDays(-20), "Install-AuditSearch.ps1"),
             });
+        /* A run under way and a load in progress, for Health's panel. */
+        if (sql.Contains("FROM audit.PipelineRun WHERE Status = 'Running'")) return L<T>(new[] { new RunningRun(101, now.AddMinutes(-80), "JOBS01") });
+        if (sql.Contains("FROM audit.Load WHERE MergedUtc IS NULL"))
+            return L<T>(new[] { new PendingLoad(513, "SharePoint", Today.AddHours(now.Hour), Today.AddHours(now.Hour).AddHours(6), now.AddMinutes(-75), null) });
+        if (sql.Contains("FROM audit.LoadWindow"))
+            return L<T>(new[] { new LoadProgress(8, 0, 8, 2_400_000, 900_000, 2.25m, 6m, null, now.AddMinutes(-2),
+                Waiting: 0, Loaded: 3, Failed: 0, Merged: 2, RowsMerged: 600_000, Reported: 3_800_000, RecentRows: 900_000, FirstLoadedUtc: now.AddMinutes(-45), Submissions: 9) });
         if (sql.Contains("FROM audit.PipelineRun"))
             return L<T>(Enumerable.Range(0, 7).Select(d => new RunRow(100 - d, Today.AddDays(-d).AddHours(2), Today.AddDays(-d).AddHours(2).AddMinutes(14 + d),
                 d == 4 ? "Failed" : "Succeeded", d == 4 ? "Download" : null, d == 4 ? "Graph returned 503 for 2 of 5 searches; the next run fetched them." : null, "JOBS01", Today.AddDays(200))));
+        /* One purge of each kind: running (the preview answers that a purge holds its lock), and every way one can have ended. */
         if (sql.Contains("FROM audit.PurgeRun"))
-            return L<T>(Enumerable.Range(0, 3).Select(d => new PurgeRow(30 - d, Today.AddDays(-d).AddHours(3), Today.AddDays(-d).AddHours(3).AddMinutes(1), Today.AddDays(-d - 180), 180, false, 0)));
+            return L<T>(new[]
+            {
+                new PurgeRow(36, now.AddMinutes(-25), null, now.AddDays(-180), 180, false, 1_250_000, "Fields", "shred.SharePoint__Tags", 3, 11, 4_800_000, now.AddSeconds(-20), null, "Sources at a retention of their own: Exchange 30 d", 71),
+                new PurgeRow(35, Today.AddDays(-1).AddHours(3), Today.AddDays(-1).AddHours(3).AddMinutes(9), Today.AddDays(-181), 180, false, 310_000, null, null, 11, 11, 1_100_000, Today.AddDays(-1).AddHours(3).AddMinutes(9), "Completed", null, 64),
+                new PurgeRow(34, Today.AddDays(-2).AddHours(3), Today.AddDays(-2).AddHours(4), Today.AddDays(-182), 180, false, 2_000_000, "Records", null, 0, 11, 0, Today.AddDays(-2).AddHours(4), "Stopped", @"Stopped on request of CONTOSO\avery at " + Today.AddDays(-2).AddHours(4).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + "Z.", 70),
+                new PurgeRow(33, Today.AddDays(-3).AddHours(3), Today.AddDays(-3).AddHours(3).AddMinutes(2), Today.AddDays(-183), 180, false, 40_000, "Fields", "shred.PowerBI", 1, 11, 90_000, Today.AddDays(-3).AddHours(3).AddMinutes(2), "Failed", "Sample error text that the page must not show.", 58),
+                new PurgeRow(32, Today.AddDays(-4).AddHours(3), Today.AddDays(-4).AddHours(5), Today.AddDays(-184), 180, false, 5_000_000, "Records", null, 0, 11, 0, Today.AddDays(-4).AddHours(5), "Abandoned", null, 66),
+                new PurgeRow(31, Today.AddDays(-5).AddHours(3), null, Today.AddDays(-185), 180, false, 700_000, "Records", null, 0, 11, 0, Today.AddDays(-5).AddHours(4), null, null, 61),
+                new PurgeRow(30, Today.AddDays(-6).AddHours(3), null, Today.AddDays(-186), 180, false, 12_000),
+                new PurgeRow(29, Today.AddDays(-7).AddHours(3), Today.AddDays(-7).AddHours(3).AddMinutes(1), Today.AddDays(-187), 180, false, 0),
+            });
         if (sql.Contains("FROM audit.Load WHERE MergedUtc IS NOT NULL ORDER BY LoadId DESC"))
             return L<T>(new[]
             {
@@ -274,6 +326,9 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
         if (sql.Contains("FROM app.FieldLabel")) return L<T>(data.Labels);
         if (sql.Contains("FROM app.ValueLabel")) return L<T>(data.Values);
         if (sql.Contains("FROM app.SavedSearch")) return L<T>(data.Saved.OrderBy(s => s.Name));
+        if (sql.Contains("usp_ListRecordTypes"))
+            return L<T>(data.Records.Where(r => r.RecordType is not null).GroupBy(r => (r.SourceKey, r.RecordType!))
+                .Select(g => new RecordTypeHeld(g.Key.SourceKey, g.Key.Item2, g.Count())));
         if (sql.Contains("usp_ListOperations"))
             return L<T>(data.Records.GroupBy(r => (r.SourceKey, r.Operation!))
                 .Select(g => new OperationHeld(g.Key.SourceKey, g.Key.Item2, g.Count(), g.Min(r => r.CreatedUtc).Date, g.Max(r => r.CreatedUtc).Date)));
@@ -306,7 +361,10 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
 
     public override Task<T?> ScalarAsync<T>(string sql, object? args = null, int timeout = 60) where T : default
     {
-        object? v = sql.Contains("RetentionCutoffUtc") ? 180 : sql.Contains("ReportingTimeZone") ? "UTC" : sql.Contains("SearchSubmission") ? 5
+        object? v = sql.Contains("APPLOCK_TEST") ? data.PurgeLock
+                    : sql.Contains("N'PurgeStopRequested'") ? (data.Settings.TryGetValue("PurgeStopRequested", out var stop) && stop.Value == "1" ? 1 : null)
+                    : sql.Contains("FROM audit.PipelineSetting WHERE Name = @name") ? (data.Settings.TryGetValue(Args(args).GetValueOrDefault("name") ?? "", out var row) ? row.Value : null)
+                    : sql.Contains("RetentionCutoffUtc") ? data.RetentionDays : sql.Contains("ReportingTimeZone") ? "UTC" : sql.Contains("SearchSubmission") ? 5
                     : sql.Contains("usp_RecordsInRange") ? 300L : null;
         return Task.FromResult(v is T t ? t : default);
     }
@@ -324,6 +382,25 @@ sealed class PreviewDb(PreviewData data, IOptions<AppOptions> options) : Db(opti
             var a = Args(args);
             if (Grants.Any(g => g.PrincipalSid == a["sid"] && g.Role == a["role"] && g.PrincipalType == a["type"])) return Task.FromResult(0);
             Grants.Add(new GrantRow(Grants.Max(g => g.GrantId) + 1, a["sid"]!, a["name"]!, a["type"]!, a["role"]!, a["by"]!, DateTime.UtcNow));
+        }
+        if (sql.Contains("MERGE audit.PipelineSetting"))
+        {
+            var a = Args(args);
+            data.Settings[a["name"]!] = new SettingRow(a["name"]!, a["value"], DateTime.UtcNow, a.GetValueOrDefault("by") ?? "");
+        }
+        if (sql.Contains("UPDATE audit.Source SET RetentionDays"))
+        {
+            var a = Args(args);
+            if (int.TryParse(a.GetValueOrDefault("days"), out var days)) data.SourceDays[a["key"]!] = days; else data.SourceDays.Remove(a["key"]!);
+        }
+        if (sql.Contains("UPDATE audit.Source SET Enabled = 0")) data.SourcesOn.Remove(Args(args)["key"]!);
+        if (sql.Contains("SET Enabled = 1,")) data.SourcesOn.Add(Args(args)["key"]!);
+        if (sql.Contains("UPDATE app.Interaction SET Hidden"))
+        {
+            var a = Args(args);
+            var at = data.Interactions.FindIndex(i => i.SourceKey == a["source"] && i.Operation == a["operation"]);
+            if (at < 0) return Task.FromResult(0);
+            data.Interactions[at] = data.Interactions[at] with { Hidden = a["hidden"] == "True" || a["hidden"] == "true", Edited = true };
         }
         if (sql.Contains("DELETE FROM app.RoleGrant")) Grants.RemoveAll(g => g.GrantId.ToString() == Args(args).GetValueOrDefault("id"));
         if (sql.Contains("MERGE app.SavedSearch") && args is not null)
@@ -383,6 +460,7 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
 
     public override Task<SearchResult> SearchAsync(SearchCriteria c, DateTime fromUtc, DateTime toUtc, int page, int pageSize, bool includeRaw, bool withFacets = false)
     {
+        if (c.Keyword is not null) throw new SearchRefusedException("a keyword search runs in the background only.");
         var m = Matching(c, ref fromUtc, toUtc);
         var rows = m.Skip((Math.Max(1, page) - 1) * pageSize).Take(pageSize).ToList();
         List<FacetRow> facets = [];
@@ -411,11 +489,16 @@ sealed class PreviewSearch(PreviewData data, Db db, IOptions<AppOptions> options
         var cutoff = DateTime.UtcNow.AddDays(-180);
         if (fromUtc < cutoff) fromUtc = cutoff;
         var from = fromUtc;
+        var sources = c.AllSources();
+        var users = c.Users();
+        var keyword = c.KeywordText();
         return data.Records.Where(r => r.CreatedUtc >= from && r.CreatedUtc < toUtc
-                && (c.Source is null || r.SourceKey == c.Source)
+                && (sources.Count == 0 || sources.Contains(r.SourceKey))
+                && (c.RecordTypes.Count == 0 || c.RecordTypes.Contains(r.RecordType ?? "", StringComparer.OrdinalIgnoreCase))
+                && (keyword is null || (r.AuditData ?? "").Contains(keyword, StringComparison.OrdinalIgnoreCase))
                 && (c.Category is null || (c.Category == Catalog.OtherCategoryCode ? cat.Find(r.SourceKey, r.Operation) is null : cat.Find(r.SourceKey, r.Operation)?.Category == c.Category))
                 && (c.AllOperations() is not { Count: > 0 } ops || ops.Contains(r.Operation!, StringComparer.OrdinalIgnoreCase))
-                && Text(r.Operation, c.OperationStart()) && Text(r.UserId, c.User) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
+                && Text(r.Operation, c.OperationStart()) && (users.Count == 0 || users.Any(u => Text(r.UserId, u))) && Text(r.ItemName, c.Item) && Place(r.Location, c.Location) && Text(r.ClientIp, c.ClientIp)
                 && (c.RecordId is null || r.RecordId == c.RecordId)
                 && (c.ObjectContains is null || (r.ObjectId ?? "").Contains(c.ObjectContains, StringComparison.OrdinalIgnoreCase))
                 && c.AllFilters().All(f => Refine(r, f)))

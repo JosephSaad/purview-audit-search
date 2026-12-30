@@ -29,6 +29,12 @@ jobs:
       - name: Source tool rules
         shell: pwsh
         run: ./tests/Test-SourceTool.ps1
+      - name: Alerts, the sign-in check and the job server's upgrade tool
+        shell: pwsh
+        run: ./tests/Test-LoadTools.ps1
+      - name: Measuring services by site
+        shell: pwsh
+        run: ./tests/Test-MeasureServiceBySite.ps1
       - name: SQL scripts parse, and the installer runs them all
         shell: pwsh
         run: ./tests/Test-SqlSyntax.ps1
@@ -39,6 +45,21 @@ jobs:
       - name: The database for real (install, merge, shred, search, purge)
         shell: pwsh
         run: ./tests/Test-SqlIntegration.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -Keep -TrustServerCertificate
+      - name: The search procedure's filters
+        shell: pwsh
+        run: ./tests/Test-SqlSearch.ps1 -SqlServer 'localhost\SQLEXPRESS' -TrustServerCertificate
+      - name: The built-in sources, and the source tool on a database
+        shell: pwsh
+        run: ./tests/Test-BuiltInSources.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCiSources -TrustServerCertificate
+      - name: The loader against a database and the mock audit API
+        shell: pwsh
+        run: |
+          ./Install-AuditSearch.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCiLoad -TrustServerCertificate
+          ./tests/Test-LoadSql.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCiLoad -TrustServerCertificate
+      # SQL Server Express gives a query one core, so the deadlock itself cannot show here: the records are checked.
+      - name: A merge of large records
+        shell: pwsh
+        run: ./tests/Test-MergeLargeRecords.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCiLarge -TrustServerCertificate -Records 2000
       - name: The site for real (Kestrel, Windows sign-in, the records above)
         shell: pwsh
         run: ./tests/Test-SiteSmoke.ps1 -SqlServer 'localhost\SQLEXPRESS' -Database AuditSearchCi -TrustServerCertificate

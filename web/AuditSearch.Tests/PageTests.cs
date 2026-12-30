@@ -160,10 +160,10 @@ public class PageTests : IClassFixture<PreviewFactory>
     [Fact]
     public async Task Every_services_kinds_are_sent_each_tied_to_its_service_for_the_style_sheet()
     {
-        // With a service chosen the other services' kinds are still on the page, so choosing another service
-        // shows its kinds at once; the style sheet hides the groups whose number is not the chosen service's.
+        // With a workload ticked the other workloads' kinds are still on the page, so ticking another workload
+        // shows its kinds at once; the style sheet hides the groups whose number is not a ticked workload's.
         var page = await Get("/?run=1&Range=7d&Source=SharePoint");
-        var options = System.Text.RegularExpressions.Regex.Matches(page, @"<option value=""(\w+)"" data-n=""(\d+)""");
+        var options = System.Text.RegularExpressions.Regex.Matches(page, @"<input type=""checkbox"" name=""Source"" value=""(\w+)"" data-n=""(\d+)""");
         var groups = System.Text.RegularExpressions.Regex.Matches(page, @"<optgroup label=""[^""]+"" data-n=""(\d+)""");
         Assert.True(options.Count > 1);
         Assert.Equal(options.Select(m => m.Groups[2].Value), groups.Select(m => m.Groups[1].Value));
@@ -171,7 +171,7 @@ public class PageTests : IClassFixture<PreviewFactory>
         var css = await Get("/site.css");
         Assert.True(options.Count <= 30, "The style sheet ties up to 30 services to their kinds.");
         foreach (System.Text.RegularExpressions.Match m in options)
-            Assert.Contains($@"option[data-n=""{m.Groups[2].Value}""]:checked) select[name=""Kind""] optgroup:not([data-n=""{m.Groups[2].Value}""])", css);
+            Assert.Contains($@":not(:has(input[name=""Source""][data-n=""{m.Groups[2].Value}""]:checked)) select[name=""Kind""] optgroup[data-n=""{m.Groups[2].Value}""] {{ display: none; }}", css);
     }
 
     [Fact]

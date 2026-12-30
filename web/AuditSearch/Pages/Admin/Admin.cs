@@ -16,7 +16,8 @@ public sealed class HealthModel(AdminData admin) : AdminPage
     public List<SourceRow> Sources { get; private set; } = [];
     public List<ExclusionRow> Exclusions { get; private set; } = [];
     public List<RunRow> Runs { get; private set; } = [];
-    public List<PurgeRow> Purges { get; private set; } = [];
+    public PurgeBoard PurgeBoard { get; private set; } = PurgeBoard.None;
+    public List<PurgeRow> Purges => PurgeBoard.Rows;
     public List<LoadPaceRow> Pace { get; private set; } = [];
     public List<DatabaseFileRow> Files { get; private set; } = [];
     public PendingLoad? Pending { get; private set; }
@@ -24,7 +25,22 @@ public sealed class HealthModel(AdminData admin) : AdminPage
     public int Searches { get; private set; }
     public string Budget { get; private set; } = "100";
     public int RetentionDays { get; private set; }
+    /// <summary>"Records are kept N days", with the sources kept shorter named.</summary>
+    public string Kept { get; private set; } = "";
+    /// <summary>The pipeline run under way, and the hours a run may take (0: no limit): together, when the load in progress may be stopped for the day.</summary>
+    public RunningRun? Run { get; private set; }
+    public double MaxRunHours { get; private set; }
+    public DateTime Now { get; } = DateTime.UtcNow;
     public DateTime? CertificateExpires => Runs.FirstOrDefault()?.CertificateExpiresUtc;
+
+    /// <summary>MaxRunHours as the pipeline reads it: 0 to 168, 5 when it is not set or not a number.</summary>
+    public static double ReadMaxRunHours(string? value) =>
+        double.TryParse(value?.Trim(), System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands, System.Globalization.CultureInfo.InvariantCulture, out var h)
+            ? Math.Clamp(h, 0, 168) : 5;
+
+    /// <summary>A length of time in words: "about 2 h 10 min", "about 25 min".</summary>
+    public static string About(TimeSpan t) =>
+        t.TotalMinutes < 1 ? "under a minute" : t.TotalHours >= 1 ? $"about {(int)t.TotalHours} h {t.Minutes} min" : $"about {(int)Math.Ceiling(t.TotalMinutes)} min";
 
     /// <summary>Parts of the page the database did not answer for in time, by name: the page is shown without them.</summary>
     public List<string> Waiting { get; } = [];
@@ -50,20 +66,77 @@ public sealed class HealthModel(AdminData admin) : AdminPage
         CountsWaiting = !await PartAsync("the records held, oldest and newest of each source", async () => { await admin.AddCountsAsync(Sources, timeout: 10); return true; }, false);
         Exclusions = await PartAsync("what the last loads left out", admin.LastExclusionsAsync, []);
         Runs = await PartAsync("the pipeline runs", admin.RunsAsync, []);
-        Purges = await PartAsync("the purges", admin.PurgesAsync, []);
+        PurgeBoard = await PartAsync("the purges", admin.PurgeBoardAsync, PurgeBoard.None);
         Pace = await PartAsync("the pace of the last loads", admin.LoadPaceAsync, []);
         Files = await PartAsync("the database's size", admin.DatabaseFilesAsync, []);
-        Pending = await admin.PendingLoadAsync();
-        if (Pending is { DownloadedUtc: null } p) Progress = await PartAsync<LoadProgress?>("the download's progress", async () => await admin.LoadProgressAsync(p.RangeStartUtc, p.RangeEndUtc), null);
+        Pending = await PartAsync("the load in progress", admin.PendingLoadAsync, null);
+        if (Pending is { } p)
+        {
+            /* The load's own windows and the run's row: small tables the merge does not hold, each read with a short limit. */
+            Progress = await PartAsync<LoadProgress?>("the load's progress", async () => await admin.LoadProgressAsync(p.RangeStartUtc, p.RangeEndUtc), null);
+            Run = await PartAsync("the run under way", admin.RunningRunAsync, null);
+            MaxRunHours = ReadMaxRunHours(await admin.SettingAsync("MaxRunHours", "5"));
+        }
         Searches = await PartAsync("the day's searches", admin.SearchesLast24hAsync, 0);
         Budget = await admin.SettingAsync("MaxSubmissionsPer24h", "100");
         RetentionDays = await admin.RetentionDaysAsync();
+        Kept = await admin.KeptSentenceAsync(RetentionDays);
         await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Health", "viewed");
     }
+
+    /// <summary>
+    /// Asks the running purge to stop after the batch in hand, or takes the request back. The purge reads the request
+    /// before every batch; what it has deleted stays deleted, and the next purge does the rest.
+    /// </summary>
+    public async Task<IActionResult> OnPostStopPurgeAsync(bool withdraw)
+    {
+        if (!await admin.PurgeRunningAsync())
+        {
+            Problem = withdraw ? "No purge is running now: there is no request to take back." : "No purge is running now, so there is nothing to stop.";
+            return RedirectToPage();
+        }
+        /* The log row first: a change that cannot be logged is not made. */
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Health", withdraw ? "purge: the request to stop was taken back" : "purge: asked to stop after the batch in hand");
+        await admin.SetSettingAsync(AdminData.PurgeStopSetting, withdraw ? "0" : "1", Viewer.Name);
+        Message = withdraw
+            ? "The request to stop was taken back: the purge carries on, unless it had already acted on it."
+            : "The purge was asked to stop. It finishes the batch in hand first, which can take a minute; what it has deleted stays deleted, and the next purge does the rest. Reload the page to see it stopped.";
+        return RedirectToPage();
+    }
+}
+
+/// <summary>
+/// A shorter retention waiting to be confirmed: of one source, or of the database (Key null). Past is about how many
+/// records it would delete, by source; null when they could not be counted.
+/// </summary>
+public sealed record Shortening(string? Key, string What, int Days, int Was, DateTime CutoffUtc, List<RecordsPast>? Past, bool Over = false, string? Reason = null)
+{
+    public long Records => Past?.Sum(p => p.Records) ?? 0;
+
+    /// <summary>What was confirmed, for the access log.</summary>
+    public string Logged => $"Confirmed: {(Past is null ? "records (not counted)" : $"about {Records.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} record(s)")} older than {CutoffUtc.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)}Z to be deleted";
 }
 
 public sealed class SourcesModel(AdminData admin) : AdminPage
 {
+    /// <summary>The shorter retention just asked for, shown with what it would delete and a button that confirms it. Nothing is saved while it is set.</summary>
+    public Shortening? Confirm { get; private set; }
+
+    /// <summary>
+    /// Whether a post confirms the shortening the page showed: the same days, from the same days as kept now. A form
+    /// posted without them, or after someone else changed the retention, is shown the question (again).
+    /// </summary>
+    public static bool Confirmed(int days, int keptNow, int? confirm, int? was) => confirm == days && was == keptNow;
+
+    async Task<Shortening> ShorteningAsync(string? key, string what, int days, int was, bool over = false, string? reason = null)
+    {
+        var cutoff = DateTime.UtcNow.AddDays(-days);
+        return new(key, what, days, was, cutoff, await admin.RecordsPastAsync(cutoff, days, key), over, reason);
+    }
+
+    /// <summary>What a longer retention does to a purge that is running: true whether one is or not.</summary>
+    const string Restored = "Records already deleted do not come back. A purge that is running reads this before its next batch, and from then on deletes nothing this keeps.";
+
     public static readonly string[] Fields = ["UserId", "Operation", "UserType", "RecordType"];
 
     public List<SourceRow> Sources { get; private set; } = [];
@@ -75,6 +148,36 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
     /// <summary>The FirstLoadDays setting as the load reads it: 1 to 180, anything else 0 (the retention boundary).</summary>
     public static int ReadFirstLoadDays(string? value) =>
         int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var d) && d is >= 1 and <= 180 ? d : 0;
+
+    /// <summary>The intake rules: the most a change may set without an override that is logged with its reason.</summary>
+    public const int IntakeRetentionDays = AdminData.RetentionIntakeDays, IntakeFirstLoadDays = AdminData.FirstLoadIntakeDays;
+
+    /// <summary>
+    /// What of a new retention is over the intake rule, or null. A value that is the one already stored is no change
+    /// and is not judged: a database holding 36 days keeps it without an override.
+    /// </summary>
+    public static string? RetentionOver(int days, int stored) =>
+        days > IntakeRetentionDays && days != stored ? $"records kept {days} day(s), over the limit of {IntakeRetentionDays}" : null;
+
+    /// <summary>
+    /// What of a new first load is over the intake rule, or null. 0 starts at the retention boundary, so it reaches as
+    /// far back as records are kept. The value already stored is not judged.
+    /// </summary>
+    public static string? FirstLoadOver(int days, int stored, int retentionDays)
+    {
+        var reach = days > 0 ? Math.Min(days, retentionDays) : retentionDays;
+        return reach > IntakeFirstLoadDays && days != stored
+            ? $"a first load reaching {reach} day(s) back{(days == 0 ? " (the retention boundary)" : "")}, over the limit of {IntakeFirstLoadDays}" : null;
+    }
+
+    /// <summary>The reason given for an override, as it is logged; null when none was given.</summary>
+    static string? Reason(string? reason)
+    {
+        reason = reason?.Trim();
+        return string.IsNullOrEmpty(reason) ? null : reason.Length <= 400 ? reason : reason[..400];
+    }
+
+    const string OverrideHow = "To go past it, tick \"Override the limit\" and give the reason: both are written to the access log.";
 
     async Task LoadAsync()
     {
@@ -97,11 +200,51 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
         var s = Sources.FirstOrDefault(x => x.SourceKey == key);
         if (s is null) { Problem = "No such source."; return RedirectToPage(); }
         /* The log row first: a change that cannot be logged is not made. */
-        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"source {key}: Enabled {s.Enabled} -> {enabled}");
+        /* A source never loaded starts a week back when it is switched on, not at the retention boundary. */
+        var first = enabled && !s.Enabled && !s.EverMerged;
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"source {key}: Enabled {s.Enabled} -> {enabled}"
+            + (first ? $"; never loaded, so its first load starts no further than {IntakeFirstLoadDays} days back" : ""));
         await admin.SetSourceEnabledAsync(key, enabled, Viewer.Name);
-        Message = enabled
-            ? $"{s.DisplayName} is on. Its next load starts where its data ends, or at the retention boundary if that is later."
-            : $"{s.DisplayName} is off. Nothing more is loaded for it; the records already held stay until they age out.";
+        Message = !enabled ? $"{s.DisplayName} is off. Nothing more is loaded for it; the records already held stay until they age out."
+            : first ? $"{s.DisplayName} is on. It has never been loaded, so its first load starts {IntakeFirstLoadDays} days back (or later, where it was set to). It takes its share of the day's audit searches from the next run."
+            : $"{s.DisplayName} is on. Its next load starts where its data ends, or at the retention boundary if that is later.";
+        return RedirectToPage();
+    }
+
+    /// <summary>
+    /// A source's own retention: blank keeps its records as long as the database's; a number keeps them shorter, never
+    /// longer. One that shortens what is kept deletes records at the next purge, so the first post of it saves nothing:
+    /// the page says about how many, and only a post that confirms that same number saves it.
+    /// </summary>
+    public async Task<IActionResult> OnPostSourceRetentionAsync(string key, string? days, int? confirm = null, int? was = null)
+    {
+        await LoadAsync();
+        var s = Sources.FirstOrDefault(x => x.SourceKey == key);
+        if (s is null) { Problem = "No such source."; return RedirectToPage(); }
+        int? own = null;
+        if (!string.IsNullOrWhiteSpace(days))
+        {
+            if (!int.TryParse(days.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var d) || d is < 1 or > 180)
+            {
+                Problem = "A source's own retention is a whole number of days from 1 to 180, or blank to keep its records as long as the database's.";
+                return RedirectToPage();
+            }
+            if (d > RetentionDays && d != s.RetentionDays)
+            {
+                Problem = $"{s.DisplayName} cannot be kept {d} days: the database keeps records {RetentionDays} days, and a source can be kept shorter than that, never longer. Give {RetentionDays} or less, or leave it blank.";
+                return RedirectToPage();
+            }
+            own = d;
+        }
+        int kept = s.KeptDays(RetentionDays), keeps = own is { } o && o < RetentionDays ? o : RetentionDays;
+        Shortening? shorter = keeps < kept ? await ShorteningAsync(key, s.DisplayName, keeps, kept) : null;
+        if (shorter is not null && !Confirmed(keeps, kept, confirm, was)) { Confirm = shorter; return Page(); }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"source {key}: RetentionDays {s.RetentionDays?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "(the database's)"} -> {own?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "(the database's)"}{(shorter is null ? "" : $". {shorter.Logged}")}");
+        await admin.SetSourceRetentionAsync(key, own, Viewer.Name);
+        Message = own is null ? $"{s.DisplayName} is kept as long as the database's retention, {RetentionDays} days.{(keeps > kept ? " " + Restored : "")}"
+            : own >= RetentionDays ? $"{s.DisplayName} is set to {own} days, which is the database's retention or more: it is kept {RetentionDays} days.{(keeps > kept ? " " + Restored : "")}"
+            : keeps >= kept ? $"{s.DisplayName} is now kept {own} days.{(keeps > kept ? " " + Restored : "")}"
+            : $"{s.DisplayName} is now kept {own} days. The next purge deletes its older records for good; a search of {s.DisplayName} alone stops showing them at once, a search across sources when they are deleted.";
         return RedirectToPage();
     }
 
@@ -119,23 +262,47 @@ public sealed class SourcesModel(AdminData admin) : AdminPage
         return RedirectToPage();
     }
 
-    public async Task<IActionResult> OnPostRetentionAsync(int days)
+    /// <summary>The database's retention. A shorter one is confirmed first, as a source's own is.</summary>
+    public async Task<IActionResult> OnPostRetentionAsync(int days, bool over = false, string? reason = null, int? confirm = null, int? was = null)
     {
         if (days is < 1 or > 180) { Problem = "Retention is between 1 and 180 days: Purview itself keeps these records 180 days."; return RedirectToPage(); }
         var before = await admin.RetentionDaysAsync();
-        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"RetentionDays {before} -> {days}");
+        var past = RetentionOver(days, before);
+        if (past is not null && (!over || Reason(reason) is null))
+        {
+            Problem = $"Not changed: {days} days is over the intake limit of {IntakeRetentionDays} days of retention. {OverrideHow}";
+            return RedirectToPage();
+        }
+        Shortening? shorter = days < before ? await ShorteningAsync(null, "every source", days, before, past is not null, past is null ? null : Reason(reason)) : null;
+        if (shorter is not null && !Confirmed(days, before, confirm, was))
+        {
+            await LoadAsync();
+            Confirm = shorter;
+            return Page();
+        }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"RetentionDays {before} -> {days}"
+            + (shorter is null ? "" : $". {shorter.Logged}")
+            + (past is null ? "" : $". Intake limit overridden: {past}. Reason: {Reason(reason)}"));
         await admin.SetSettingAsync("RetentionDays", days.ToString(System.Globalization.CultureInfo.InvariantCulture), Viewer.Name);
         Message = days < before
-            ? $"Records are now kept {days} days. Older ones stop being shown at once and are deleted by the next run."
-            : $"Records are now kept {days} days. Records already deleted do not come back; each source's next load reaches back only as far as its data ends.";
+            ? $"Records are now kept {days} days. Older ones stop being shown at once and are deleted for good by the next run."
+            : days == before ? $"Records are now kept {days} days."
+            : $"Records are now kept {days} days. {Restored} Each source's next load reaches back only as far as its data ends.";
         return RedirectToPage();
     }
 
-    public async Task<IActionResult> OnPostFirstLoadAsync(int days)
+    public async Task<IActionResult> OnPostFirstLoadAsync(int days, bool over = false, string? reason = null)
     {
         if (days is < 0 or > 180) { Problem = "The first load starts between 0 and 180 days back (0: at the retention boundary)."; return RedirectToPage(); }
         var before = ReadFirstLoadDays(await admin.SettingAsync("FirstLoadDays", "0"));
-        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"FirstLoadDays {before} -> {days}");
+        var past = FirstLoadOver(days, before, await admin.RetentionDaysAsync());
+        if (past is not null && (!over || Reason(reason) is null))
+        {
+            Problem = $"Not changed: that is {past} days. {OverrideHow}";
+            return RedirectToPage();
+        }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Sources", $"FirstLoadDays {before} -> {days}"
+            + (past is null ? "" : $". Intake limit overridden: {past}. Reason: {Reason(reason)}"));
         await admin.SetSettingAsync("FirstLoadDays", days.ToString(System.Globalization.CultureInfo.InvariantCulture), Viewer.Name);
         Message = days == 0
             ? "A source never loaded now starts at the retention boundary. Sources already loaded carry on from where their data ends."
@@ -381,7 +548,7 @@ public sealed class InteractionsModel(AdminData admin, CatalogService catalogs) 
     async Task LoadAsync()
     {
         Cat = await catalogs.GetAsync();
-        Sources = await admin.SourceNamesAsync();
+        Sources = await admin.AllSourceNamesAsync();   // every source, on or off: an activity can be named before its source is loaded
         Held = await admin.OperationsHeldAsync();
         Filters = await admin.FiltersAdminAsync();
         Fields = (await admin.SearchableFieldsAsync()).Select(f => (f.SourceKey, f.Element)).ToHashSet();
@@ -408,6 +575,19 @@ public sealed class InteractionsModel(AdminData admin, CatalogService catalogs) 
             $"activity {source}/{operation}: \"{before?.Category}\" \"{before?.Name}\" -> \"{category}\" \"{name}\"; sentence \"{sentence}\"");
         await admin.SetInteractionAsync(source, operation, category, name, sentence, Viewer.Name);
         Message = $"{operation} now reads as \"{name}\", under {category}.";
+        return Back();
+    }
+
+    /// <summary>Leaves an activity out of the site's lists, or offers it again. Its records are found and named as before.</summary>
+    public async Task<IActionResult> OnPostInteractionHiddenAsync(string source, string operation, bool hidden)
+    {
+        await LoadAsync();
+        if (Cat.Find(source, operation) is not { } i) { Problem = "No such activity."; return Back(); }
+        await Log.WriteAsync(Viewer, AccessLog.Admin, "/Admin/Interactions", $"activity {source}/{operation} \"{i.Name}\": {(hidden ? "left out of the activity lists" : "listed again")}");
+        if (!await admin.SetInteractionHiddenAsync(source, operation, hidden, Viewer.Name)) { Problem = "That activity is no longer there."; return Back(); }
+        Message = hidden
+            ? $"\"{i.Name}\" is left out of the activity lists. Its records are still found, shown under its name, and can be searched by operation name ({operation})."
+            : $"\"{i.Name}\" is listed again.";
         return Back();
     }
 
