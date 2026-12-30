@@ -47,6 +47,13 @@ param(
     [ValidateScript({ if ($_ -eq 0 -or ($_ -ge 10000 -and $_ -le 5000000)) { $true } else { throw '-RecordsPerSearch takes 0 (the load chooses) or 10000 to 5000000.' } })]
     [long] $RecordsPerSearch,
     [ValidateRange(0, 168)] [double] $MaxRunHours,
+    # The one mail server the run may sign in to, as -ServiceAccount, to send its alerts: needed only for a server
+    # that refuses mail without a sign-in. It is used when it is also the Mail server of Admin > Load settings and
+    # the connection is encrypted there; in every other case mail is sent without signing in. None turns it off,
+    # as it is unless set. It is set here and not on the site, so that whoever may change the site's settings
+    # cannot have the account sign in to a server of their own.
+    [ValidateScript({ if ($_ -match '^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$') { $true } else { throw '-AlertMailSignInServer takes one server name, such as smtp.contoso.com, or None.' } })]
+    [string] $AlertMailSignInServer,
     [string] $TaskName = 'Purview Audit Search load'
 )
 
@@ -114,6 +121,11 @@ $thumb  = Set-JobSetting -Name 'CertificateThumbprint' -Given $CertificateThumbp
 [void] (Set-JobSetting -Name 'MaxSubmissionsPer24h' -Given $(if ($PSBoundParameters.ContainsKey('MaxSubmissionsPer24h')) { $MaxSubmissionsPer24h }) -Default '100')
 [void] (Set-JobSetting -Name 'RecordsPerSearch' -Given $(if ($PSBoundParameters.ContainsKey('RecordsPerSearch')) { if ($RecordsPerSearch -eq 0) { 'Auto' } else { $RecordsPerSearch } }) -Default 'Auto')
 [void] (Set-JobSetting -Name 'MaxRunHours' -Given $(if ($PSBoundParameters.ContainsKey('MaxRunHours')) { $MaxRunHours }) -Default '5')
+if ($PSBoundParameters.ContainsKey('AlertMailSignInServer')) {
+    $signIn = Set-JobSetting -Name 'AlertSmtpSignInServer' -Given $(if ($AlertMailSignInServer -ieq 'none') { 'None' } else { $AlertMailSignInServer })
+    if ($signIn -eq 'None') { Write-Host 'Alerts are mailed without signing in to the mail server.' }
+    else { Write-Host "Alerts are mailed signed in as the service account when they go through $signIn, encrypted. Admin > Load settings shows whether both hold." }
+}
 $account = Set-JobSetting -Name 'ServiceAccount' -Given $ServiceAccount
 foreach ($pair in @(@('TenantId', $tenant), @('ClientId', $client), @('CertificateThumbprint', $thumb), @('ServiceAccount', $account))) {
     if (-not $pair[1]) { throw "-$($pair[0]) has never been given for $Database. Pass it this time; later runs keep it." }

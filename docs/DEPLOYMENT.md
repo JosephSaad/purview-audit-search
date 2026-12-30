@@ -24,11 +24,15 @@ you fix the disk.
 
 | | 100 million records | 300 million | 500 million |
 |---|---|---|---|
-| A day, over 180 days | 0.6 million | 1.7 million | 2.8 million |
+| A day, kept 30 days (a new database) | 3.3 million | 10 million | 16.7 million |
+| A day, kept 180 days | 0.6 million | 1.7 million | 2.8 million |
 | Data file, at about 4.6 KB a record: the record, its indexes and its shredded rows | 460 GB | 1,400 GB | 2,300 GB |
 | Audit searches for the first load, at about 1,000,000 records each (the most `RecordsPerSearch` chooses by itself) | 100 | 300 | 500 |
 | First load at 100 searches a day (the default) | 1 day | 3 days | 5 days |
 | First load at 180 searches a day | 1 day | 2 days | 3 days |
+
+The columns are records held. The first-load rows are for a first load that reads all of them; a new database's
+reads 7 days, about a quarter of what it holds once 30 days have passed.
 
 - **Disk.** Create the data file at its full size on fast storage, and give the log 20 GB: each load is one
   transaction of about 5 million records. `tempdb` needs about the same.
@@ -40,6 +44,9 @@ you fix the disk.
   (`CS_AuditRecord_Search`), a fraction of the table's size: give SQL Server memory for it, and let a query use
   several cores (the database's MAXDOP; 8 is what the timings in the changelog were taken with). A search by user,
   item, IP or record id seeks an index of its own and stays fast at any size.
+- **What can be saved later.** On a database that has run for some weeks, `tools/Set-AuditSearchIndexes.ps1` lists the
+  record table's indexes with their size and use, and `tools/Convert-AuditSearchFieldTable.ps1` says what a large field
+  table would take as a columnstore. See [OPERATIONS.md](OPERATIONS.md), "Storage of a large database".
 - **The installer's first run over existing data builds that index**, once: about a minute for each 5 million
   records, with searches waiting meanwhile. Stop the load first (the installer waits for it anyway).
 - **Read-committed snapshot.** The installer turns it on (`READ_COMMITTED_SNAPSHOT`), so searches and the Health
@@ -77,7 +84,8 @@ needs one permission.
 
    Export its public key (`.cer`) and upload it under **Certificates & secrets > Certificates**. Do not create a
    client secret.
-4. Note the tenant, the application (client) ID and the certificate's thumbprint.
+4. Note the tenant, the application (client) ID and the certificate's thumbprint. Step 3 below checks that they work
+   before anything is loaded.
 
 ## 2. The database
 
@@ -88,23 +96,39 @@ logins:
 ./Install-AuditSearch.ps1 -SqlServer sql01 -ServiceAccount 'CONTOSO\svc-auditsearch$' -WebAppAccount 'CONTOSO\svc-auditweb$'
 ```
 
-It creates `PurviewAuditSearch` (SIMPLE recovery), runs the six scripts in `sql\`, stores `RetentionDays` (180)
-and `ReportingTimeZone` (UTC), makes the load's account owner of the data and adds the site's account to
-`AuditSearchWebApp`.
+It creates `PurviewAuditSearch` (SIMPLE recovery), runs the six scripts in `sql\`, stores `RetentionDays` (30),
+`FirstLoadDays` (7) and `ReportingTimeZone` (UTC), splits the records by day, makes the load's account owner of the
+data and adds the site's account to `AuditSearchWebApp`.
 
-- Another retention or time zone: add `-RetentionDays 90 -ReportingTimeZone 'Eastern Standard Time'`. The zone is
-  a Windows time zone name. Both can be changed later in Admin > Sources.
-- A shorter first load: add `-FirstLoadDays 30`. Each source's first load then reads only the last 30 days, and the
-  records build up to `RetentionDays` as the days pass. Set it before the first load runs; it can also be set in
-  Admin > Sources, and it applies to any source added later.
+- Another time zone: add `-ReportingTimeZone 'Eastern Standard Time'`, a Windows time zone name. It can be changed
+  later in Admin > Sources.
+- **A new database keeps records 30 days, and each source's first load reads the last 7 days.** Records then build up
+  to 30 days as the days pass. Shorter values need nothing more. Longer ones, up to 180 days, are refused unless you
+  say so, and the override is written to the access log (Admin > Log) with your reason:
+
+  ```powershell
+  ./Install-AuditSearch.ps1 -SqlServer sql01 -RetentionDays 90 -FirstLoadDays 30 -OverrideIntakeLimit -OverrideReason 'Quarterly access review'
+  ```
+
+  Set the first load before it runs: a source already loaded is not changed. `-FirstLoadDays 0` starts at the
+  retention boundary. Both can also be set in Admin > Sources, under the same limits. A database that already exists
+  keeps the values it has. A `-RetentionDays` that would delete records it holds is refused, with the count, unless
+  `-DeleteOlderRecords` is given too.
+- One source for fewer days than the rest: Admin > Sources, or `tools/Set-AuditSearchSource.ps1 -RetentionDays`
+  ([SOURCES.md](SOURCES.md)).
 - The server is kept at MAXDOP 1: add `-DatabaseMaxDop 8` (or the cores you can give it). It sets this database's
   own MAXDOP, so merges and searches use several cores while every other database stays at the server's setting.
   The installer prints how many cores a query in the database may use.
-- The database takes in millions of records a day: `-PartitionByDay` splits the record table and the field tables
-  by day, once, so the purge empties whole days at once in place of deleting their rows. Run it with the load
-  stopped; it rebuilds every index and cannot be undone. Not needed for a small tenant.
+- **A new database is split by day**, so its purge empties whole days at once in place of deleting their rows. If the
+  split fails, the installation goes on unsplit and says so. `-NoPartitionByDay` leaves it unsplit. A database that
+  already holds records is never split by an upgrade: `tools/Convert-AuditSearchToDaily.ps1` says what it would take
+  and does it when told to ([OPERATIONS.md](OPERATIONS.md), "Storage of a large database").
+- A DBA creates the empty database beforehand: it is split by day, but counts as an existing one for the limits above.
+  Add `-RetentionDays 30 -FirstLoadDays 7`, or it keeps 180 days and starts at the boundary.
 - A DBA creates the logins: add `-SkipLogins`.
 - SQL Server uses its own self-signed certificate: add `-TrustServerCertificate` here and in the next two steps.
+- The installer says when the log file is over 50 GB with under 5% in use, with the commands to shrink it. It shrinks
+  nothing.
 
 ## 3. The scheduled load
 
@@ -117,6 +141,16 @@ On the job server, in an elevated PowerShell 7, from the folder holding these fi
 It stores the sign-in settings in the database, lets the account read the certificate's private key, and
 registers the task **Purview Audit Search load**, every 6 hours. A gMSA needs no password; for any other account,
 set its password on the task in Task Scheduler.
+
+Check the sign-in before the first load, running as the task's account:
+
+```powershell
+./tools/Test-AuditSearchSignIn.ps1 -SqlServer sql01 -Database PurviewAuditSearch
+```
+
+It says OK, WARN or FAIL for each of six things: the certificate is there, this account can use its private key, it has
+not expired (a warning under 30 days), Microsoft takes the sign-in, the permission is granted, and the audit search
+service answers. It creates no search. `-SkipGraph` checks the certificate alone.
 
 Then run the first load yourself, so you see it:
 
@@ -138,12 +172,12 @@ it on every later run:
 Add `-TrustServerCertificate`, `-TenantId`, `-ClientId`, `-CertificateThumbprint` or `-LogFolder` to the first
 command when the job server installer has not stored them.
 
-The first load of each source starts 180 days back and takes days on a large tenant (the table above). You do
-not need to watch it:
+The first load of each source starts 7 days back, or as far as you set it, and can take days on a large tenant (the
+table above). You do not need to watch it:
 
 - It is cut into loads of about 5 million records, oldest first, one a source in turn. Each load is merged and
   searchable as it finishes, and Admin > Health shows how far each source has reached, and, while a load runs, how
-  much of it Purview has searched and how much is written.
+  much of it Purview has searched, how much is written and, where the figures support one, the time left.
 - The log says every 15 seconds what the load is doing: how much of its range is loaded, how many searches
   Purview is still running and for how long, how many records the finished searches found and how long their
   download will take, and, during the merge, which of its four steps it is on.
@@ -155,6 +189,10 @@ not need to watch it:
 - A scheduled run stops starting new loads after 5 hours (`MaxRunHours`), runs the purge, and ends. The next run,
   an hour later at most, carries on from where each source ended.
 - You can stop it at any time with Ctrl+C. Run it again, or leave it to the task: it resumes.
+
+To be told when a run fails or falls behind, set a webhook or a mail server in **Admin > Load settings** once the site
+is up ([OPERATIONS.md](OPERATIONS.md), "Alerts"). A mail server that wants a sign-in is named on the job server, with
+`-AlertMailSignInServer`.
 
 ### Check the first load (do not skip)
 
@@ -184,6 +222,10 @@ server's version and collation before the real install:
 ```powershell
 ./tests/Test-SqlIntegration.ps1 -SqlServer sql01
 ```
+
+`./tests/Test-SqlSearch.ps1 -SqlServer sql01` checks the search's filters the same way, on records it writes itself.
+Add `-Rows 2000000 -Timing` to measure them on your server. `tests/Test-MergeLargeRecords.ps1` merges a first load of
+large records on several cores.
 
 To see the site run against that database with your own Windows sign-in before IIS is involved, keep the database
 and run the site test against it. It starts the site on Kestrel on this machine, opens every page as you, and checks
@@ -222,19 +264,39 @@ setspn -S HTTP/auditsearch.contoso.com CONTOSO\svc-auditweb$
 
 ## Updating
 
-Copy the new files over the old on each server, then run the same three installers with no settings:
+Between runs, with the scheduled task disabled until all three are done: a run of the old scripts puts the old
+procedures back into the database. The database first, then the site, then the job server. From the new release's
+folder:
 
 ```powershell
 ./Install-AuditSearch.ps1 -SqlServer sql01
 ```
 
 ```powershell
-# Windows PowerShell 5.1 (powershell.exe), elevated
+# On each web server: Windows PowerShell 5.1 (powershell.exe), elevated
 ./web/Install-AuditSearchSite.ps1
 ```
 
-The database installer stops at once if a load is running; run it again when the load has finished. The job
-server needs no re-install unless a setting changes.
+```powershell
+# On the job server: -WhatIf first shows what it would replace
+./tools/Update-AuditSearchJobServer.ps1 -Source . -Destination C:\AuditSearch -WhatIf
+./tools/Update-AuditSearchJobServer.ps1 -Source . -Destination C:\AuditSearch
+```
+
+Then enable the task again.
+
+- **No setting is needed, and none is changed.** An existing database keeps its retention, its first load and its
+  partitioning. New sources, exclusion rules and storage choices arrive switched off.
+- **The database installer stops at once if a load is running**; run it again when the load has finished.
+- **The job server's update refuses while a run is in progress.** Run it in an elevated window, so that it can see the
+  scheduled task. It takes the database from `-SqlServer` and `-Database`, else from the installed
+  `production.settings.psd1`, else from the task, and refuses when they name different ones. It copies the scripts,
+  `sql\` and `tools\`, keeps each file it replaces under `backup\<date_time>` in the installed folder (copy that back to
+  undo; `-BackupFolder` names another place), and leaves the settings file, the logs, the database and the task alone.
+- **If that update fails, it puts the old files back and says so.** Leave the task disabled until it succeeds: a run of
+  the old scripts puts the old merge back into the database. Where the old files could not be put back, no run can start
+  from the folder and `UPGRADE-NOT-FINISHED.txt` in it says what to do. Running the update again finishes it.
+- The job server's installer runs again only to change a setting.
 
 ## Removing
 

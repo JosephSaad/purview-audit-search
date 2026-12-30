@@ -7,6 +7,7 @@
       app.AccessLog               every search, record opened, export, refusal and admin change
       app.usp_SearchAuditRecords  the one search: the results page and the CSV export both call it
       app.usp_GetAuditRecord      one record, with its raw JSON
+      app.usp_ListRecordTypes     the record types held, by source, for the search form's list
       app.usp_PurgeAccessLog      the access log's own retention (AccessLogRetentionDays, 365)
       app.ExportJob               exports run in the background: the search, its state, and the file, kept a day
       app.DataProtectionKey       the keys that sign the site's forms, shared by every web server and kept across restarts
@@ -149,6 +150,22 @@ GO
       @Operations   any number of exact operations, comma-separated.
       @Operation    one operation, exact or a prefix (File*).
 
+    Several at once, as Purview's own search takes them. Each is given beside
+    the single value it extends, and the two are added together:
+      @SourceKeys   any number of sources, comma-separated.
+      @UserIds      any number of whole user names, as a JSON list of text
+                    (a name may hold a comma, so no separator is safe).
+      @RecordTypes  any number of record types, comma-separated.
+
+    @Keyword is text anywhere in the record's own JSON, in any letter case.
+    The JSON is stored compressed and is in no index, so every record the
+    other filters leave is read whole and unpacked: by far the dearest
+    filter. It is refused (50140) under 3 characters and over a time range
+    longer than @KeywordMaxDays (31), and the site runs it only as a
+    background export, under that export's time limit. The text is matched
+    as the JSON holds it: the caller writes a backslash or a double quote
+    as JSON does (\\ and \").
+
     @Filters refines by any shredded value of the source, at any depth: a
     JSON list of up to 10 {"field": Element, "op": ..., "value": ...}, all of
     which must hold. Element is the path as people read it (UserAgent,
@@ -199,13 +216,26 @@ CREATE OR ALTER PROCEDURE app.usp_SearchAuditRecords
     @CountCap       INT             = 10000,
     @IncludeRaw     BIT             = 0,
     @Probe          INT             = 500000,   -- matches kept from the first look; when that is all of them, they answer the search
-    @SortMax        INT             = 500000    -- up to this many matches the newest are found by a sort; above it the table is read backward
+    @SortMax        INT             = 500000,   -- up to this many matches the newest are found by a sort; above it the table is read backward
+    @SourceKeys     VARCHAR(4000)   = NULL,
+    @UserIds        NVARCHAR(MAX)   = NULL,
+    @RecordTypes    VARCHAR(4000)   = NULL,
+    @Keyword        NVARCHAR(400)   = NULL,
+    @KeywordMaxDays INT             = 31
 WITH EXECUTE AS OWNER
 AS
 BEGIN
     SET NOCOUNT ON;
 
     DECLARE @cutoff DATETIME2(0) = audit.RetentionCutoffUtc();
+    /* A search of one source alone goes by that source's own boundary, which is the setting's or later (a source
+       can be kept shorter, never longer). A search across sources goes by the setting's: a record of a source kept
+       shorter is then shown until the purge deletes it. */
+    IF NULLIF(@SourceKey, '') IS NOT NULL AND NULLIF(LTRIM(RTRIM(@SourceKeys)), '') IS NULL
+    BEGIN
+        DECLARE @own DATETIME2(0) = audit.SourceRetentionCutoffUtc(@SourceKey);
+        IF @own > @cutoff SET @cutoff = @own;
+    END;
     IF @FromUtc IS NULL OR @FromUtc < @cutoff SET @FromUtc = @cutoff;   -- nothing past retention is shown, purged yet or not
     IF @ToUtc IS NULL SET @ToUtc = SYSUTCDATETIME();
     IF @PageSize IS NULL OR @PageSize < 1 SET @PageSize = 50;
@@ -257,6 +287,49 @@ BEGIN
 
     IF NULLIF(@SourceKey, '') IS NOT NULL SET @where += N' AND a.SourceKey = @SourceKey';
     IF NULLIF(@RecordId, '') IS NOT NULL SET @where += N' AND a.RecordId = @RecordId';
+
+    /* ---- Several sources, users or record types ------------------------------ */
+    DECLARE @pSourceKeys VARCHAR(4000) = NULLIF(LTRIM(RTRIM(@SourceKeys)), ''), @pRecordTypes VARCHAR(4000) = NULLIF(LTRIM(RTRIM(@RecordTypes)), '');
+    IF @pSourceKeys IS NOT NULL
+        SET @where += N' AND a.SourceKey IN (SELECT CAST(LTRIM(RTRIM(s.value)) AS VARCHAR(32)) FROM STRING_SPLIT(@pSourceKeys, '','') AS s)';
+    IF @pRecordTypes IS NOT NULL
+        SET @where += N' AND a.RecordType IN (SELECT CAST(LTRIM(RTRIM(t.value)) AS VARCHAR(128)) FROM STRING_SPLIT(@pRecordTypes, '','') AS t)';
+    /* The users go into a table of their own, so that SQL Server knows how many there are and seeks the user index
+       once for each. A statement run by sp_executesql sees a temporary table of the procedure that runs it. */
+    DECLARE @users INT = 0;
+    CREATE TABLE #u (UserId NVARCHAR(512) COLLATE DATABASE_DEFAULT NOT NULL);
+    IF NULLIF(LTRIM(RTRIM(@UserIds)), N'') IS NOT NULL
+    BEGIN
+        IF ISJSON(@UserIds) = 0 OR LEFT(LTRIM(@UserIds), 1) <> N'['
+            THROW 50140, N'Search refused: @UserIds must be a JSON list of user names.', 1;
+        INSERT INTO #u (UserId)
+        SELECT DISTINCT TOP (201) LTRIM(RTRIM(CAST(j.[value] AS NVARCHAR(512))))
+        FROM OPENJSON(@UserIds) AS j
+        WHERE j.[type] = 1 AND LTRIM(RTRIM(j.[value])) <> N'';
+        SET @users = @@ROWCOUNT;
+        IF @users > 200
+            THROW 50140, N'Search refused: at most 200 users.', 1;
+        IF @users > 0 SET @where += N' AND a.UserId IN (SELECT u.UserId FROM #u AS u)';
+    END;
+
+    /* ---- Text anywhere in the record ------------------------------------------ */
+    DECLARE @pKeyword NVARCHAR(900) = NULL;
+    IF NULLIF(LTRIM(RTRIM(@Keyword)), N'') IS NOT NULL
+    BEGIN
+        IF @KeywordMaxDays IS NULL OR @KeywordMaxDays < 1 SET @KeywordMaxDays = 31;
+        IF @KeywordMaxDays > 366 SET @KeywordMaxDays = 366;
+        IF LEN(LTRIM(RTRIM(@Keyword))) < 3
+            THROW 50140, N'Search refused: a keyword needs at least 3 characters.', 1;
+        /* Measured to now, not to an End in the future: nothing is held past now. */
+        IF DATEDIFF(MINUTE, @FromUtc, CASE WHEN @ToUtc > SYSUTCDATETIME() THEN SYSUTCDATETIME() ELSE @ToUtc END) > @KeywordMaxDays * 1440
+        BEGIN
+            DECLARE @km NVARCHAR(300) = CONCAT(N'Search refused: a keyword search reads the whole of every record, so its time range may be at most ', @KeywordMaxDays, N' days.');
+            THROW 50140, @km, 1;
+        END;
+        /* Upper case compared byte by byte, as for "contains" in the object id. */
+        SET @pKeyword = UPPER(N'%' + REPLACE(REPLACE(REPLACE(REPLACE(LTRIM(RTRIM(@Keyword)), N'\', N'\\'), N'%', N'\%'), N'_', N'\_'), N'[', N'\[') + N'%');
+        SET @where += N' AND UPPER(CAST(DECOMPRESS(a.AuditDataGz) AS NVARCHAR(MAX))) COLLATE Latin1_General_100_BIN2 LIKE @pKeyword ESCAPE N''\''';
+    END;
 
     DECLARE @pObject NVARCHAR(900) = NULL;
     IF NULLIF(LTRIM(RTRIM(@ObjectContains)), N'') IS NOT NULL
@@ -382,9 +455,27 @@ BEGIN
     DECLARE @CountTo INT = CASE WHEN @CountCap > @SortMax THEN @CountCap ELSE @SortMax END;   -- the count is right up to the larger of the two
     /* A site has an index too (IX_AuditRecord_Location), which carries what the look takes: left to SQL Server
        unless "contains" or a refine row is also asked, which that index does not hold. */
-    DECLARE @cs NVARCHAR(100) = CASE WHEN NULLIF(@RecordId, '') IS NOT NULL OR @pUserId IS NOT NULL OR @pItemName IS NOT NULL OR @pClientIp IS NOT NULL
+    /* An index an administrator has dropped (tools/Set-AuditSearchIndexes.ps1) cannot be sought: that look goes
+       through the columnstore too. */
+    DECLARE @ixUser BIT = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_User') THEN 1 ELSE 0 END,
+            @ixItem BIT = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_Item') THEN 1 ELSE 0 END,
+            @ixIp   BIT = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'IX_AuditRecord_ClientIp') THEN 1 ELSE 0 END;
+    /* The columnstore itself is away while a database is split by day (audit.usp_PartitionByDay builds it again
+       last): naming it then would fail every search. */
+    DECLARE @csHint NVARCHAR(100) = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.AuditRecord') AND name = N'CS_AuditRecord_Search')
+                                         THEN N' WITH (INDEX (CS_AuditRecord_Search))' ELSE N'' END;
+    DECLARE @cs NVARCHAR(100) = CASE WHEN NULLIF(@RecordId, '') IS NOT NULL
+                                          OR ((@pUserId IS NOT NULL OR @users > 0) AND @ixUser = 1)
+                                          OR (@pItemName IS NOT NULL AND @ixItem = 1)
+                                          OR (@pClientIp IS NOT NULL AND @ixIp = 1)
+                                          OR @pKeyword IS NOT NULL
                                           OR (@pLocation IS NOT NULL AND @locKey = 1 AND @pObject IS NULL AND NOT EXISTS (SELECT 1 FROM @flt))
-                                     THEN N'' ELSE N' WITH (INDEX (CS_AuditRecord_Search))' END;
+                                     THEN N'' ELSE @csHint END;
+    /* A keyword is not in the columnstore: every look for it unpacks the records it reads. So the first look keeps
+       as many matches as the count goes to, and nothing is counted or sorted a second time: its keys answer the
+       search, or, past that many, the table is read backward and stops at the rows asked for. */
+    IF @pKeyword IS NOT NULL
+        SELECT @Probe = @CountTo, @SortMax = @CountTo;
     IF @locKey = 1 AND (@pObject IS NOT NULL OR EXISTS (SELECT 1 FROM @flt)) SET @locKey = 0;   -- that look goes through the columnstore
     SET @where = REPLACE(@where, N'a.<site>', CASE WHEN @locKey = 1 THEN N'a.LocationKey' ELSE N'a.Location' END);
     /* Comparing text costs far more a record than SQL Server reckons, so it planned the look on one core ("contains":
@@ -439,7 +530,7 @@ IF @tier = ''F''
 ELSE IF @tier = ''S''
     INSERT INTO #p (CreatedUtc, RecordId)
     SELECT a.CreatedUtc, a.RecordId
-    FROM audit.AuditRecord AS a WITH (INDEX (CS_AuditRecord_Search))
+    FROM audit.AuditRecord AS a' + @csHint + N'
     WHERE ' + @where + N'
     ORDER BY a.CreatedUtc DESC, a.RecordId DESC
     OFFSET (@Page - 1) * CAST(@PageSize AS BIGINT) ROWS FETCH NEXT @PageSize ROWS ONLY
@@ -468,7 +559,7 @@ IF @tier = ''F''
 ELSE IF @tier = ''S''
     INSERT INTO #facet
     SELECT TOP (@FacetCap) a.SourceKey, a.Operation, a.UserId, a.Location
-    FROM audit.AuditRecord AS a WITH (INDEX (CS_AuditRecord_Search))
+    FROM audit.AuditRecord AS a' + @csHint + N'
     WHERE ' + @where + N'
     ORDER BY a.CreatedUtc DESC
     OPTION (RECOMPILE' + @par + N');
@@ -498,17 +589,18 @@ ORDER BY Dimension, Records DESC;' ELSE N'' END;
     EXEC sys.sp_executesql @sql,
         N'@FromUtc DATETIME2(0), @ToUtc DATETIME2(0), @SourceKey VARCHAR(32), @RecordId VARCHAR(64), @pOperation VARCHAR(300),
           @pUserId NVARCHAR(1100), @pItemName NVARCHAR(900), @pLocation NVARCHAR(2100), @pLocationAlt NVARCHAR(2100), @pClientIp VARCHAR(300), @pObject NVARCHAR(900),
-          @pCategory NVARCHAR(100), @pOperations NVARCHAR(4000), @v1 NVARCHAR(900), @v2 NVARCHAR(900), @v3 NVARCHAR(900),
+          @pCategory NVARCHAR(100), @pOperations NVARCHAR(4000), @pSourceKeys VARCHAR(4000), @pRecordTypes VARCHAR(4000), @pKeyword NVARCHAR(900), @v1 NVARCHAR(900), @v2 NVARCHAR(900), @v3 NVARCHAR(900),
           @v4 NVARCHAR(900), @v5 NVARCHAR(900), @v6 NVARCHAR(900), @v7 NVARCHAR(900), @v8 NVARCHAR(900), @v9 NVARCHAR(900),
           @v10 NVARCHAR(900), @k1 NVARCHAR(900), @k2 NVARCHAR(900), @k3 NVARCHAR(900), @k4 NVARCHAR(900), @k5 NVARCHAR(900),
           @k6 NVARCHAR(900), @k7 NVARCHAR(900), @k8 NVARCHAR(900), @k9 NVARCHAR(900), @k10 NVARCHAR(900),
           @Page INT, @PageSize INT, @CountCap INT, @FacetCap INT, @Probe INT, @SortMax INT, @CountTo INT',
         @FromUtc, @ToUtc, @SourceKey, @RecordId, @pOperation, @pUserId, @pItemName, @pLocation, @pLocationAlt, @pClientIp, @pObject,
-        @pCategory, @pOperations, @v1, @v2, @v3, @v4, @v5, @v6, @v7, @v8, @v9, @v10, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9, @k10, @Page, @PageSize, @CountCap, @FacetCap, @Probe, @SortMax, @CountTo;
+        @pCategory, @pOperations, @pSourceKeys, @pRecordTypes, @pKeyword, @v1, @v2, @v3, @v4, @v5, @v6, @v7, @v8, @v9, @v10, @k1, @k2, @k3, @k4, @k5, @k6, @k7, @k8, @k9, @k10, @Page, @PageSize, @CountCap, @FacetCap, @Probe, @SortMax, @CountTo;
 END;
 GO
 
-/* One record with its raw JSON. Past the retention boundary it is not returned, purged yet or not. */
+/* One record with its raw JSON. Past the retention boundary it is not returned, purged yet or not: the setting's
+   boundary, and its own source's where that source is kept shorter. */
 CREATE OR ALTER PROCEDURE app.usp_GetAuditRecord
     @RecordId VARCHAR(64)
 WITH EXECUTE AS OWNER
@@ -521,7 +613,25 @@ BEGIN
            a.UserPrincipalName, a.ObjectId, a.ClientIp, a.AdministrativeUnits, a.ItemName, a.Location, a.ResultStatus,
            CAST(DECOMPRESS(a.AuditDataGz) AS NVARCHAR(MAX)) AS AuditData, a.LoadId, a.LoadedUtc
     FROM audit.AuditRecord AS a
-    WHERE a.RecordId = @RecordId AND a.CreatedUtc >= @cutoff;
+    WHERE a.RecordId = @RecordId AND a.CreatedUtc >= @cutoff
+      AND a.CreatedUtc >= audit.SourceRetentionCutoffUtc(a.SourceKey);
+END;
+GO
+
+/*  The record types held, by source, for the search form's list: Purview's "Record types". Nothing keeps a count
+    of them by day, so they are read from the search columnstore, which holds the source and the type of every
+    record: the whole of retention, grouped. The site asks at most every ten minutes and keeps the answer. */
+CREATE OR ALTER PROCEDURE app.usp_ListRecordTypes
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @cutoff DATETIME2(0) = audit.RetentionCutoffUtc();
+    SELECT a.SourceKey, a.RecordType, COUNT_BIG(*) AS Records
+    FROM audit.AuditRecord AS a WITH (INDEX (CS_AuditRecord_Search))
+    WHERE a.CreatedUtc >= @cutoff AND a.RecordType IS NOT NULL AND a.RecordType <> ''
+    GROUP BY a.SourceKey, a.RecordType
+    ORDER BY a.SourceKey, a.RecordType;
 END;
 GO
 
@@ -553,8 +663,8 @@ BEGIN
     FROM (SELECT SourceKey FROM audit.Source UNION SELECT DISTINCT SourceKey FROM audit.OperationDaily) AS k
     OUTER APPLY (SELECT SUM(x.Records) AS Records FROM audit.OperationDaily AS x
                  WHERE x.SourceKey = k.SourceKey AND x.Day >= CAST(audit.RetentionCutoffUtc() AS DATE)) AS d
-    OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS OldestUtc FROM audit.AuditRecord AS a WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc) AS o
-    OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS NewestUtc FROM audit.AuditRecord AS a WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc DESC) AS n
+    OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS OldestUtc FROM audit.AuditRecord AS a WITH (FORCESEEK) WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc) AS o
+    OUTER APPLY (SELECT TOP (1) a.CreatedUtc AS NewestUtc FROM audit.AuditRecord AS a WITH (FORCESEEK) WHERE a.SourceKey = k.SourceKey ORDER BY a.CreatedUtc DESC) AS n
     WHERE d.Records IS NOT NULL OR o.OldestUtc IS NOT NULL;
 END;
 GO
@@ -596,11 +706,14 @@ GO
 GRANT EXECUTE ON app.usp_SearchAuditRecords TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_GetAuditRecord     TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_ListOperations     TO AuditSearchWebApp;
+GRANT EXECUTE ON app.usp_ListRecordTypes    TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_RecordCounts       TO AuditSearchWebApp;
 GRANT EXECUTE ON app.usp_RecordsInRange     TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.SettingInt           TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.ReportingTimeZone    TO AuditSearchWebApp;
 GRANT EXECUTE ON audit.RetentionCutoffUtc   TO AuditSearchWebApp;
+GRANT EXECUTE ON audit.SourceRetentionDays      TO AuditSearchWebApp;   -- a source's own retention, for the pages that say how long records are kept
+GRANT EXECUTE ON audit.SourceRetentionCutoffUtc TO AuditSearchWebApp;
 GRANT SELECT  ON audit.ShredLimits          TO AuditSearchWebApp;
 
 GRANT SELECT, INSERT, DELETE ON app.RoleGrant TO AuditSearchWebApp;
@@ -616,7 +729,8 @@ GRANT SELECT ON audit.PipelineRun TO AuditSearchWebApp;
 GRANT SELECT ON audit.PipelineRunStep TO AuditSearchWebApp;
 GRANT SELECT ON audit.PurgeRun TO AuditSearchWebApp;
 GRANT SELECT ON audit.SearchSubmission TO AuditSearchWebApp;
-GRANT SELECT, UPDATE ON app.Interaction TO AuditSearchWebApp;            -- Admin > Interactions renames; the catalog script adds
+GRANT SELECT ON audit.OperationDaily TO AuditSearchWebApp;       -- which sources hold records: the search form lists a source that is on or has some
+GRANT SELECT, INSERT, UPDATE ON app.Interaction TO AuditSearchWebApp;    -- Admin > Activities renames, hides, and names an operation the catalog lacks (its MERGE needs INSERT even to rename)
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.InteractionFilter TO AuditSearchWebApp;
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.FieldLabel TO AuditSearchWebApp;
 GRANT SELECT, INSERT, UPDATE, DELETE ON app.ValueLabel TO AuditSearchWebApp;

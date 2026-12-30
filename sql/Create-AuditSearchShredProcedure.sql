@@ -115,6 +115,15 @@ IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'audit.Shr
     CREATE UNIQUE INDEX UX_ShredTable_Name ON audit.ShredTable (TableName) WHERE TableName IS NOT NULL;
 GO
 
+/*  A list an administrator chose not to split into a table of its own from now on (audit.usp_SetListSplit):
+    Power Platform's PropertyCollection held 75.6 million name and value rows on one installation and was read
+    four times in 28 days. NoSplit = 1 stops the merge and the rebuild from writing the list's table, and the
+    tables of the lists inside it; the values stay in the raw record, and the rows already there stay until an
+    administrator empties the table. 0, which every list is unless someone sets it: split as before. */
+IF COL_LENGTH(N'audit.ShredTable', N'NoSplit') IS NULL
+    ALTER TABLE audit.ShredTable ADD NoSplit BIT NOT NULL CONSTRAINT DF_ShredTable_NoSplit DEFAULT (0);
+GO
+
 IF OBJECT_ID(N'audit.ShredField', N'U') IS NULL
     CREATE TABLE audit.ShredField
     (
@@ -511,7 +520,8 @@ END;
 GO
 
 CREATE OR ALTER PROCEDURE audit.usp_ShredCandidates
-    @SourceKey VARCHAR(32)
+    @SourceKey VARCHAR(32),
+    @AllNew    BIT = 0          -- 1: no record in #cand was this source's until now (the merge): a field row one has already is a leftover
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -530,9 +540,11 @@ BEGIN
 
     /* A record not shredded yet. The lists are filled first and the record's own row last, so this holds for them all. */
     DECLARE @notYet NVARCHAR(400) = N'NOT EXISTS (SELECT 1 FROM shred.' + QUOTENAME(@mainName) + N' AS x WHERE x.CreatedUtc = c.CreatedDateTime AND x.RecordId = c.RecordId)',
+            /* The record's text. It is named several times below, and SQL Server unpacked the record anew for each: the
+               aggregate over its one value, which changes nothing, makes it do so once. Half the processor time. */
             @raw NVARCHAR(400) = N'
 FROM #cand AS c
-CROSS APPLY (SELECT CAST(DECOMPRESS(c.AuditDataGz) AS NVARCHAR(MAX)) AS Raw) AS r',
+CROSS APPLY (SELECT MAX(d.Raw) AS Raw FROM (VALUES (CAST(DECOMPRESS(c.AuditDataGz) AS NVARCHAR(MAX)))) AS d (Raw)) AS r',
             @valid NVARCHAR(200) = N'CASE WHEN ISJSON(r.Raw) = 1 AND LEFT(LTRIM(r.Raw), 1) = N''{'' THEN r.Raw END',
             /* A statement that decompresses and parses every record is CPU work that divides well, yet the optimizer
                often costs it as one core's: it is told to prefer the cores the database allows (MAXDOP 1 stays 1). */
@@ -543,8 +555,49 @@ OPTION (USE HINT(''ENABLE_PARALLEL_PLAN_PREFERENCE''))';
             @cols NVARCHAR(MAX), @sel NVARCHAR(MAX), @with NVARCHAR(MAX), @sql NVARCHAR(MAX), @item NVARCHAR(20), @arrayPath NVARCHAR(1000),
             @topKey NVARCHAR(1000), @rest NVARCHAR(1000), @where NVARCHAR(MAX), @opt NVARCHAR(100);
 
-    DROP TABLE IF EXISTS #chain, #f, #want, #top;
+    DROP TABLE IF EXISTS #chain, #f, #want, #skip, #unshredded;
     CREATE TABLE #chain (Lvl INT NOT NULL PRIMARY KEY, ArrayPath NVARCHAR(1000) NOT NULL);
+
+    /* The records that have no shredded row yet, found once, before anything is written. Each statement below used
+       to look every record up in the record's own field table for itself, and the last of them did so in the
+       table it was writing, on several cores: a statement that reads what it writes is the kind that can stop
+       itself (see the merge). In a merge every record in hand is new, and then nothing is looked up at all. */
+    CREATE TABLE #unshredded (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL, PRIMARY KEY (CreatedDateTime, RecordId));
+    SET @sql = N'INSERT INTO #unshredded (CreatedDateTime, RecordId) SELECT c.CreatedDateTime, c.RecordId FROM #cand AS c WHERE ' + @notYet + N';';
+    EXEC sys.sp_executesql @sql;
+
+    /* A purge deletes records and their field rows a table at a time. One that was interrupted, and whose boundary
+       was then moved back, leaves field rows with no record. The same records can arrive again: their old rows go
+       first, here from the record's own table and below from each list's, and they are shredded anew. Left in
+       place they stopped the merge (a list's row already there), or would pass a record off as shredded whose
+       lists are gone. Only when some are found is anything done; looking costs one seek a record and table. */
+    DECLARE @stale BIGINT, @staleMsg NVARCHAR(400), @staleFrom NVARCHAR(MAX), @sorted BIT;
+    IF @AllNew = 1 AND (SELECT COUNT_BIG(*) FROM #unshredded) < (SELECT COUNT_BIG(*) FROM #cand)
+    BEGIN
+        SET @sql = N'DELETE t FROM #cand AS c JOIN shred.' + QUOTENAME(@mainName) + N' AS t ON t.CreatedUtc = c.CreatedDateTime AND t.RecordId = c.RecordId OPTION (MAXDOP 1, LOOP JOIN, FORCE ORDER); SET @stale = @@ROWCOUNT;';
+        EXEC sys.sp_executesql @sql, N'@stale BIGINT OUTPUT', @stale = @stale OUTPUT;
+        INSERT INTO #unshredded (CreatedDateTime, RecordId)
+        SELECT c.CreatedDateTime, c.RecordId FROM #cand AS c
+        WHERE NOT EXISTS (SELECT 1 FROM #unshredded AS x WHERE x.CreatedDateTime = c.CreatedDateTime AND x.RecordId = c.RecordId);
+        SET @staleMsg = CONCAT(N'shred.', @mainName, N': ', FORMAT(@stale, 'N0'), N' field row(s) without a record, left by an interrupted purge, made anew for records that arrived again.');
+        RAISERROR(@staleMsg, 0, 1) WITH NOWAIT;
+    END;
+    SET @notYet = CASE WHEN (SELECT COUNT_BIG(*) FROM #unshredded) = (SELECT COUNT_BIG(*) FROM #cand) THEN N'1 = 1'
+                       ELSE N'EXISTS (SELECT 1 FROM #unshredded AS x WHERE x.CreatedDateTime = c.CreatedDateTime AND x.RecordId = c.RecordId)' END;
+
+    /* The lists that are not split any more (audit.ShredTable.NoSplit), and the lists inside them: no table of
+       theirs is written here, and no record is read for them. */
+    CREATE TABLE #skip (TableId INT NOT NULL PRIMARY KEY);
+    IF EXISTS (SELECT 1 FROM audit.ShredTable WHERE SourceKey = @SourceKey AND NoSplit = 1)
+    BEGIN
+        WITH down AS
+        (
+            SELECT TableId FROM audit.ShredTable WHERE SourceKey = @SourceKey AND NoSplit = 1 AND ParentTableId IS NOT NULL
+            UNION ALL
+            SELECT t.TableId FROM audit.ShredTable AS t JOIN down AS d ON t.ParentTableId = d.TableId
+        )
+        INSERT INTO #skip (TableId) SELECT DISTINCT TableId FROM down;
+    END;
     CREATE TABLE #f (N INT NOT NULL, ColumnName SYSNAME NOT NULL, JsonPath NVARCHAR(1000) NOT NULL);
 
     /* The lists, read once. Most records hold none of a source's lists, and each list's table used to decompress
@@ -554,21 +607,35 @@ OPTION (USE HINT(''ENABLE_PARALLEL_PLAN_PREFERENCE''))';
        value under a wanted key is read (T is its JSON type), and only then the plain ones dropped. A list under a
        key longer than 400 characters is read the old way. */
     CREATE TABLE #want (K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY);
-    CREATE TABLE #top (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL,
-                       K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, T TINYINT NOT NULL, V NVARCHAR(MAX) NULL);
+    /* #top is filled on several cores at once only when the caller made it before its transaction and it is as
+       made: empty, with no index. A table made inside an open transaction and then filled on several cores stops
+       the statement on itself when its rows are large (see audit.usp_MergeAuditSearchLoad), so one made here, or
+       used before, is filled by one thread; the reading and parsing still use every core. */
+    DECLARE @topLock NVARCHAR(20) = N' WITH (TABLOCK)', @makeTop BIT = 0;
+    IF OBJECT_ID(N'tempdb..#top') IS NULL SET @makeTop = 1;
+    ELSE IF NOT EXISTS (SELECT 1 FROM tempdb.sys.indexes WHERE object_id = OBJECT_ID(N'tempdb..#top') AND index_id = 0) SET @makeTop = 1;
+    ELSE IF EXISTS (SELECT 1 FROM #top) SET @makeTop = 1;
+    IF @makeTop = 1
+    BEGIN
+        DROP TABLE IF EXISTS #top;
+        CREATE TABLE #top (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL,
+                           K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, T TINYINT NOT NULL, V NVARCHAR(MAX) NULL);
+        IF @@TRANCOUNT > 0 SET @topLock = N'';
+    END;
     INSERT INTO #want (K)
     SELECT DISTINCT SUBSTRING(t.ArrayPath, 4, CHARINDEX(N'"', t.ArrayPath, 4) - 4)
     FROM audit.ShredTable AS t
     JOIN audit.ShredTable AS m ON m.TableId = t.ParentTableId AND m.ParentTableId IS NULL
-    WHERE t.SourceKey = @SourceKey AND t.Status = 'Table' AND t.ArrayPath LIKE N'$."_%"%' AND CHARINDEX(N'"', t.ArrayPath, 4) BETWEEN 5 AND 404;
+    WHERE t.SourceKey = @SourceKey AND t.Status = 'Table' AND t.ArrayPath LIKE N'$."_%"%' AND CHARINDEX(N'"', t.ArrayPath, 4) BETWEEN 5 AND 404
+      AND t.TableId NOT IN (SELECT TableId FROM #skip);
 
     IF EXISTS (SELECT 1 FROM #want)
     BEGIN
         SET @sql = N'
-INSERT INTO #top WITH (TABLOCK) (CreatedDateTime, RecordId, K, T, V)
+INSERT INTO #top' + @topLock + N' (CreatedDateTime, RecordId, K, T, V)
 SELECT c.CreatedDateTime, c.RecordId, e.[key], e.[type], CASE WHEN e.[type] IN (4, 5) THEN e.[value] END' + @raw + N'
 CROSS APPLY OPENJSON(' + @valid + N') AS e
-WHERE e.[key] COLLATE Latin1_General_100_BIN2 IN (SELECT K FROM #want)
+WHERE e.[key] COLLATE Latin1_General_100_BIN2 IN (' + (SELECT STRING_AGG(CAST(N'N''' + REPLACE(K, N'''', N'''''') + N'''' AS NVARCHAR(MAX)), N', ') FROM #want) + N')
   AND ' + @notYet + @cores + N';';
         EXEC sys.sp_executesql @sql;
 
@@ -592,6 +659,7 @@ WHERE JSON_QUERY(' + @valid + N', N''$."'' + d.K + N''"'') IS NOT NULL;';
         SELECT TableId, TableName
         FROM audit.ShredTable
         WHERE SourceKey = @SourceKey AND Status = 'Table' AND OBJECT_ID(N'shred.' + QUOTENAME(TableName), N'U') IS NOT NULL
+          AND TableId NOT IN (SELECT TableId FROM #skip)
         ORDER BY CASE WHEN ParentTableId IS NULL THEN 1 ELSE 0 END, TableId;      -- the record's own table last
     OPEN tableList;
     FETCH NEXT FROM tableList INTO @tid, @tname;
@@ -659,18 +727,65 @@ CROSS APPLY OPENJSON(CASE WHEN LEFT(q', @level, N'.q, 1) = N''['' THEN q', @leve
 OUTER APPLY OPENJSON(' + CASE WHEN @item IS NULL THEN @valid ELSE CONCAT(N'CASE WHEN ', @item, N'.[type] = 5 THEN ', @item, N'.[value] END') END
                        + N') WITH (' + @with + N') AS p';
 
+        /* A list's rows left with no record: see above. Looked for only among the records this statement reads, by
+           a seek on the table's key each and never by reading the table, however large it is; deleted, when there
+           are any, on one core. */
+        IF @rowPath IS NOT NULL
+        BEGIN
+            SET @staleFrom = CASE WHEN @opt = N'' THEN N' FROM #top AS c' ELSE N' FROM #unshredded AS c' END
+                           + N' JOIN shred.' + QUOTENAME(@tname) + N' AS t ON t.CreatedUtc = c.CreatedDateTime AND t.RecordId = c.RecordId'
+                           + CASE WHEN @opt = N'' THEN N' WHERE ' + @where ELSE N'' END;
+            SET @sql = N'SELECT @stale = COUNT_BIG(*)' + @staleFrom + N' OPTION (LOOP JOIN, FORCE ORDER);';
+            EXEC sys.sp_executesql @sql, N'@stale BIGINT OUTPUT', @stale = @stale OUTPUT;
+            IF @stale > 0
+            BEGIN
+                SET @sql = N'DELETE t' + @staleFrom + N' OPTION (MAXDOP 1, LOOP JOIN, FORCE ORDER);';
+                EXEC sys.sp_executesql @sql;
+                SET @staleMsg = CONCAT(N'shred.', @tname, N': ', FORMAT(@stale, 'N0'), N' list row(s) without a record, left by an interrupted purge, made anew for records that arrived again.');
+                RAISERROR(@staleMsg, 0, 1) WITH NOWAIT;
+            END;
+        END;
+
+        /* Read from the records on several cores and written in the order of the table's key. The cores, each with a
+           stretch of the records, then handed theirs over one after another: eight cores worked as one. What helps is
+           a sort of the records before they are parsed, which SQL Server adds when a statement also reads the table
+           it writes. One look for a key no record has is enough for that: it is made once and finds nothing. The
+           sort is given a tenth of the memory queries have, so that searches are not kept waiting for theirs. A
+           columnstore has no such order. */
+        SET @sorted = CASE WHEN @opt = N'' OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'shred.' + QUOTENAME(@tname)) AND type = 5) THEN 0 ELSE 1 END;
         SET @sql = N'
 INSERT INTO shred.' + QUOTENAME(@tname) + N' (CreatedUtc, RecordId' + CASE WHEN @rowPath IS NULL THEN N'' ELSE N', RowPath' END
             + ISNULL(N', ' + @cols, N'') + N')
 SELECT c.CreatedDateTime, c.RecordId' + ISNULL(N', ' + @rowPath, N'') + ISNULL(N', ' + @sel, N'')
             + @from + N'
-WHERE ' + @where + @opt + N';';
+WHERE ' + @where + CASE WHEN @sorted = 1 THEN N'
+  AND NOT EXISTS (SELECT 1 FROM shred.' + QUOTENAME(@tname) + N' AS w WHERE w.CreatedUtc = ''0001-01-01'' AND w.RecordId = '''')
+OPTION (MAX_GRANT_PERCENT = 10, USE HINT(''ENABLE_PARALLEL_PLAN_PREFERENCE''))' ELSE @opt END + N';';
 
         EXEC sys.sp_executesql @sql;
         FETCH NEXT FROM tableList INTO @tid, @tname;
     END;
     CLOSE tableList;
     DEALLOCATE tableList;
+END;
+GO
+
+/* The name of the copy a conversion fills beside a field table (audit.usp_ConvertFieldTable): shred.<table>__build. A
+   list called "build" in a source's records has a field table of that very name, which must never be taken for a
+   copy and dropped: a name that is a field table's is passed over, for __build_2 and so on. A stopped conversion's
+   copy is found by the same name, and no new field table is given the name of a copy that is there. */
+CREATE OR ALTER FUNCTION audit.FieldTableCopyName (@TableName SYSNAME)
+RETURNS SYSNAME
+AS
+BEGIN
+    DECLARE @base SYSNAME = LEFT(@TableName, 110) + N'__build', @name SYSNAME, @n INT = 1;
+    SET @name = @base;
+    WHILE EXISTS (SELECT 1 FROM audit.ShredTable WHERE TableName = @name)
+    BEGIN
+        SET @n += 1;
+        SET @name = @base + N'_' + CAST(@n AS NVARCHAR(10));
+    END;
+    RETURN @name;
 END;
 GO
 
@@ -717,7 +832,9 @@ BEGIN
             FETCH NEXT FROM wipe INTO @tname;
             WHILE @@FETCH_STATUS = 0
             BEGIN
-                SET @sql = N'TRUNCATE TABLE shred.' + QUOTENAME(@tname) + N';';
+                /* And the copy a stopped conversion left of it (audit.usp_ConvertFieldTable), whose values are the
+                   ones being replaced: carried on with, it would bring them back. */
+                SET @sql = N'TRUNCATE TABLE shred.' + QUOTENAME(@tname) + N'; DROP TABLE IF EXISTS shred.' + QUOTENAME(audit.FieldTableCopyName(@tname)) + N';';
                 EXEC sys.sp_executesql @sql;
                 FETCH NEXT FROM wipe INTO @tname;
             END;
@@ -741,6 +858,11 @@ BEGIN
 
             EXEC audit.usp_DiscoverShredField @SourceKey = @s, @FromCand = 1, @CountSeen = 0;
 
+            /* Made before the transaction, so audit.usp_ShredCandidates can fill it on several cores: see there. */
+            DROP TABLE IF EXISTS #top;
+            CREATE TABLE #top (CreatedDateTime DATETIME2(7) NOT NULL, RecordId VARCHAR(64) COLLATE DATABASE_DEFAULT NOT NULL,
+                               K NVARCHAR(400) COLLATE Latin1_General_100_BIN2 NOT NULL, T TINYINT NOT NULL, V NVARCHAR(MAX) NULL);
+
             BEGIN TRANSACTION;
             EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = -1;
             IF @lock < 0 THROW 50135, N'Rebuild refused: the merge lock on audit.AuditRecord was not granted. Run the same command again.', 1;
@@ -762,6 +884,456 @@ BEGIN
     /* Every record of every source asked for now has its shredded rows. Only a run over all sources clears a mark,
        since only it covers whatever the mark was for. */
     IF @SourceKey IS NULL DELETE FROM audit.PipelineSetting WHERE Name = N'ShredRebuildPending';
+END;
+GO
+
+/* Stops a list being split into its table, or starts it again (audit.ShredTable.NoSplit), and can empty the table.
+
+   @TableName is the list's table as Admin > Fields and audit.ShredTable name it (PowerPlatform__PropertyCollection).
+   @Split = 0 stops the merge and the rebuild writing it and the tables of the lists inside it, from the next
+   merge; the rows already there stay, and searches still find them. @Split = 1 starts it again from the next
+   merge; records merged meanwhile have no rows in it until audit.usp_RebuildShred @SourceKey = ..., @Reset = 1
+   shreds the source again. @Empty = 1, with @Split = 0, also empties those tables (TRUNCATE): it is refused
+   while a load is unfinished, because a merge may be writing them. The record's own table (shred.<source>) is
+   not a list and is refused. Returns the list's row. */
+CREATE OR ALTER PROCEDURE audit.usp_SetListSplit
+    @TableName SYSNAME,
+    @Split     BIT,
+    @Empty     BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    DECLARE @id INT, @parent INT, @msg NVARCHAR(600), @sql NVARCHAR(MAX), @name SYSNAME, @rows BIGINT = 0;
+    SELECT @id = TableId, @parent = ParentTableId FROM audit.ShredTable WHERE TableName = @TableName AND Status = 'Table';
+    SET @Empty = ISNULL(@Empty, 0);
+    IF @id IS NULL
+    BEGIN
+        SET @msg = CONCAT(N'Nothing was changed: there is no field table named ', @TableName, N'. SELECT SourceKey, Element, TableName, NoSplit FROM audit.ShredTable; lists them.');
+        THROW 50170, @msg, 1;
+    END;
+    IF @parent IS NULL
+    BEGIN
+        SET @msg = CONCAT(N'Nothing was changed: ', @TableName, N' is the record''s own field table, not a list. Only a list''s table can be left unsplit.');
+        THROW 50171, @msg, 1;
+    END;
+    IF @Split IS NULL OR (@Split = 1 AND @Empty = 1)
+        THROW 50172, N'Nothing was changed: @Split is 0 (stop splitting) or 1 (split again), and @Empty = 1 goes with @Split = 0 only.', 1;
+    IF @Empty = 1 AND EXISTS (SELECT 1 FROM audit.Load WHERE MergedUtc IS NULL)
+        THROW 50173, N'Nothing was changed: a load is unfinished (audit.Load has a row with no MergedUtc), and its merge may be writing this table. Empty it when no load is running.', 1;
+
+    UPDATE audit.ShredTable SET NoSplit = CASE WHEN @Split = 1 THEN 0 ELSE 1 END WHERE TableId = @id;
+
+    IF @Empty = 1
+    BEGIN
+        DECLARE emptied CURSOR LOCAL FAST_FORWARD FOR
+            WITH down AS
+            (
+                SELECT TableId, TableName FROM audit.ShredTable WHERE TableId = @id
+                UNION ALL
+                SELECT t.TableId, t.TableName FROM audit.ShredTable AS t JOIN down AS d ON t.ParentTableId = d.TableId
+            )
+            SELECT TableName FROM down WHERE TableName IS NOT NULL AND OBJECT_ID(N'shred.' + QUOTENAME(TableName), N'U') IS NOT NULL;
+        OPEN emptied;
+        FETCH NEXT FROM emptied INTO @name;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @rows += ISNULL((SELECT SUM(p.rows) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'shred.' + QUOTENAME(@name)) AND p.index_id IN (0, 1)), 0);
+            SET @sql = N'TRUNCATE TABLE shred.' + QUOTENAME(@name) + N';';
+            EXEC sys.sp_executesql @sql;
+            FETCH NEXT FROM emptied INTO @name;
+        END;
+        CLOSE emptied;
+        DEALLOCATE emptied;
+    END;
+
+    SET @msg = CONCAT(N'shred.', @TableName, CASE WHEN @Split = 1 THEN N' is split again from the next merge.' ELSE N' is not split any more, from the next merge; its values stay in the raw record.' END,
+                      CASE WHEN @Empty = 1 THEN CONCAT(N' Emptied: ', FORMAT(@rows, 'N0'), N' row(s), with the tables of the lists inside it.') WHEN @Split = 0 THEN N' The rows it holds stay until it is emptied (@Empty = 1).' ELSE N'' END);
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    SELECT SourceKey, Element, TableName, NoSplit FROM audit.ShredTable WHERE TableId = @id;
+END;
+GO
+
+/* A field table kept as a clustered columnstore, or put back as a rowstore.
+   ------------------------------------------------------------------------
+   A source's field table is wide and sparse: one row a record, hundreds of columns, most of them empty in any
+   one row (shred.SharePoint: 469 GB at about 2 KB a row with page compression on one installation). Kept as a
+   columnstore it is stored a column at a time, and an empty column costs next to nothing. A choice, a table at
+   a time: nothing converts a table by itself, no install or upgrade does, and a table that was converted is
+   left as it is by everything else. The merge, the rebuild, the purge and the searches work on either form.
+
+   As a columnstore the table keeps a unique index on its key (CreatedUtc, RecordId, and RowPath in a list's
+   table), named as its key was (PK_shred_<table>): the merge looks a record up there, the purge and the
+   searches find a record's rows by it.
+
+   @WhatIf = 1 (the default) changes nothing and returns one row: the table's form, rows and size, the size it
+   would have (worked out from its first @SampleRows rows, copied to tempdb in the other form), the room the
+   conversion needs, and what stands in its way. It does not wait for a load.
+
+   Where the records are split by day the table it makes is split by day too, and the split by day itself
+   (audit.usp_PartitionByDay) copies a columnstore field table the same way (@Rebuild = 1), since SQL Server
+   does not move a columnstore onto the day scheme by rebuilding it.
+
+   @WhatIf = 0 converts. The table is copied a day of records at a time into a new table beside it
+   (shred.<table>__build), each day its own transaction with a line of progress; then the two change places in
+   one short transaction and the old one is dropped. So the room it needs is the new table's size, not twice
+   the old one's.
+
+   A run that is stopped leaves the table as it was and the copy beside it, and the next run carries on, though
+   loads and purges ran meanwhile: it compares every day already copied with the table by the records' keys, takes out
+   of the copy the days that differ, gives the copy the columns added since, and copies what the copy then lacks. A
+   copy it cannot carry on (made for the other form, or before the split by day) is dropped and begun anew.
+   audit.usp_DiscardFieldTableCopy drops a copy that is not wanted any more.
+
+   It holds the merge's lock and the purge's for as long as it runs: no merge and no purge runs meanwhile (a load's
+   rounds wait for the load's end; a purge started meanwhile says one is already running), and it refuses to start
+   while a load is unfinished. It holds a third, AuditSearch.Convert, by which others can tell that what holds the
+   purge's lock is a conversion. Searches go on until the moment the tables change places. */
+CREATE OR ALTER PROCEDURE audit.usp_ConvertFieldTable
+    @TableName  SYSNAME,
+    @To         VARCHAR(16),        -- Columnstore | Rowstore
+    @WhatIf     BIT = 1,
+    @SampleRows INT = 200000,
+    @Rebuild    BIT = 0             -- 1: copy the table anew though it has the form asked for (the split by day does)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET @WhatIf = ISNULL(@WhatIf, 1);
+    SET @Rebuild = ISNULL(@Rebuild, 0);
+    IF @SampleRows IS NULL OR @SampleRows < 1000 OR @SampleRows > 5000000 SET @SampleRows = 200000;
+
+    DECLARE @msg NVARCHAR(900), @sql NVARCHAR(MAX), @obj INT = OBJECT_ID(N'shred.' + QUOTENAME(@TableName), N'U'),
+            @full NVARCHAR(300) = N'shred.' + QUOTENAME(@TableName), @build SYSNAME = audit.FieldTableCopyName(@TableName);
+    DECLARE @buildFull NVARCHAR(300) = N'shred.' + QUOTENAME(@build), @pk SYSNAME = LEFT(N'PK_shred_' + @TableName, 128), @cci SYSNAME = LEFT(N'CS_shred_' + @TableName, 128),
+            /* A key's name is one of the schema's, so the copy's is made from the copy's own name. */
+            @buildPk SYSNAME = LEFT(N'PK_shred_' + @build, 128);
+
+    IF @To IS NULL OR @To NOT IN ('Columnstore', 'Rowstore')
+        THROW 50180, N'Nothing was changed: @To is Columnstore or Rowstore.', 1;
+    IF @obj IS NULL OR NOT EXISTS (SELECT 1 FROM audit.ShredTable WHERE TableName = @TableName AND Status = 'Table')
+    BEGIN
+        SET @msg = CONCAT(N'Nothing was changed: there is no field table named ', @TableName, N'. SELECT SourceKey, Element, TableName FROM audit.ShredTable WHERE Status = ''Table''; lists them.');
+        THROW 50181, @msg, 1;
+    END;
+
+    DECLARE @now VARCHAR(16) = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @obj AND type IN (5, 6)) THEN 'Columnstore' ELSE 'Rowstore' END,
+            /* Where the records are split by day, so is the table this makes, as a new field table is. */
+            @byDay BIT = CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id
+                                           WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay') THEN 1 ELSE 0 END,
+            @isList BIT = CASE WHEN COL_LENGTH(@full, N'RowPath') IS NOT NULL THEN 1 ELSE 0 END,
+            @rows BIGINT, @sizeMB DECIMAL(18, 1), @unfinished BIT = CASE WHEN EXISTS (SELECT 1 FROM audit.Load WHERE MergedUtc IS NULL) THEN 1 ELSE 0 END;
+    DECLARE @keys NVARCHAR(100) = N'CreatedUtc, RecordId' + CASE WHEN @isList = 1 THEN N', RowPath' ELSE N'' END,
+            @on NVARCHAR(60) = CASE WHEN @byDay = 1 THEN N' ON psAuditDay (CreatedUtc)' ELSE N'' END;
+    /* The sizes are read with NOLOCK, here and below: a merge holds the catalog's rows of the tables it made in its
+       transaction until it commits, and a report that waited for them sat without a word for as long as the merge ran. */
+    /* A columnstore's row count in sys.partitions still holds the rows deleted from it: its row groups say how many. */
+    IF @now = 'Columnstore'
+        SELECT @rows = ISNULL(SUM(g.total_rows - ISNULL(g.deleted_rows, 0)), 0) FROM sys.column_store_row_groups AS g WITH (NOLOCK) WHERE g.object_id = @obj AND g.state <> 4;   -- 4: a group already replaced
+    ELSE
+        SELECT @rows = ISNULL(SUM(p.rows), 0) FROM sys.partitions AS p WITH (NOLOCK) WHERE p.object_id = @obj AND p.index_id IN (0, 1);
+    SELECT @sizeMB = ISNULL(SUM(a.total_pages), 0) / 128.0 FROM sys.partitions AS p WITH (NOLOCK) JOIN sys.allocation_units AS a WITH (NOLOCK) ON a.container_id = p.partition_id WHERE p.object_id = @obj;
+
+    IF @WhatIf = 1
+    BEGIN
+        /* The first rows of the table, in the other form, in tempdb: what a row costs there. */
+        DECLARE @sampleMB DECIMAL(18, 3) = NULL, @sampled BIGINT = 0, @afterMB DECIMAL(18, 1) = NULL, @leftRows BIGINT;
+        IF @now <> @To AND @rows > 0
+        BEGIN
+            DROP TABLE IF EXISTS #sample;
+            SET @sql = N'SELECT TOP (@n) * INTO #sample FROM ' + @full + N'; SET @sampled = @@ROWCOUNT;
+' + CASE WHEN @To = 'Columnstore' THEN N'CREATE CLUSTERED COLUMNSTORE INDEX CS_sample ON #sample; CREATE UNIQUE INDEX UX_sample ON #sample (' + @keys + N') WITH (DATA_COMPRESSION = PAGE);'
+         ELSE N'CREATE UNIQUE CLUSTERED INDEX UX_sample ON #sample (' + @keys + N') WITH (DATA_COMPRESSION = PAGE);' END + N'
+SELECT @mb = SUM(a.total_pages) / 128.0 FROM tempdb.sys.partitions AS p WITH (NOLOCK) JOIN tempdb.sys.allocation_units AS a WITH (NOLOCK) ON a.container_id = p.partition_id WHERE p.object_id = OBJECT_ID(N''tempdb..#sample'');';
+            EXEC sys.sp_executesql @sql, N'@n INT, @sampled BIGINT OUTPUT, @mb DECIMAL(18, 3) OUTPUT', @n = @SampleRows, @sampled = @sampled OUTPUT, @mb = @sampleMB OUTPUT;
+            IF @sampled > 0 SET @afterMB = @sampleMB * @rows / @sampled;
+        END;
+        IF OBJECT_ID(@buildFull, N'U') IS NOT NULL
+            SELECT @leftRows = ISNULL(SUM(p.rows), 0) FROM sys.partitions AS p WITH (NOLOCK) WHERE p.object_id = OBJECT_ID(@buildFull, N'U') AND p.index_id IN (0, 1);
+        SELECT @TableName AS TableName, @now AS FormNow, @To AS FormAsked, @rows AS FieldRows, @sizeMB AS SizeNowMB, @afterMB AS EstimatedSizeAfterMB,
+               /* The new table whole, beside the old one, and a fifth again for the day being copied and its log. */
+               CAST(@afterMB * 1.2 AS DECIMAL(18, 1)) AS RoomNeededMB, @sampled AS RowsSampled, @byDay AS SplitByDay, @unfinished AS LoadUnfinished,
+               CONCAT(CASE WHEN @now = @To THEN CONCAT(N'It is a ', LOWER(@To), N' already: nothing to do.')
+                           WHEN @unfinished = 1 THEN N'A load is unfinished: the conversion refuses to start until it is merged.'
+                           ELSE N'Nothing stands in the way.' END,
+                      CASE WHEN @leftRows IS NOT NULL
+                           THEN CONCAT(N' A conversion that has not finished left a copy, ', @buildFull, N', of about ', FORMAT(@leftRows, 'N0'), N' row(s): ',
+                                       CASE WHEN @now = @To THEN N'' ELSE N'converting carries on from it, and ' END, N'audit.usp_DiscardFieldTableCopy (tools\Convert-AuditSearchFieldTable.ps1 -Discard) drops it.') END) AS Standing;
+        RETURN;
+    END;
+
+    IF @now = @To AND @Rebuild = 0 AND OBJECT_ID(@buildFull, N'U') IS NULL
+    BEGIN
+        SET @msg = CONCAT(@full, N' is a ', LOWER(@To), N' already: nothing to do.');
+        RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        RETURN;
+    END;
+    IF @unfinished = 1
+        THROW 50182, N'Nothing was changed: a load is unfinished (audit.Load has a row with no MergedUtc). Convert a field table when no load is running.', 1;
+    IF @@TRANCOUNT > 0
+        THROW 50183, N'Nothing was changed: run the conversion outside a transaction; it commits a day of records at a time.', 1;
+
+    /* No merge and no purge while the table is copied: both write it. Session locks, freed at the end however it ends.
+       The conversion's own is taken before the purge's, so that whoever finds the purge's lock held can tell why. */
+    DECLARE @lock INT, @t0 DATETIME2(3) = SYSUTCDATETIME();
+    EXEC @lock = sys.sp_getapplock @Resource = N'audit.AuditRecord:append', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 60000;
+    IF @lock < 0
+        THROW 50184, N'Nothing was changed: a merge is running. Convert a field table when no load is running.', 1;
+    EXEC @lock = sys.sp_getapplock @Resource = N'AuditSearch.Convert', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0, @DbPrincipal = N'public';
+    IF @lock < 0
+    BEGIN
+        EXEC sys.sp_releaseapplock @Resource = N'audit.AuditRecord:append', @LockOwner = N'Session';
+        THROW 50187, N'Nothing was changed: another conversion of a field table is running, or a copy is being dropped. Run this when it has ended.', 1;
+    END;
+    EXEC @lock = sys.sp_getapplock @Resource = N'AuditSearch.Purge', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0;
+    IF @lock < 0
+    BEGIN
+        EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Convert', @LockOwner = N'Session', @DbPrincipal = N'public';
+        EXEC sys.sp_releaseapplock @Resource = N'audit.AuditRecord:append', @LockOwner = N'Session';
+        THROW 50185, N'Nothing was changed: a purge is running. Convert a field table when it has ended.', 1;
+    END;
+
+    DECLARE @nothing BIT = 0;
+    BEGIN TRY
+        IF ISNULL(OBJECT_ID(@full, N'U'), 0) <> @obj
+            THROW 50188, N'Nothing was changed: another run converted the table meanwhile. Run this again to see how it stands.', 1;
+
+        /* ---- 1. A copy left by a run that was stopped ---- */
+        DECLARE @left INT = OBJECT_ID(@buildFull, N'U'), @anew NVARCHAR(200) = NULL, @missing NVARCHAR(MAX) = NULL, @fresh NVARCHAR(MAX) = NULL,
+                @cmp NVARCHAR(MAX), @differ BIGINT, @days INT = 0, @again INT = 0, @said DATETIME2(3) = SYSUTCDATETIME(),
+                @d DATETIME2(7), @e DATETIME2(7), @first DATETIME2(7), @last DATETIME2(7), @done DATETIME2(7), @n BIGINT, @copied BIGINT = 0;
+        IF @left IS NOT NULL
+        BEGIN
+            /* What cannot be carried on. */
+            SET @anew = CASE
+                WHEN @now = @To AND @Rebuild = 0 THEN N'the table has the form asked for'
+                WHEN CASE WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @left AND type = 5) THEN 'Columnstore'
+                          WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @left AND type = 1 AND is_primary_key = 1 AND name = @buildPk) THEN 'Rowstore' ELSE '' END <> @To
+                    THEN N'it was begun for the other form'
+                WHEN @byDay <> CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS i JOIN sys.data_spaces AS s ON s.data_space_id = i.data_space_id
+                                                 WHERE i.object_id = @left AND i.index_id = 1 AND s.name = N'psAuditDay') THEN 1 ELSE 0 END
+                    THEN N'it was begun before the records were split by day'
+                WHEN EXISTS (SELECT name, system_type_id, max_length, scale, is_nullable, collation_name FROM sys.columns WHERE object_id = @left
+                             EXCEPT SELECT name, system_type_id, max_length, scale, is_nullable, collation_name FROM sys.columns WHERE object_id = @obj)
+                     OR EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = @obj AND NOT (c.system_type_id = 231 AND c.max_length = -1 AND c.is_nullable = 1)
+                                AND NOT EXISTS (SELECT 1 FROM sys.columns AS b WHERE b.object_id = @left AND b.name = c.name))
+                    THEN N'its columns are not the table''s' END;
+            IF @anew IS NOT NULL
+            BEGIN
+                SET @sql = N'DROP TABLE ' + @buildFull + N';';
+                EXEC sys.sp_executesql @sql;
+                SET @left = NULL;
+                SET @msg = CONCAT(N'  The copy a stopped conversion left, ', @buildFull, N', was dropped: ', @anew, N'.');
+                RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            END;
+        END;
+        IF @now = @To AND @Rebuild = 0 SET @nothing = 1;
+
+        IF @nothing = 0
+        BEGIN
+        IF @left IS NULL
+        BEGIN
+            /* Table and index together: a copy that is there has its form. */
+            SET @sql = N'SELECT TOP (0) * INTO ' + @buildFull + N' FROM ' + @full + N';
+' + CASE WHEN @To = 'Columnstore'    /* a columnstore goes on the day scheme only over a table that is on it: the empty table is put there first */
+              THEN CASE WHEN @byDay = 1 THEN N'CREATE CLUSTERED INDEX ' + QUOTENAME(@cci) + N' ON ' + @buildFull + N' (CreatedUtc)' + @on + N';
+CREATE CLUSTERED COLUMNSTORE INDEX ' + QUOTENAME(@cci) + N' ON ' + @buildFull + N' WITH (DROP_EXISTING = ON)' + @on + N';'
+                        ELSE N'CREATE CLUSTERED COLUMNSTORE INDEX ' + QUOTENAME(@cci) + N' ON ' + @buildFull + N';' END
+         ELSE N'ALTER TABLE ' + @buildFull + N' ADD CONSTRAINT ' + QUOTENAME(@buildPk) + N' PRIMARY KEY CLUSTERED (' + @keys + N') WITH (DATA_COMPRESSION = PAGE)' + @on + N';' END;
+            BEGIN TRANSACTION;
+            EXEC sys.sp_executesql @sql;
+            COMMIT TRANSACTION;
+        END;
+
+        DECLARE @cols NVARCHAR(MAX) = (SELECT STRING_AGG(CAST(QUOTENAME(c.name) AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY c.column_id) FROM sys.columns AS c WHERE c.object_id = @obj);
+        SET @sql = N'SELECT @d = MIN(CreatedUtc), @last = MAX(CreatedUtc) FROM ' + @full + N'; SELECT @first = MIN(CreatedUtc), @done = MAX(CreatedUtc) FROM ' + @buildFull + N';';
+        EXEC sys.sp_executesql @sql, N'@d DATETIME2(7) OUTPUT, @last DATETIME2(7) OUTPUT, @first DATETIME2(7) OUTPUT, @done DATETIME2(7) OUTPUT', @d = @d OUTPUT, @last = @last OUTPUT, @first = @first OUTPUT, @done = @done OUTPUT;
+        SET @d = CAST(CAST(@d AS DATE) AS DATETIME2(7));
+        SET @msg = CONCAT(N'Converting ', @full, N' to a ', LOWER(@To), N': ', FORMAT(@rows, 'N0'), N' row(s), ', FORMAT(@sizeMB, 'N0'), N' MB',
+                          CASE WHEN @done IS NOT NULL THEN CONCAT(N'; carrying on from the copy a stopped run left, which reaches ', CONVERT(NVARCHAR(10), @done, 120)) ELSE N'' END, N'.');
+        RAISERROR(@msg, 0, 1) WITH NOWAIT;
+
+        IF @left IS NOT NULL
+        BEGIN
+            /* A day is copied whole or not at all, but what ran since may have changed a day already copied: a load
+               adds late records to it, a purge or a clean-up deletes some. Each day's keys are compared, and a day
+               that differs leaves the copy whole, to be copied again below. So does one where a column the copy
+               lacks holds a value, which is why those columns are added after the comparing and not before: stopped in
+               between, the next run finds them missing still. */
+            SELECT @missing = STRING_AGG(CAST(QUOTENAME(c.name) + N' NVARCHAR(MAX) COLLATE ' + c.collation_name + N' NULL' AS NVARCHAR(MAX)), N', ') WITHIN GROUP (ORDER BY c.column_id),
+                   @fresh = STRING_AGG(CAST(QUOTENAME(c.name) + N' IS NOT NULL' AS NVARCHAR(MAX)), N' OR ') WITHIN GROUP (ORDER BY c.column_id)
+            FROM sys.columns AS c
+            WHERE c.object_id = @obj AND NOT EXISTS (SELECT 1 FROM sys.columns AS b WHERE b.object_id = @left AND b.name = c.name);
+            SET @cmp = N'SELECT @differ = COUNT_BIG(*)
+FROM (SELECT ' + @keys + N', ' + CASE WHEN @fresh IS NULL THEN N'0' ELSE N'CASE WHEN ' + @fresh + N' THEN 1 ELSE 0 END' END + N' AS Fresh FROM ' + @full + N' WHERE CreatedUtc >= @d AND CreatedUtc < @e) AS l
+FULL JOIN (SELECT ' + @keys + N' FROM ' + @buildFull + N' WHERE CreatedUtc >= @d AND CreatedUtc < @e) AS b
+  ON b.CreatedUtc = l.CreatedUtc AND b.RecordId = l.RecordId' + CASE WHEN @isList = 1 THEN N' AND b.RowPath = l.RowPath' ELSE N'' END + N'
+WHERE l.RecordId IS NULL OR b.RecordId IS NULL OR l.Fresh = 1;';
+            SET @sql = N'DELETE FROM ' + @buildFull + N' WHERE CreatedUtc >= @d AND CreatedUtc < @e;';
+            DECLARE @c DATETIME2(7) = CASE WHEN @d IS NULL OR @first < @d THEN CAST(CAST(@first AS DATE) AS DATETIME2(7)) ELSE @d END;
+            WHILE @c <= @done
+            BEGIN
+                SET @e = DATEADD(DAY, 1, @c);
+                EXEC sys.sp_executesql @cmp, N'@d DATETIME2(7), @e DATETIME2(7), @differ BIGINT OUTPUT', @d = @c, @e = @e, @differ = @differ OUTPUT;
+                SET @days += 1;
+                IF @differ > 0
+                BEGIN
+                    EXEC sys.sp_executesql @sql, N'@d DATETIME2(7), @e DATETIME2(7)', @d = @c, @e = @e;
+                    SET @again += 1;
+                    SET @msg = CONCAT(N'  ', CONVERT(NVARCHAR(10), @c, 120), N': changed since it was copied, to be copied again.');
+                    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+                    SET @said = SYSUTCDATETIME();
+                END
+                ELSE IF DATEDIFF(SECOND, @said, SYSUTCDATETIME()) >= 15
+                BEGIN
+                    SET @msg = CONCAT(N'  Comparing what is copied with the table: up to ', CONVERT(NVARCHAR(10), @c, 120), N', ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s.');
+                    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+                    SET @said = SYSUTCDATETIME();
+                END;
+                SET @c = @e;
+            END;
+            IF @missing IS NOT NULL
+            BEGIN
+                SET @sql = N'ALTER TABLE ' + @buildFull + N' ADD ' + @missing + N';';
+                EXEC sys.sp_executesql @sql;
+            END;
+            SET @msg = CONCAT(N'  ', @days, N' day(s) of the copy compared with the table: ', @again, N' to copy again', CASE WHEN @missing IS NOT NULL THEN N'; the columns added since are added to it' ELSE N'' END, N'.');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+        END;
+
+        /* ---- 2. The days the copy does not hold ---- */
+        SET @sql = N'IF @look = 1 AND EXISTS (SELECT 1 FROM ' + @buildFull + N' WHERE CreatedUtc >= @d AND CreatedUtc < @e) BEGIN SET @n = 0; RETURN; END;
+INSERT INTO ' + @buildFull + N' WITH (TABLOCK) (' + @cols + N') SELECT ' + @cols + N' FROM ' + @full + N' WHERE CreatedUtc >= @d AND CreatedUtc < @e'
+                 + CASE WHEN @To = 'Rowstore' THEN N' ORDER BY ' + @keys ELSE N'' END + N'; SET @n = @@ROWCOUNT;';
+        DECLARE @look BIT;
+        WHILE @d IS NOT NULL AND @d <= @last
+        BEGIN
+            SELECT @e = DATEADD(DAY, 1, @d), @look = CASE WHEN @left IS NOT NULL AND @d <= @done THEN 1 ELSE 0 END;
+            EXEC sys.sp_executesql @sql, N'@d DATETIME2(7), @e DATETIME2(7), @look BIT, @n BIGINT OUTPUT', @d = @d, @e = @e, @look = @look, @n = @n OUTPUT;
+            IF @n > 0
+            BEGIN
+                SET @copied += @n;
+                SET @msg = CONCAT(N'  ', CONVERT(NVARCHAR(10), @d, 120), N': ', FORMAT(@n, 'N0'), N' row(s) copied; ', FORMAT(@copied, 'N0'), N' in this run, ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s.');
+                RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            END;
+            SET @d = @e;
+        END;
+
+        IF @To = 'Columnstore'
+        BEGIN
+            /* Days of under 102,400 rows wait uncompressed: compress them, then the key's index, built once over the whole. */
+            SET @msg = CONCAT(N'  Compressing what is not yet and building the index on the key, ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s so far...');
+            RAISERROR(@msg, 0, 1) WITH NOWAIT;
+            SET @sql = N'ALTER INDEX ' + QUOTENAME(@cci) + N' ON ' + @buildFull + N' REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(@b) AND name = @pk)
+    CREATE UNIQUE INDEX ' + QUOTENAME(@pk) + N' ON ' + @buildFull + N' (' + @keys + N') WITH (DATA_COMPRESSION = PAGE)' + @on + N';';
+            EXEC sys.sp_executesql @sql, N'@b NVARCHAR(300), @pk SYSNAME', @b = @buildFull, @pk = @pk;
+        END;
+
+        /* ---- 3. The two change places, when the new one holds every row of the old ---- */
+        DECLARE @newRows BIGINT;
+        SET @sql = N'SELECT @n = COUNT_BIG(*) FROM ' + @buildFull + N';';
+        EXEC sys.sp_executesql @sql, N'@n BIGINT OUTPUT', @n = @newRows OUTPUT;
+        IF @now = 'Columnstore'
+            SELECT @rows = ISNULL(SUM(g.total_rows - ISNULL(g.deleted_rows, 0)), 0) FROM sys.column_store_row_groups AS g WHERE g.object_id = @obj AND g.state <> 4;   -- 4: a group already replaced
+        ELSE
+            SELECT @rows = ISNULL(SUM(p.rows), 0) FROM sys.partitions AS p WHERE p.object_id = @obj AND p.index_id IN (0, 1);
+        IF @newRows <> @rows
+        BEGIN
+            /* The catalog's count is not promised to be exact: the rows themselves decide. */
+            SET @sql = N'SELECT @n = COUNT_BIG(*) FROM ' + @full + N';';
+            EXEC sys.sp_executesql @sql, N'@n BIGINT OUTPUT', @n = @rows OUTPUT;
+        END;
+        IF @newRows <> @rows
+        BEGIN
+            SET @msg = CONCAT(N'The tables were not exchanged: the new one holds ', FORMAT(@newRows, 'N0'), N' row(s) and ', @full, N' holds ', FORMAT(@rows, 'N0'), N'. ', @full, N' is as it was. Something wrote it meanwhile: run the conversion again. It compares what is copied, day by day, and copies again only the days that differ.');
+            THROW 50186, @msg, 1;
+        END;
+        SET LOCK_TIMEOUT 60000;
+        BEGIN TRANSACTION;
+        DECLARE @old SYSNAME = LEFT(@TableName, 110) + N'__old', @o INT = 1;
+        WHILE OBJECT_ID(N'shred.' + QUOTENAME(@old)) IS NOT NULL   -- a list called "old" has a field table of that name
+            SELECT @o += 1, @old = LEFT(@TableName, 110) + N'__old_' + CAST(@o AS NVARCHAR(10));
+        EXEC sys.sp_rename @objname = @full, @newname = @old, @objtype = N'OBJECT';
+        EXEC sys.sp_rename @objname = @buildFull, @newname = @TableName, @objtype = N'OBJECT';
+        SET @sql = N'DROP TABLE shred.' + QUOTENAME(@old) + N';';
+        EXEC sys.sp_executesql @sql;
+        IF @To = 'Rowstore'
+        BEGIN
+            DECLARE @tmpPk NVARCHAR(300) = N'shred.' + QUOTENAME(@buildPk);
+            EXEC sys.sp_rename @objname = @tmpPk, @newname = @pk, @objtype = N'OBJECT';
+        END;
+        COMMIT TRANSACTION;
+        SET LOCK_TIMEOUT -1;
+        END;   -- @nothing = 0
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        SET LOCK_TIMEOUT -1;
+        EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Purge', @LockOwner = N'Session';
+        EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Convert', @LockOwner = N'Session', @DbPrincipal = N'public';
+        EXEC sys.sp_releaseapplock @Resource = N'audit.AuditRecord:append', @LockOwner = N'Session';
+        THROW;
+    END CATCH;
+    EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Purge', @LockOwner = N'Session';
+    EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Convert', @LockOwner = N'Session', @DbPrincipal = N'public';
+    EXEC sys.sp_releaseapplock @Resource = N'audit.AuditRecord:append', @LockOwner = N'Session';
+    IF @nothing = 1 RETURN;
+
+    DECLARE @after DECIMAL(18, 1);
+    SELECT @after = ISNULL(SUM(a.total_pages), 0) / 128.0 FROM sys.partitions AS p WITH (NOLOCK) JOIN sys.allocation_units AS a WITH (NOLOCK) ON a.container_id = p.partition_id WHERE p.object_id = OBJECT_ID(@full, N'U');
+    SET @msg = CONCAT(@full, N' is a ', LOWER(@To), N' now: ', FORMAT(@rows, 'N0'), N' row(s), ', FORMAT(@after, 'N0'), N' MB where it was ', FORMAT(@sizeMB, 'N0'), N' MB, in ', DATEDIFF(SECOND, @t0, SYSUTCDATETIME()), N' s.');
+    RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    SELECT @TableName AS TableName, @To AS FormNow, @rows AS FieldRows, @sizeMB AS SizeBeforeMB, @after AS SizeAfterMB;
+END;
+GO
+
+/* Drops the copy a stopped conversion left beside a field table (shred.<table>__build), when the conversion is not
+   to be carried on: the copy takes room until it is. The field table itself is not touched. Refused while a
+   conversion runs, whose copy it would be, and while a purge runs, which may be deleting from it. */
+CREATE OR ALTER PROCEDURE audit.usp_DiscardFieldTableCopy
+    @TableName SYSNAME
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    DECLARE @msg NVARCHAR(600), @lock INT, @build SYSNAME, @sql NVARCHAR(MAX), @rows BIGINT, @mb DECIMAL(18, 1);
+    IF NOT EXISTS (SELECT 1 FROM audit.ShredTable WHERE TableName = @TableName AND Status = 'Table')
+    BEGIN
+        SET @msg = CONCAT(N'Nothing was changed: there is no field table named ', @TableName, N'. SELECT SourceKey, Element, TableName FROM audit.ShredTable WHERE Status = ''Table''; lists them.');
+        THROW 50181, @msg, 1;
+    END;
+    EXEC @lock = sys.sp_getapplock @Resource = N'AuditSearch.Convert', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0, @DbPrincipal = N'public';
+    IF @lock < 0
+        THROW 50187, N'Nothing was changed: a conversion of a field table is running, and the copy may be its own. Stop it first, or let it end.', 1;
+    EXEC @lock = sys.sp_getapplock @Resource = N'AuditSearch.Purge', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0;
+    IF @lock < 0
+    BEGIN
+        EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Convert', @LockOwner = N'Session', @DbPrincipal = N'public';
+        THROW 50185, N'Nothing was changed: a purge is running. Drop the copy when it has ended.', 1;
+    END;
+    BEGIN TRY
+        SET @build = audit.FieldTableCopyName(@TableName);
+        IF OBJECT_ID(N'shred.' + QUOTENAME(@build), N'U') IS NULL
+            SET @msg = CONCAT(N'There is no copy of shred.', QUOTENAME(@TableName), N' to drop: nothing was changed.');
+        ELSE
+        BEGIN
+            SELECT @rows = ISNULL(SUM(p.rows), 0) FROM sys.partitions AS p WHERE p.object_id = OBJECT_ID(N'shred.' + QUOTENAME(@build), N'U') AND p.index_id IN (0, 1);
+            SELECT @mb = ISNULL(SUM(a.total_pages), 0) / 128.0 FROM sys.partitions AS p JOIN sys.allocation_units AS a ON a.container_id = p.partition_id WHERE p.object_id = OBJECT_ID(N'shred.' + QUOTENAME(@build), N'U');
+            SET @sql = N'DROP TABLE shred.' + QUOTENAME(@build) + N';';
+            EXEC sys.sp_executesql @sql;
+            SET @msg = CONCAT(N'Dropped the copy shred.', QUOTENAME(@build), N': about ', FORMAT(@rows, 'N0'), N' row(s), ', FORMAT(@mb, 'N0'), N' MB. shred.', QUOTENAME(@TableName), N' is as it was.');
+        END;
+        RAISERROR(@msg, 0, 1) WITH NOWAIT;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Purge', @LockOwner = N'Session';
+        EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Convert', @LockOwner = N'Session', @DbPrincipal = N'public';
+        THROW;
+    END CATCH;
+    EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Purge', @LockOwner = N'Session';
+    EXEC sys.sp_releaseapplock @Resource = N'AuditSearch.Convert', @LockOwner = N'Session', @DbPrincipal = N'public';
 END;
 GO
 

@@ -102,12 +102,34 @@ try {
     Check ($r.StatusCode -eq 200 -and $type -match 'text/csv' -and $body -match 'What happened') "the CSV export downloads with its plain-language columns ($($r.StatusCode), $type)"
     if ($body -notmatch 'What happened') { Write-Host ($body.Substring(0, [Math]::Min(600, $body.Length))) }
 
-    foreach ($page in 'Health', 'Sources', 'Interactions', 'Fields', 'Access', 'Log') {
+    foreach ($page in 'Health', 'Sources', 'Settings', 'Interactions', 'Fields', 'Access', 'Log') {
         $r = Get-Page "/Admin/$page"
         Check ($r.StatusCode -eq 200 -and $r.Content -notmatch 'An error occurred') "Admin > $page opens for a configured administrator"
         # Read as the site's own account: the loads' pace from audit.Load, the files from the database itself.
         if ($page -eq 'Health') { Check ($r.Content -match 'Load pace' -and $r.Content -match 'Records per hour of data' -and $r.Content -match 'Free inside the file' -and $r.Content -notmatch 'Not shown this time') 'Health shows the last loads'' pace and the database''s files' }
         if ($page -eq 'Sources') { Check ($r.Content -match 'Personal \(OneDrive\) sites' -and $r.Content -cmatch 'Left out\s*<form' -and $r.Content -match 'Keep them') 'Sources shows which source leaves personal (OneDrive) sites out' }
+    }
+
+    # A shorter retention through the site's own forms and the real daily counts: asked first, saved by the second post.
+    # Only on the site this test started, whose database is a test's; the source is given back what it had.
+    if ($proc) {
+        $own = "SELECT ISNULL(CAST((SELECT RetentionDays FROM audit.Source WHERE SourceKey = 'SharePoint') AS INT), 0)"
+        $was = [int] (Invoke-Scalar $own)
+        $post = {
+            param([hashtable] $Fields)
+            $req = @{ UseDefaultCredentials = $true; AllowUnencryptedAuthentication = $true; TimeoutSec = 60 }     # loopback only, as in Get-Page
+            $opened = Invoke-WebRequest @req -Uri "$base/Admin/Sources" -SessionVariable session
+            $Fields['__RequestVerificationToken'] = [regex]::Match($opened.Content, 'name="__RequestVerificationToken" type="hidden" value="([^"]+)"').Groups[1].Value
+            Invoke-WebRequest @req -Uri "$base/Admin/Sources?handler=SourceRetention" -Method Post -Body $Fields -WebSession $session -SkipHttpErrorCheck
+        }
+        $asked = & $post @{ key = 'SharePoint'; days = '1' }
+        $hidden = @{}
+        foreach ($m in [regex]::Matches($asked.Content, '<input type="hidden" name="(key|days|confirm|was)" value="([^"]*)" />')) { if ($m.Groups[1].Value -ne 'key' -or $m.Groups[2].Value -eq 'SharePoint') { $hidden[$m.Groups[1].Value] = $m.Groups[2].Value } }
+        Check ($asked.Content -match 'Nothing is saved yet' -and $asked.Content -match '(?s)deletes for good every SharePoint record older than.*?(about [\d,]+</strong> held today|none is held today)' -and [int] (Invoke-Scalar $own) -eq $was) 'a shorter retention is not saved by the first post: the page says about how many records it deletes'
+        $done = & $post $hidden
+        Check ($done.Content -match 'is now kept 1 days' -and [int] (Invoke-Scalar $own) -eq 1) 'and is saved by the button that confirms it'
+        $back = & $post @{ key = 'SharePoint'; days = $(if ($was) { "$was" } else { '' }) }
+        Check ($back.Content -match 'Records already deleted do not come back' -and [int] (Invoke-Scalar $own) -eq $was) 'a longer one is saved at once'
     }
 
     $logged = [int] (Invoke-Scalar "SELECT COUNT(*) FROM app.AccessLog WHERE UserName = @me AND Action IN (N'Search', N'View', N'Export')" @{ '@me' = $me })

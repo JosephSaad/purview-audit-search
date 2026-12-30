@@ -13,6 +13,8 @@ public sealed class RecordModel(SearchService search, CatalogService catalogs) :
     public Catalog Cat { get; private set; } = Catalog.Empty;
     public string Name { get; private set; } = "";
     public string Sentence { get; private set; } = "";
+    /// <summary>The address of the record's environment, where its JSON names one: Location holds the internal name.</summary>
+    public string? Address { get; private set; }
     /// <summary>Every plain value of the record: its label in words, its value (a coded value in words), and its path as Purview writes it.</summary>
     public List<(string Label, string Value, string Path)> Values { get; private set; } = [];
 
@@ -38,7 +40,8 @@ public sealed class RecordModel(SearchService search, CatalogService catalogs) :
         {
             SourceKey = record.SourceKey, Operation = record.Operation, UserId = record.UserId, ItemName = record.ItemName,
             Location = record.Location, ObjectId = record.ObjectId, AuditData = record.AuditData,
-        });
+        }, placeByAddress: true);
+        Address = Plain.EnvironmentAddress(record.AuditData);
         Values = Plain.Flatten(record.AuditData)
             .Select(v => (Cat.LabelOf(record.SourceKey, v.Path), Cat.ValueOf(record.SourceKey, v.Path, v.Value), v.Path))
             .ToList();

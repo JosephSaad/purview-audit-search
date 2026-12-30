@@ -1,5 +1,120 @@
 # Changelog
 
+## 1.2.0 - 2026-12-30
+
+A merge of large records no longer stops itself; a purge shows its progress and can be stopped; load and alert settings have a page; the search takes several workloads and users, record types and a keyword; Teams, Exchange, Entra ID and OneDrive are built in, switched off; and a new database keeps 30 days and starts 7 days back.
+
+**Install over any 1.1 release:** between runs, with the scheduled task disabled until all three parts are done (a run of the old scripts puts the old merge back into the database). (1) **The database installer, first**: `./Install-AuditSearch.ps1 -SqlServer <server>`. It has to run: the site's new pages read new columns and need new rights. From 1.1.17 or later it adds columns and procedures and rebuilds nothing. (2) **The site**, rebuilt and installed over itself on each web server. (3) **The job server's scripts**, now with one command run from the new release's folder: `./tools/Update-AuditSearchJobServer.ps1 -Source . -Destination <installed folder>` (add `-WhatIf` first to see what it would replace). Then enable the task; if the third part failed, leave it disabled until that part has succeeded. Over 1.1.2 to 1.1.15 the upgrade guide has the steps.
+
+**What changes by itself:**
+
+- The day's searches are shared among the sources by the records each brings, not evenly. `SearchShareByNeed` = 0 goes back.
+- Download streams go first to the searches furthest along. `StaggerDownloads` = 0 goes back.
+- A long load up to the present may send its newest two searches first. `ProbeFirstHours` = 0 turns it off.
+- A download is judged against Microsoft's count by the hour of the day. No setting turns this off.
+- A source switched on or added, and never loaded, starts 7 days back, or `FirstLoadDays` back where that is 1 to 7. `Set-AuditSearchSource.ps1 -StartDaysBack <days> -OverrideIntakeLimit` starts it further back, as far as records are kept, whatever `FirstLoadDays` says.
+- Power Platform's `ApiEndpointCallEvent` leaves the activity lists; its records are still loaded and found. Admin > Activities and labels > "list it again" brings it back.
+
+The first three are in Admin > Load settings. **What does not change:** an existing database keeps its retention, its first-load setting and its partitioning (it is not split by day), no index is dropped, and the new sources and rules arrive switched off.
+
+### Added
+
+#### Search
+
+- **Several workloads and several users in one search.** Tick any number of workloads; give up to 50 whole user names separated by commas. A name ending in `*` is still searched alone. "Only this user" on a result finds exactly that name, whatever it holds. Exports, saved searches and the access log carry them, and older links and saved searches work as before.
+- **Record types**, listed for the workloads ticked with the records held of each.
+- **Keyword Search: text anywhere in the record, as a background export only.** No index helps it, so the page does not run it. It needs at least 3 characters and a time range of at most 31 days (`KeywordSearchMaxDays` in the site's settings).
+
+#### Purge and retention
+
+- **A purge says how far it has got**, on Admin > Health and in `audit.PurgeRun`: the step, the records deleted, the field table in hand, the tables done of the total and the field rows deleted. Before, the count stopped at the records and the hours in the field tables showed nothing.
+- **A purge can be stopped cleanly**: "Stop after this batch" on Admin > Health, or `tools/Stop-AuditSearchPurge.ps1`. What it deleted stays deleted, the run goes on to its next step, and the next purge carries on.
+- **Retention per source** (Admin > Sources, or `Set-AuditSearchSource.ps1 -RetentionDays`): fewer days than the database's, never more. The load, the merge and the purge all follow it.
+- **`tools/Convert-AuditSearchToDaily.ps1`** says what splitting an existing database by day would take, and does it only with `-Convert`.
+
+#### Sources
+
+- **OneDrive, Teams, Exchange and Entra ID are built-in sources, switched off**, with names for their common activities. An installation that already has a source of that key, or one that asks for that service alone, keeps its own.
+- **Six more exclusion rules, shipped off**: Exchange's `MailItemsAccessed` (85% of Exchange records over 180 days in one small tenant) and Teams' `TeamsSessionStarted`, `MessagesListed`, `MessageReadReceiptReceived`, `ReactedToMessage` and `MessageRead`. Some of them are what an investigation reads: docs/SOURCES.md says which.
+- **Copilot Studio records that arrive with Power Platform can be filed under Copilot Studio** (`SourcesFiledByOperation`, off unless set). New ones are then kept or left out by Copilot Studio's rules, personal-site choice and retention, not Power Platform's. `audit.usp_RefileRecordsByOperation` counts, and moves when told to, those already held, without applying those rules.
+
+#### Load and alerts
+
+- **Admin > Load settings**: searches a day, records per search, run hours, hours read back and the alerts, each with its help, default and range, checked before it is saved and logged with its old and new value.
+- **Alerts at the end of a run**, to a webhook (https only) or by mail, when a step failed, a source is more than 48 hours behind, a file that cannot grow is 90% full or a disk has under 10 GB free. Off until an address is set. Ids, accounts, addresses and paths in an error are masked before it is sent, a server that does not answer is given up after 30 seconds, and no password is stored. The job's account signs in to a mail server only where the job server's administrator has named it (`Install-AuditSearchJobServer.ps1 -AlertMailSignInServer`), and only over TLS.
+- **"Load in progress" on Admin > Health**: records written of those found, searches used, and the time left where the figures support one.
+- **Every load measures how late records arrive.** With `AdaptiveLookback` = 1, a busy source then reads back only that far, and the full span once a day and whenever late records turn up in the oldest hour it read. Off unless set; while off, the log says what it would have done.
+- **`tools/Test-AuditSearchSignIn.ps1`** checks the load's certificate sign-in and permission without creating a search.
+- **`tools/Update-AuditSearchJobServer.ps1`** upgrades the job server's scripts. It backs up every file it replaces, puts the old ones back when anything fails, and never leaves a folder that can start a run on two releases. It refuses during a run, when the settings file and the scheduled task name different databases, and to go back to an older release (`-AllowOlder`).
+
+#### Storage
+
+- **Little-used indexes of the record table can be dropped and put back** (`tools/Set-AuditSearchIndexes.ps1`, which first lists each with its size and use). Five of them took 92 GB on one installation of 237 million records. A search for a person, an item or an IP address whose index was dropped uses the search columnstore, and reads the whole time range.
+- **A big field table can be kept as a columnstore** (`tools/Convert-AuditSearchFieldTable.ps1`), and turned back. On a test table of 291,102 rows: 120 MB in place of 462, and the field step of a load of 200,000 records in 27 seconds in place of 39. A conversion that was stopped carries on when run again, though loads and purges ran in between; `-Discard` drops its copy instead.
+- **A list can be left unsplit** (`audit.usp_SetListSplit`), for one that fills a table nobody searches, as Power Platform's name-and-value list can.
+- **The installer says when the log file is far larger than its use**, with the commands to shrink it. It shrinks nothing.
+- **`tools/measure/Measure-ServiceBySite.ps1`** counts a tenant's records by service and by where they sit, from one search with no filter.
+
+### Changed
+
+- **A new database keeps 30 days, starts each source 7 days back and is split by day** (`-NoPartitionByDay` leaves it unsplit).
+- **Going past 30 days of retention or a first load of 7 days needs an override**, in the installer (`-OverrideIntakeLimit`, `-OverrideReason`), in Admin > Sources (a tick and a reason) and, for a source's own values, in the source tool. The override is written to the access log. A value already stored is not judged.
+- **A shorter retention is confirmed first.** Admin > Sources says about how many records it would delete, and older than when, and saves only on a second button. The installer and the source tool refuse one that would delete records, with the count, unless `-DeleteOlderRecords` is given. Before, one click or one command was enough.
+- **Merges are faster.** The last step, which makes a load's fields searchable, unpacked each record several times and now does it once. On one test PC, two merges each of 200,000 made-up records: 98 and 143 seconds on eight cores, where 1.1.19 took 166 both times, and 196 and 194 on one core where it took 397 and 249. Both releases stored the same.
+- **An export too large or too slow for the page goes to the background by itself**, and My exports says why.
+- **A form left open searches up to now.** When Start and End are still the ones the site filled in, the last 24 hours are taken again and the page says so. Dates a person set are never moved.
+- **A Dataverse environment is shown by its address** in results, "Narrow to" and the record page. The CSV keeps the internal name.
+- **Workloads lists a source only when it is on or holds records**, and an activity can be left out of the lists on Admin > Activities and labels. A hidden one still shows in a search that has already chosen it.
+- **"Records are kept N days" names the sources kept shorter.**
+- **One purge at a time**: a second is refused and deletes nothing.
+- **`audit.usp_RepairRecordUser` refuses to change records while a load is unfinished** (`@EvenWithUnfinishedLoad = 1` overrides), and `@WhatIf = NULL` now counts, there and in the purge. Before, NULL deleted or changed.
+
+### Fixed
+
+- **A merge of large records stopped itself**, "deadlocked on lock | communication buffer resources", at the same place at every try, and went through only on one core: on Power Platform's records, and on the first load of a new source. The merge made its working tables inside its transaction and filled them on several cores; they are now made before it. The retry on one core stays as a fallback, and its test now runs a retry in place of looking for its words.
+- **A purge that ended without a word showed no end forever.** Each now ends as Completed, Stopped or Failed; one whose session was lost is marked Abandoned by the next purge.
+- **Setting the retention back did not stop a purge that was running.** The purge now reads the retention before every batch and keeps to the longer one.
+- **An interrupted purge left things wrong behind it**: daily counts too high until the next purge, and field rows without their record, which could make a later merge fail when the retention had been made longer and the same records arrived again. Counts now change with each batch, the next purge clears such rows, and a merge that meets them first replaces them and says so.
+- **A resumed load could learn the wrong share of Microsoft's count.** It counted searches Microsoft had marked failed, and after a failure counted the others twice, so the share could sink until a short download passed without being searched again.
+- **In a database split by day, a merge or a purge could hold up every search.** The first of each UTC day adds a day's partition, and waited for as long as a search in progress ran, with every later search waiting behind it. It now waits three seconds and leaves the day to the next merge or purge; days are made a week ahead.
+- **While a database was being split by day, every search failed** until the search columnstore was built again, last. Searches now go on without it, more slowly.
+- **The search page waited up to ten seconds on a large database that holds one source**: SQL Server read the whole table to say what each empty source holds. It now goes by the index, and a failure is not asked again for a minute.
+- **A load with every source switched off ended with an error.** It now says there is nothing to load.
+- **Saving a name on Admin > Activities and labels failed** for a site running under its own database role, which lacked a right.
+
+### Known limits
+
+**Not tried**
+
+- **Nothing in this release has run against a live tenant**, nor on a database of a real installation's size: not the load's new sharing, hour shares, stream order or read-back, nor the four new sources. Their volume, their fields and the search form's Item and Location for them are unchecked. Exchange and Entra ID are large in most tenants.
+- **The deadlock fix was shown on made-up records only**, on several cores. CI's SQL Server Express gives a query one core, so CI cannot show the deadlock itself.
+- **A columnstore field table was measured at 462 MB**, not at hundreds of GB. Convert one and watch a load and a purge before the next. Rows from small loads wait uncompressed until about 100,000 have gathered. Where most days hold fewer than that, a conversion needs more room for a while than the tool estimates: docs/OPERATIONS.md.
+- **Splitting an existing database by day was run on 39,000 records.** The room the tool asks for is an estimate.
+- **Alerts were not sent to a real mail server or webhook**, the sign-in check was not run against Microsoft, and `Measure-ServiceBySite.ps1` was not run on a tenant.
+- **The activity names for Teams, Exchange and Entra ID are unconfirmed.**
+- **Developer edition is the only one tried by hand.** Standard, Enterprise and Azure SQL were not. Firefox and Safari were not either.
+- **Slow exports for a short `name*` were not reproduced** on 2 million test records, so nothing was changed for them.
+
+**How it works**
+
+- **`AdaptiveLookback` can miss a record.** One that arrives later than any seen in the last 14 days can be missed until the day's full read-back, and for good if by then it lies outside it.
+- **A source's records past its own, shorter retention still show in a search of several sources** until the next purge. A search of that source alone hides them at once. They are deleted in batches, also where the database is split by day.
+- **Admin > Sources takes a source's own retention up to the database's with no override**; the source tool asks for one over 30 days.
+- **An empty database a DBA made beforehand is split by day but counts as existing for the limits**: give `-RetentionDays 30 -FirstLoadDays 7`, or it keeps 180 days and starts at the boundary.
+- **A request to stop a purge is not read while whole days are emptied or counts are finished.** A purge cancelled in a query window keeps its lock until the window is closed.
+- **No alert is sent when the database cannot be reached**, nor by a task that does not run.
+- **The site's own database role could still write the row that names the mail sign-in server.** The page refuses to; the database does not.
+- **An upgrade of the job server's scripts that fails goes back to the old scripts**, whole and able to run. Once the database is upgraded, a run of them puts the old merge back, so the task stays disabled until the upgrade has succeeded.
+- **A keyword search is slow by nature**: 47,000 to 80,000 records a second as measured on eight cores, for an hour at most. At 12 million records a day that is about two weeks of records; narrow a longer one. One over the newest day can run on one core.
+- **Whole days are not emptied while a long search runs.** In a database split by day, the purge waits a minute for each table, then deletes the rows in batches, which takes longer.
+- **While `Convert-AuditSearchToDaily.ps1` runs, searches are slower**, and one over many records can time out.
+- **Refine rows need one workload ticked.**
+- **A user name that holds a comma cannot be typed in Users**: use the "only this user" link.
+- **Personal-site records that Microsoft labels SharePoint are in neither source**: SharePoint leaves them out by address, and OneDrive takes only its own service.
+- **A search is merged only when all of it has landed.** Where a load has as many streams as searches, they still land together and the merge at the end is as long as before.
+- **The disk alert needs VIEW SERVER STATE** (VIEW SERVER PERFORMANCE STATE from SQL Server 2022); without it the log says the check was skipped.
+- **The Office 365 Management Activity API was looked into on paper only and is not built**: docs/DECISIONS.md.
+
 ## 1.1.19 - 2026-12-29
 
 The search form uses the names of Purview's own audit search, its dates and times are simpler to set, an environment can be found by its address, and the top bar stays in view.

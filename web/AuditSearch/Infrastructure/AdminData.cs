@@ -24,6 +24,15 @@ public sealed class SourceRow
     public long Records { get; set; }
     public DateTime? OldestUtc { get; set; }
     public DateTime? NewestUtc { get; set; }
+    /// <summary>The source's own retention in days as stored: null keeps its records as long as the database's setting says.</summary>
+    public int? RetentionDays { get; set; }
+    /// <summary>The source's next load starts no earlier than this.</summary>
+    public DateTime? SkipToUtc { get; set; }
+    /// <summary>Whether any load of the source has been merged: one never loaded starts a week back when it is switched on.</summary>
+    public bool EverMerged { get; set; }
+
+    /// <summary>The days the source's records are really kept: its own where that is shorter than the database's, else the database's.</summary>
+    public int KeptDays(int databaseDays) => RetentionDays is { } own && own >= 1 && own < databaseDays ? own : databaseDays;
 }
 
 public sealed record RuleRow(int RuleId, string? SourceKey, string Field, string MatchValue, bool Enabled, string? Note, DateTime UpdatedUtc, string UpdatedBy);
@@ -31,7 +40,57 @@ public sealed record GrantRow(int GrantId, string PrincipalSid, string Principal
 public sealed record RunRow(int RunId, DateTime StartedUtc, DateTime? EndedUtc, string Status, string? FailedStep, string? Detail, string? Host, DateTime? CertificateExpiresUtc);
 public sealed record ShredFieldRow(string SourceKey, string TableName, string ListElement, string Element, string? ColumnName, string Status, string? Reason, DateTime FirstSeenUtc, DateTime LastSeenUtc, long TimesSeen);
 public sealed record ShredTableRow(string SourceKey, string Element, string? TableName, string Status, DateTime FirstSeenUtc, long TimesSeen);
-public sealed record PurgeRow(int PurgeId, DateTime StartedUtc, DateTime? EndedUtc, DateTime CutoffUtc, int RetentionDays, bool WhatIf, long? RecordsDeleted);
+/// <summary>One purge. The values after RecordsDeleted are null in a row written before the purge kept its progress.</summary>
+public sealed record PurgeRow(int PurgeId, DateTime StartedUtc, DateTime? EndedUtc, DateTime CutoffUtc, int RetentionDays, bool WhatIf, long? RecordsDeleted,
+    string? Phase = null, string? FieldTable = null, int? FieldTablesDone = null, int? FieldTablesTotal = null, long? FieldRowsDeleted = null,
+    DateTime? LastProgressUtc = null, string? Outcome = null, string? Detail = null, int? SessionId = null)
+{
+    /// <summary>Written before the purge kept its progress: every one of the newer values is empty.</summary>
+    public bool BeforeProgress => Phase is null && Outcome is null && LastProgressUtc is null && SessionId is null && FieldRowsDeleted is null;
+}
+
+/// <summary>How a purge stands, for Health.</summary>
+public enum PurgeState { Running, Completed, Stopped, Failed, Abandoned, Counting, EndedUnmarked, NotFinishedOld }
+
+/// <summary>
+/// The purges Health lists, whether one is running now, and whether it has been asked to stop. Converting: a field
+/// table is being converted, which holds the purge's lock too, so no purge runs and a row with no end is a dead one.
+/// </summary>
+public sealed record PurgeBoard(List<PurgeRow> Rows, bool Running, bool StopRequested, bool Converting = false)
+{
+    public static PurgeBoard None { get; } = new([], false, false);
+
+    /// <summary>The row of the purge that is running: the newest that deletes, when it has no end and a purge holds its lock.</summary>
+    public PurgeRow? Current => Running && Rows.FirstOrDefault(r => !r.WhatIf) is { EndedUtc: null, Outcome: null } r ? r : null;
+
+    /// <summary>
+    /// How a row stands. A row with no end and no outcome is running only when it is the newest that deletes and a
+    /// purge holds its lock; otherwise its session ended without a word, and the next purge marks it Abandoned.
+    /// </summary>
+    public PurgeState StateOf(PurgeRow row, DateTime nowUtc) => row.Outcome switch
+    {
+        "Completed" => PurgeState.Completed,
+        "Stopped" => PurgeState.Stopped,
+        "Failed" => PurgeState.Failed,
+        "Abandoned" => PurgeState.Abandoned,
+        _ when row.EndedUtc is not null => PurgeState.Completed,
+        _ when ReferenceEquals(row, Current) => PurgeState.Running,
+        _ when row.BeforeProgress => PurgeState.NotFinishedOld,
+        _ when row.WhatIf && row.StartedUtc > nowUtc.AddDays(-1) => PurgeState.Counting,
+        _ => PurgeState.EndedUnmarked,
+    };
+
+    /// <summary>What a purge is doing, in words.</summary>
+    public static string Step(string? phase) => phase switch
+    {
+        "Days" => "emptying whole days past retention",
+        "Records" => "deleting records past retention",
+        "Fields" => "deleting the searchable fields of the records deleted",
+        "Counts" => "tidying the daily counts and old run rows",
+        null or "" => "starting",
+        _ => phase,
+    };
+}
 public sealed record ExclusionRow(string SourceKey, int LoadId, string Reason, long Records);
 public sealed record LogRow(long LogId, DateTime AtUtc, string UserName, string Action, string Path, string? Detail, int? Records, string? ClientIp);
 public sealed record SavedSearchRow(int SavedSearchId, string Name, string Query, DateTime CreatedUtc);
@@ -70,10 +129,44 @@ public sealed record DatabaseFileRow(string Name, string Type, long SizeMB, long
         : null;
 }
 
-public sealed record LoadProgress(int Windows, int Searching, int Done, long RecordsFound, long RowsWritten, decimal HoursLoaded, decimal HoursTotal, DateTime? OldestSearchUtc, DateTime? LastChangeUtc)
+public sealed record LoadProgress(int Windows, int Searching, int Done, long RecordsFound, long RowsWritten, decimal HoursLoaded, decimal HoursTotal, DateTime? OldestSearchUtc, DateTime? LastChangeUtc,
+    int Waiting = 0, int Loaded = 0, int Failed = 0, int Merged = 0, long RowsMerged = 0, long Reported = 0, long RecentRows = 0, DateTime? FirstLoadedUtc = null, int Submissions = 0)
 {
     public double Covered => HoursTotal > 0 ? Math.Min(1, (double)(HoursLoaded / HoursTotal)) : 0;
+
+    /// <summary>Every search has said how many records it found: none is still to be sent or still running.</summary>
+    public bool AllCounted => Windows > 0 && Waiting == 0 && Searching == 0 && Failed == 0;
+
+    /// <summary>Every search's records are written: what is left is the merge.</summary>
+    public bool Downloaded => Windows > 0 && Loaded == Windows;
+
+    /// <summary>
+    /// The download's time left at the pace of the last hour, or null where the figures do not say: a search still
+    /// to be sent or still running (its count is not known), nothing written in the last hour (stopped, or waiting
+    /// for Purview), or under ten minutes of writing to go by. The merge that follows is not in it.
+    /// </summary>
+    public TimeSpan? DownloadLeft(DateTime nowUtc)
+    {
+        if (!AllCounted || Downloaded || RecentRows <= 0 || FirstLoadedUtc is not { } first || RecordsFound <= RowsWritten) return null;
+        var writing = (nowUtc - first).TotalMinutes;
+        if (writing < 10) return null;
+        var perMinute = RecentRows / Math.Min(60.0, writing);
+        var minutes = (RecordsFound - RowsWritten) / perMinute;
+        return minutes is > 0 and < 60 * 24 * 30 ? TimeSpan.FromMinutes(Math.Ceiling(minutes)) : null;
+    }
 }
+
+/// <summary>A row of audit.PipelineSetting.</summary>
+public sealed record SettingRow(string Name, string? Value, DateTime UpdatedUtc, string UpdatedBy);
+
+/// <summary>The pipeline run that is under way, if one is: for the time its load may still take.</summary>
+public sealed record RunningRun(int RunId, DateTime StartedUtc, string? Host);
+
+/// <summary>A source kept shorter than the database's retention, for the pages that say how long records are kept.</summary>
+public sealed record OwnRetention(string SourceKey, string DisplayName, int Days);
+
+/// <summary>About how many of a source's records are older than a boundary.</summary>
+public sealed record RecordsPast(string SourceKey, long Records);
 
 /// <summary>What the Admin pages read and change. Every change is written to the access log by the page that makes it.</summary>
 public sealed class AdminData(Db db, CatalogCache catalogCache)
@@ -87,6 +180,10 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         WHEN MATCHED THEN UPDATE SET Value = s.Value, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by
         WHEN NOT MATCHED THEN INSERT (Name, Value, UpdatedBy) VALUES (s.Name, s.Value, @by);
         """, new { name, value, by });
+
+    /// <summary>The rows of audit.PipelineSetting with these names; a setting never set has none.</summary>
+    public Task<List<SettingRow>> SettingsAsync(IEnumerable<string> names) =>
+        db.QueryAsync<SettingRow>("SELECT Name, Value, UpdatedUtc, UpdatedBy FROM audit.PipelineSetting WHERE Name IN @names", new { names = names.ToArray() });
 
     public async Task<ReportingZone> ZoneAsync() => ReportingZone.From(await db.ScalarAsync<string?>("SELECT audit.ReportingTimeZone()"));
 
@@ -112,7 +209,11 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
             _held = (DateTime.UtcNow, held);
             return held;
         }
-        catch (Microsoft.Data.SqlClient.SqlException) { return kept.Rows; }
+        catch (Microsoft.Data.SqlClient.SqlException)
+        {
+            _held = (DateTime.UtcNow, kept.Rows);     // not asked again for a minute: each page would wait the ten seconds
+            return kept.Rows;
+        }
     }
     static (DateTime At, List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> Rows) _held = (DateTime.MinValue, []);
 
@@ -123,8 +224,47 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         catch (Microsoft.Data.SqlClient.SqlException) { return 0; }
     }
 
+    /// <summary>
+    /// The sources the search form offers: those switched on, and those switched off that still hold records. A
+    /// source shipped off and never loaded is not offered; Admin > Sources lists every one (AllSourceNamesAsync).
+    /// </summary>
     public Task<List<(string SourceKey, string DisplayName)>> SourceNamesAsync() =>
+        db.QueryAsync<(string, string)>("""
+            SELECT s.SourceKey, s.DisplayName FROM audit.Source AS s
+            WHERE s.Enabled = 1 OR EXISTS (SELECT 1 FROM audit.OperationDaily AS d WHERE d.SourceKey = s.SourceKey)
+            ORDER BY s.SortOrder, s.SourceKey
+            """);
+
+    /// <summary>Every source, on or off, with records or without: for the Admin pages.</summary>
+    public Task<List<(string SourceKey, string DisplayName)>> AllSourceNamesAsync() =>
         db.QueryAsync<(string, string)>("SELECT SourceKey, DisplayName FROM audit.Source ORDER BY SortOrder, SourceKey");
+
+    /// <summary>
+    /// The sources the search offers that are kept shorter than the database's retention, so the pages can say so.
+    /// Empty when none is, and when the database is from before a source could have its own retention.
+    /// </summary>
+    public async Task<List<OwnRetention>> OwnRetentionsAsync()
+    {
+        try
+        {
+            return await db.QueryAsync<OwnRetention>("""
+                SELECT s.SourceKey, s.DisplayName, s.RetentionDays AS Days
+                FROM audit.Source AS s
+                WHERE s.RetentionDays >= 1 AND s.RetentionDays < DATEDIFF(DAY, audit.RetentionCutoffUtc(), SYSUTCDATETIME())
+                  AND (s.Enabled = 1 OR EXISTS (SELECT 1 FROM audit.OperationDaily AS d WHERE d.SourceKey = s.SourceKey))
+                ORDER BY s.SortOrder, s.SourceKey
+                """, timeout: 10);
+        }
+        catch (Microsoft.Data.SqlClient.SqlException) { return []; }
+    }
+
+    /// <summary>"Records are kept 180 days (Exchange Online 30, Microsoft Entra ID 90)": the sentence Search and Health show.</summary>
+    public static string KeptSentence(int days, IReadOnlyCollection<OwnRetention> own) =>
+        own.Count == 0 ? $"Records are kept {days} days."
+        : $"Records are kept {days} days ({string.Join(", ", own.Select(o => $"{o.DisplayName} {o.Days}"))}).";
+
+    /// <summary>The sentence itself, read from the database: for a page that has no model of its own to ask.</summary>
+    public async Task<string> KeptSentenceAsync(int days) => KeptSentence(days, await OwnRetentionsAsync());
 
     /// <summary>Every value seen in each source's JSON, at any depth, with its table and column.</summary>
     public Task<List<ShredFieldRow>> ShredFieldsAsync() => db.QueryAsync<ShredFieldRow>("""
@@ -149,6 +289,7 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
     {
         var rows = await db.QueryAsync<SourceRow>("""
             SELECT s.SourceKey, s.DisplayName, s.Services, s.RecordTypes, s.Operations, s.RequiredService, s.ExcludePersonalSites, s.Enabled, s.Note,
+                   s.RetentionDays, s.SkipToUtc, CAST(CASE WHEN l.LoadId IS NULL THEN 0 ELSE 1 END AS BIT) AS EverMerged,
                    l.RangeEndUtc AS DataEndsUtc, l.MergedUtc AS LastMergedUtc, l.RowsAdded AS LastAdded,
                    l.RowsAlreadyLoaded AS LastAlreadyLoaded, l.RowsExcluded AS LastExcluded, l.RowsExpired AS LastExpired, l.Searches AS LastSearches
             FROM audit.Source AS s
@@ -170,8 +311,58 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         }
     }
 
-    public Task SetSourceEnabledAsync(string key, bool enabled, string by) =>
-        db.ExecuteAsync("UPDATE audit.Source SET Enabled = @enabled, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @key", new { key, enabled, by });
+    /// <summary>The days back a source that has never been loaded starts when it is switched on: the intake rule for a first load.</summary>
+    public const int FirstLoadIntakeDays = 7;
+    /// <summary>The most days of retention a change may set without an override: the intake rule.</summary>
+    public const int RetentionIntakeDays = 30;
+
+    /// <summary>
+    /// Switches a source on or off. One switched on that has never merged a load starts a week back, on the hour
+    /// (or FirstLoadDays back where that is less, or later where it is already set to): Exchange or Entra ID from the retention boundary would be months
+    /// of a large service. One that has been loaded carries on from where its data ends.
+    /// </summary>
+    public Task SetSourceEnabledAsync(string key, bool enabled, string by) => enabled
+        ? db.ExecuteAsync($"""
+            DECLARE @first INT = audit.SettingInt(N'FirstLoadDays', 0);
+            DECLARE @to DATETIME2(0) = DATEADD(DAY, -CASE WHEN @first BETWEEN 1 AND {FirstLoadIntakeDays} THEN @first ELSE {FirstLoadIntakeDays} END, DATEADD(HOUR, DATEDIFF(HOUR, 0, SYSUTCDATETIME()), 0));
+            UPDATE s
+            SET Enabled = 1,
+                SkipToUtc = CASE WHEN NOT EXISTS (SELECT 1 FROM audit.Load AS l WHERE l.SourceKey = s.SourceKey AND l.MergedUtc IS NOT NULL)
+                                      AND (s.SkipToUtc IS NULL OR s.SkipToUtc < @to) THEN @to ELSE s.SkipToUtc END,
+                UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by
+            FROM audit.Source AS s
+            WHERE s.SourceKey = @key AND s.Enabled = 0;
+            """, new { key, by })
+        : db.ExecuteAsync("UPDATE audit.Source SET Enabled = 0, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @key", new { key, by });
+
+    /// <summary>A source's own retention in days; null: as long as the database's setting.</summary>
+    public Task SetSourceRetentionAsync(string key, int? days, string by) =>
+        db.ExecuteAsync("UPDATE audit.Source SET RetentionDays = @days, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @key", new { key, days, by });
+
+    /// <summary>
+    /// About how many records a shorter retention would delete, by source, most first: those of one source, or for the
+    /// database's own setting those of every source not kept as short already. From the daily counts, a small table,
+    /// never the records: the days before the boundary's day whole, and that day by the share of it that is past.
+    /// NOLOCK, because a merge holds rows of the counts until it commits and the page must not wait for it; a count
+    /// said as "about" may be off by what that merge adds. Null when it cannot be read in time.
+    /// </summary>
+    public async Task<List<RecordsPast>?> RecordsPastAsync(DateTime cutoffUtc, int days, string? source)
+    {
+        try
+        {
+            return await db.QueryAsync<RecordsPast>("""
+                SELECT d.SourceKey, CAST(CEILING(SUM(CASE WHEN d.Day < @day THEN CAST(d.Records AS FLOAT) ELSE d.Records * @share END)) AS BIGINT) AS Records
+                FROM audit.OperationDaily AS d WITH (NOLOCK)
+                LEFT JOIN audit.Source AS s WITH (NOLOCK) ON s.SourceKey = d.SourceKey
+                WHERE d.Day <= @day AND (d.SourceKey = @source OR (@source IS NULL AND (s.RetentionDays IS NULL OR s.RetentionDays > @days)))
+                GROUP BY d.SourceKey
+                HAVING SUM(d.Records) > 0
+                ORDER BY Records DESC, d.SourceKey
+                """, new { day = cutoffUtc.Date, share = cutoffUtc.TimeOfDay.TotalDays, days, source }, timeout: 5);
+        }
+        catch (Microsoft.Data.SqlClient.SqlException) { return null; }
+        catch (InvalidOperationException) { return null; }   // the connection pool, when every connection waits
+    }
 
     public Task SetSourcePersonalSitesAsync(string key, bool exclude, string by) =>
         db.ExecuteAsync("UPDATE audit.Source SET ExcludePersonalSites = @exclude, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @key", new { key, exclude, by });
@@ -205,8 +396,49 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
     public Task<List<RunRow>> RunsAsync() =>
         db.QueryAsync<RunRow>("SELECT TOP (15) RunId, StartedUtc, EndedUtc, Status, FailedStep, Detail, Host, CertificateExpiresUtc FROM audit.PipelineRun ORDER BY RunId DESC");
 
-    public Task<List<PurgeRow>> PurgesAsync() =>
-        db.QueryAsync<PurgeRow>("SELECT TOP (10) PurgeId, StartedUtc, EndedUtc, CutoffUtc, RetentionDays, WhatIf, RecordsDeleted FROM audit.PurgeRun ORDER BY PurgeId DESC");
+    public const string PurgeStopSetting = "PurgeStopRequested";
+
+    /// <summary>
+    /// The last purges, whether one is running, and whether it has been asked to stop. Running is asked of the
+    /// purge's own lock, which SQL Server frees when the purge's session ends however it ends: a row with no end
+    /// cannot say, as the purge that wrote it may have died. A database from before the purge kept its progress
+    /// gives the rows as they were.
+    /// </summary>
+    public async Task<PurgeBoard> PurgeBoardAsync()
+    {
+        List<PurgeRow> rows;
+        try
+        {
+            rows = await db.QueryAsync<PurgeRow>("""
+                SELECT TOP (10) PurgeId, StartedUtc, EndedUtc, CutoffUtc, RetentionDays, WhatIf, RecordsDeleted,
+                       Phase, FieldTable, FieldTablesDone, FieldTablesTotal, FieldRowsDeleted, LastProgressUtc, Outcome, Detail, SessionId
+                FROM audit.PurgeRun ORDER BY PurgeId DESC
+                """, timeout: 10);
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 207)   // no such column: the database installer has not run yet
+        {
+            return new(await db.QueryAsync<PurgeRow>("SELECT TOP (10) PurgeId, StartedUtc, EndedUtc, CutoffUtc, RetentionDays, WhatIf, RecordsDeleted FROM audit.PurgeRun ORDER BY PurgeId DESC", timeout: 10), false, false);
+        }
+        var held = await PurgeLockAsync();
+        var asked = held == "Purge" && await PurgeStopRequestedAsync();
+        return new(rows, held == "Purge", asked, held == "Conversion");
+    }
+
+    /// <summary>
+    /// What holds the purge's lock now: Purge, Conversion or None. The conversion of a field table holds that lock so
+    /// that no purge starts, and a lock of its own (AuditSearch.Convert) that tells the two apart. Any user of the
+    /// database may ask.
+    /// </summary>
+    async Task<string> PurgeLockAsync() => await db.ScalarAsync<string?>("""
+        SELECT CASE WHEN APPLOCK_TEST(N'public', N'AuditSearch.Convert', N'Exclusive', N'Session') = 0 THEN 'Conversion'
+                    WHEN APPLOCK_TEST(N'public', N'AuditSearch.Purge', N'Exclusive', N'Session') = 0 THEN 'Purge' ELSE 'None' END
+        """, timeout: 5) ?? "None";
+
+    /// <summary>Whether a purge is running now: a field table's conversion, which holds the same lock, is not one.</summary>
+    public async Task<bool> PurgeRunningAsync() => await PurgeLockAsync() == "Purge";
+
+    public async Task<bool> PurgeStopRequestedAsync() =>
+        await db.ScalarAsync<int?>("SELECT 1 FROM audit.PipelineSetting WHERE Name = N'PurgeStopRequested' AND TRY_CONVERT(BIT, Value) = 1", timeout: 5) == 1;
 
     /// <summary>What each source's last merged load left out, by reason.</summary>
     public Task<List<ExclusionRow>> LastExclusionsAsync() => db.QueryAsync<ExclusionRow>("""
@@ -236,7 +468,11 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         """, timeout: 10);
 
     public Task<PendingLoad?> PendingLoadAsync() =>
-        Single<PendingLoad>("SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, StartedUtc, DownloadedUtc, MergeStartedUtc, MergeStep, MergeStepUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId", null);
+        Single<PendingLoad>("SELECT TOP (1) LoadId, SourceKey, RangeStartUtc, RangeEndUtc, StartedUtc, DownloadedUtc, MergeStartedUtc, MergeStep, MergeStepUtc FROM audit.Load WHERE MergedUtc IS NULL ORDER BY LoadId", null, timeout: 10);
+
+    /// <summary>The pipeline run recorded as under way, when it started in the last week: an older one died without saying so.</summary>
+    public Task<RunningRun?> RunningRunAsync() =>
+        Single<RunningRun>("SELECT TOP (1) RunId, StartedUtc, Host FROM audit.PipelineRun WHERE Status = 'Running' AND StartedUtc > DATEADD(DAY, -7, SYSUTCDATETIME()) ORDER BY RunId DESC", null, timeout: 10);
 
     public Task<LoadProgress?> LoadProgressAsync(DateTime rangeStartUtc, DateTime rangeEndUtc) => Single<LoadProgress>("""
         SELECT COUNT(CASE WHEN Status <> 'Split' THEN 1 END) AS Windows,
@@ -250,12 +486,21 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
                CAST(ISNULL(SUM(CASE WHEN Status = 'Loaded' THEN DATEDIFF(MINUTE, StartUtc, EndUtc) END), 0) / 60.0 AS DECIMAL(18, 2)) AS HoursLoaded,
                CAST(DATEDIFF(MINUTE, @s, @e) / 60.0 * (SELECT CASE WHEN COUNT(DISTINCT ISNULL(Lane, '')) > 0 THEN COUNT(DISTINCT ISNULL(Lane, '')) ELSE 1 END FROM audit.LoadWindow) AS DECIMAL(18, 2)) AS HoursTotal,   -- once for each record type searched on its own
                MIN(CASE WHEN Status = 'Submitted' THEN SubmittedUtc END) AS OldestSearchUtc,
-               MAX(UpdatedUtc) AS LastChangeUtc
+               MAX(UpdatedUtc) AS LastChangeUtc,
+               COUNT(CASE WHEN Status = 'Pending' THEN 1 END) AS Waiting,
+               COUNT(CASE WHEN Status = 'Loaded' THEN 1 END) AS Loaded,
+               COUNT(CASE WHEN Status = 'Failed' THEN 1 END) AS Failed,
+               COUNT(CASE WHEN Status = 'Loaded' AND MergedAttempt = Attempts THEN 1 END) AS Merged,   -- merged while the load still downloads
+               ISNULL(SUM(CASE WHEN Status = 'Loaded' AND MergedAttempt = Attempts THEN RowsLoaded END), 0) AS RowsMerged,
+               ISNULL(SUM(CASE WHEN Status IN ('Ready', 'Downloading', 'Loaded') THEN ApproxRecords END), 0) AS Reported,   -- Microsoft's own counts, as given
+               ISNULL(SUM(CASE WHEN Status = 'Loaded' AND CompletedUtc >= DATEADD(MINUTE, -60, SYSUTCDATETIME()) THEN RowsLoaded END), 0) AS RecentRows,
+               MIN(CASE WHEN Status = 'Loaded' THEN CompletedUtc END) AS FirstLoadedUtc,
+               ISNULL(SUM(Submissions), 0) AS Submissions
         FROM audit.LoadWindow
         CROSS JOIN (SELECT ISNULL((SELECT TOP (1) CASE WHEN TRY_CAST(s.Value AS FLOAT) BETWEEN 0.4 AND 1 THEN TRY_CAST(s.Value AS FLOAT) END
                                    FROM audit.PipelineSetting AS s
                                    WHERE s.Name = N'ReportedCountRatio.' + (SELECT TOP (1) l.SourceKey FROM audit.Load AS l WHERE l.MergedUtc IS NULL ORDER BY l.LoadId)), 1.0) AS Ratio) AS r
-        """, new { s = rangeStartUtc, e = rangeEndUtc });
+        """, new { s = rangeStartUtc, e = rangeEndUtc }, timeout: 10);
 
     public Task<int> SearchesLast24hAsync() =>
         db.ScalarAsync<int>("SELECT (SELECT COUNT(*) FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())) + (SELECT ISNULL(SUM(Submissions), 0) FROM audit.LoadWindow WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME()))");
@@ -307,6 +552,21 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
                               VALUES (@source, @operation, @category, @name, @sentence, 1, 1, @by);
         """, new { source, operation, category, name, sentence, by }));
 
+    /// <summary>
+    /// Leaves an activity out of the site's lists, or offers it again. Its records are found and named as before.
+    /// Marked Edited, so a re-run of the installer keeps it. Returns whether the catalog names that activity.
+    /// </summary>
+    public async Task<bool> SetInteractionHiddenAsync(string source, string operation, bool hidden, string by)
+    {
+        try
+        {
+            return await db.ExecuteAsync(
+                "UPDATE app.Interaction SET Hidden = @hidden, Edited = 1, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = @by WHERE SourceKey = @source AND Operation = @operation",
+                new { source, operation, hidden, by }) > 0;
+        }
+        finally { catalogCache.Invalidate(); }
+    }
+
     /// <summary>Adds a filter to a kind's list, or changes the one with that label.</summary>
     public Task AddFilterAsync(string source, string category, string label, string element, string match, int sortOrder) => CatalogChange(db.ExecuteAsync("""
         IF NOT EXISTS (SELECT 1 FROM app.InteractionFilter WITH (UPDLOCK, HOLDLOCK) WHERE SourceKey = @source AND Category = @category AND Label = @label)
@@ -344,7 +604,7 @@ public sealed class AdminData(Db db, CatalogCache catalogCache)
         finally { catalogCache.Invalidate(); }
     }
 
-    async Task<T?> Single<T>(string sql, object? args) => (await db.QueryAsync<T>(sql, args)).FirstOrDefault();
+    async Task<T?> Single<T>(string sql, object? args, int timeout = 60) => (await db.QueryAsync<T>(sql, args, timeout)).FirstOrDefault();
 
     /// <summary>
     /// The SID behind a name typed on the Access page (DOMAIN\name of a user or a group), or the value itself when it

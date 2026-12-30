@@ -5,7 +5,8 @@ using System.Text.RegularExpressions;
 
 namespace AuditSearch.Infrastructure;
 
-public sealed record InteractionRow(string SourceKey, string Operation, string Category, string Name, string? Sentence, bool Confirmed, bool Edited);
+/// <param name="Hidden">Left out of the site's activity lists; its records are still found and named.</param>
+public sealed record InteractionRow(string SourceKey, string Operation, string Category, string Name, string? Sentence, bool Confirmed, bool Edited, bool Hidden = false);
 public sealed record FilterRow(int FilterId, string SourceKey, string Category, string Label, string Element, string Match, int SortOrder, bool Confirmed, bool Edited);
 public sealed record LabelRow(string SourceKey, string Element, string Label, bool Edited);
 public sealed record ValueLabelRow(string SourceKey, string Element, string Value, string Label, bool Edited);
@@ -96,9 +97,12 @@ public sealed class Catalog
         return Plain.Element(element);
     }
 
-    /// <summary>The categories of a source (or of all sources), in the order the catalog lists them, each with its interactions.</summary>
+    /// <summary>
+    /// The categories of a source (or of all sources), in the order the catalog lists them, each with its interactions.
+    /// An activity marked hidden is left out; a category with nothing else is left out with it.
+    /// </summary>
     public IEnumerable<(string Category, List<InteractionRow> Items)> Categories(string? source) =>
-        Interactions.Where(i => source is null || i.SourceKey == source)
+        Interactions.Where(i => !i.Hidden && (source is null || i.SourceKey == source))
                     .GroupBy(i => i.Category)
                     .Select(g => (g.Key, g.OrderBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase).ToList()))
                     .OrderBy(g => g.Key, StringComparer.CurrentCultureIgnoreCase);
@@ -114,14 +118,19 @@ public sealed class Catalog
                .ToList();
 
     /// <summary>The result as a sentence: the interaction's own, or "Avery: opened a file · Budget.xlsx" when it has none.</summary>
-    public string Sentence(AuditRow row)
+    /// <param name="placeByAddress">
+    /// Say an environment by its address where the record's JSON names it (a Dataverse record's Location is the
+    /// environment's internal name). Costs nothing more where the JSON is at hand: the results page and the record's
+    /// own page have it. An export without the raw JSON does not, so exports keep the internal name throughout.
+    /// </param>
+    public string Sentence(AuditRow row, bool placeByAddress = false)
     {
         var template = Find(row.SourceKey, row.Operation)?.Sentence;
         string? Resolve(string name) => name switch
         {
             "User" => Plain.Person(row.UserId),
             "Item" => row.ItemName ?? Plain.ShortObject(row.ObjectId),
-            "Location" => Plain.Place(row.Location),
+            "Location" => Plain.Place((placeByAddress ? Plain.EnvironmentAddress(row.AuditData) : null) ?? row.Location),
             _ when name.StartsWith("field:", StringComparison.Ordinal) => Plain.JsonValue(row.AuditData, name[6..]),
             _ => null,
         };
@@ -241,11 +250,23 @@ public static partial class Plain
         return uri.Host;
     }
 
+    /// <summary>
+    /// The address of the environment a record names in its JSON (InstanceUrl: https://contoso.crm.dynamics.com),
+    /// without a last "/"; null when it names none. The text is looked through before it is parsed, so a record of
+    /// a service that names no address costs one scan of its text.
+    /// </summary>
+    public static string? EnvironmentAddress(string? json)
+    {
+        if (json is null || !json.Contains("\"" + SearchCriteria.EnvironmentElement + "\"", StringComparison.Ordinal)) return null;
+        var address = JsonValues(json, SearchCriteria.EnvironmentElement).FirstOrDefault(v => v.Length > 0)?.Trim().TrimEnd('/');
+        return Uri.TryCreate(address, UriKind.Absolute, out var u) && u.Scheme is "https" or "http" ? address : null;
+    }
+
     static readonly Dictionary<string, string> LogLabels = new()
     {
         ["fromUtc"] = "Start", ["toUtc"] = "End", ["source"] = "Workload", ["category"] = "Activity group", ["operation"] = "Operation names",
         ["user"] = "User", ["item"] = "Item", ["location"] = "Place", ["environment"] = "Environment address", ["objectContains"] = "ObjectId contains", ["clientIp"] = "IP address",
-        ["recordId"] = "Record ID", ["operations"] = "Activities", ["filters"] = "Refined by", ["found"] = "Found", ["page"] = "Page",
+        ["recordId"] = "Record ID", ["recordTypes"] = "Record types", ["keyword"] = "Keyword", ["operations"] = "Activities", ["filters"] = "Refined by", ["found"] = "Found", ["page"] = "Page",
     };
 
     /// <summary>
@@ -487,7 +508,13 @@ public sealed class CatalogService(Db db, CatalogCache cache)
         if (_catalog is not null) return _catalog;
         if (cache.Get(DateTime.UtcNow) is { } kept) return _catalog = kept;
         var version = cache.Version;
-        var interactions = await db.QueryAsync<InteractionRow>("SELECT SourceKey, Operation, Category, Name, Sentence, Confirmed, Edited FROM app.Interaction");
+        List<InteractionRow> interactions;
+        try { interactions = await db.QueryAsync<InteractionRow>("SELECT SourceKey, Operation, Category, Name, Sentence, Confirmed, Edited, Hidden FROM app.Interaction"); }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 207)   // no Hidden column: the database installer has not run yet
+        {
+            interactions = (await db.QueryAsync<(string, string, string, string, string?, bool, bool)>("SELECT SourceKey, Operation, Category, Name, Sentence, Confirmed, Edited FROM app.Interaction"))
+                .Select(i => new InteractionRow(i.Item1, i.Item2, i.Item3, i.Item4, i.Item5, i.Item6, i.Item7)).ToList();
+        }
         var filters = await db.QueryAsync<FilterRow>("SELECT FilterId, SourceKey, Category, Label, Element, Match, SortOrder, Confirmed, Edited FROM app.InteractionFilter WHERE Hidden = 0");
         var labels = await db.QueryAsync<LabelRow>("SELECT SourceKey, Element, Label, Edited FROM app.FieldLabel");
         var values = await db.QueryAsync<ValueLabelRow>("SELECT SourceKey, Element, Value, Label, Edited FROM app.ValueLabel");

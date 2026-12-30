@@ -10,11 +10,19 @@
       1. Creates the database when it does not exist (SIMPLE recovery: the bulk loads are minimally logged, and the
          data can be loaded again from Purview for as long as Purview keeps it).
       2. Runs every script in sql\ in order.
-      3. Stores the settings given: -RetentionDays (180 unless set), -FirstLoadDays (0, the retention boundary,
-         unless set) and -ReportingTimeZone (UTC unless set). -DatabaseMaxDop sets how many cores a query in this
-         database may use, over the server's own setting (for a server kept at MAXDOP 1, as SharePoint asks).
-         Without it the database is left as it is.
-      4. Gives -ServiceAccount (the account the scheduled load runs as) ownership of the build, and adds
+      3. Stores the settings given: -RetentionDays, -FirstLoadDays and -ReportingTimeZone (UTC unless set). A
+         database this run creates keeps records 30 days and starts each source 7 days back unless told
+         otherwise: the intake rules. More than 30 days of retention, or a first load reaching further back
+         than 7 days, needs -OverrideIntakeLimit, and the override is written to the site's access log with
+         -OverrideReason. A database that exists keeps what it has (180 days and the retention boundary where
+         nothing was ever set) and is asked nothing when run again without them. -DatabaseMaxDop sets how many
+         cores a query in this database may use, over the server's own setting (for a server kept at MAXDOP 1,
+         as SharePoint asks). Without it the database is left as it is.
+      4. Splits a NEW database's records by day, so the purge empties whole days at once in place of deleting
+         their rows (-NoPartitionByDay leaves a new database unsplit). A database that already holds the record
+         table is never split by an upgrade: tools\Convert-AuditSearchToDaily.ps1 reports what the split would
+         take and makes it when told to.
+      5. Gives -ServiceAccount (the account the scheduled load runs as) ownership of the build, and adds
          -WebAppAccount (the site's application pool account) to the role AuditSearchWebApp, which can run the
          search procedures and cannot select the records.
 
@@ -27,7 +35,10 @@
     ./Install-AuditSearch.ps1 -SqlServer sql01 -ServiceAccount 'CONTOSO\svc-auditsearch$' -WebAppAccount 'CONTOSO\svc-auditweb$'
 
 .EXAMPLE
-    ./Install-AuditSearch.ps1 -SqlServer sql01 -RetentionDays 180 -ReportingTimeZone 'Eastern Standard Time'
+    ./Install-AuditSearch.ps1 -SqlServer sql01 -RetentionDays 30 -ReportingTimeZone 'Eastern Standard Time'
+
+.EXAMPLE
+    ./Install-AuditSearch.ps1 -SqlServer sql01 -RetentionDays 90 -OverrideIntakeLimit -OverrideReason 'Quarterly access reviews'
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -37,20 +48,34 @@ param(
     [string] $ServiceAccount,
     [string] $WebAppAccount,
     [switch] $SkipLogins,
+    # How long records are kept: 1 to 30 days, or up to 180 with -OverrideIntakeLimit. Kept as it is when not
+    # given; 30 in a database this run creates.
     [ValidateRange(1, 180)] [int] $RetentionDays,
-    # How far back a source never loaded starts: 1 to 180 days, or 0 for the retention boundary. Records then
-    # build up to RetentionDays as the days pass. Kept as it is when not given.
+    # Needed where -RetentionDays is shorter than now and records older than it are held: the next purge deletes
+    # them for good. Without it the installer says about how many, and changes nothing.
+    [switch] $DeleteOlderRecords,
+    # How far back a source never loaded starts: 1 to 7 days; more, or 0 for the retention boundary where that
+    # is further back than 7 days, needs -OverrideIntakeLimit. Records then build up to RetentionDays as the
+    # days pass. Kept as it is when not given; 7 in a database this run creates.
     [ValidateRange(0, 180)] [int] $FirstLoadDays,
+    # Lets -RetentionDays go past 30 and a first load reach past 7 days. Each override is written to the site's
+    # access log (app.AccessLog, action Admin) with the account that ran this and -OverrideReason.
+    [switch] $OverrideIntakeLimit,
+    [ValidateLength(0, 400)] [string] $OverrideReason,
     [string] $ReportingTimeZone,
     # The cores one query in this database may use (ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP), over the
     # server's max degree of parallelism; 0 hands it back to the server. Only this database: a server kept at 1 for
     # SharePoint keeps its other databases at 1. Kept as it is when not given.
     [ValidateRange(0, 64)] [int] $DatabaseMaxDop,
-    # Splits the record table and the field tables by the day of the record, once, so the purge empties whole days
-    # at once in place of deleting their rows. For a database that takes in millions of records a day. One way:
-    # there is no switch to undo it. Every index is rebuilt (online on Enterprise and Developer; elsewhere
-    # searches wait). After it a record is its RecordId at its time: see docs/DECISIONS.md.
-    [switch] $PartitionByDay
+    # Splits the record table and the field tables of a database already in use by the day of the record, once, so
+    # the purge empties whole days at once in place of deleting their rows. One way: there is no switch to undo
+    # it. Every index is rebuilt (online on Enterprise and Developer; elsewhere searches wait). After it a record
+    # is its RecordId at its time: see docs/DECISIONS.md. A new database is split without it. For a database that
+    # holds records, tools\Convert-AuditSearchToDaily.ps1 says first what the split needs.
+    [switch] $PartitionByDay,
+    # Leaves a new database unsplit: its purge deletes rows in batches. It can be split later, at the cost of
+    # rebuilding every index. No effect on a database that already holds the record table.
+    [switch] $NoPartitionByDay
 )
 
 Set-StrictMode -Version Latest
@@ -246,13 +271,148 @@ function Get-FileGrowthAdvice {
     return $null
 }
 
+function Get-LogShrinkAdvice {
+    <#
+        What to say about a log file that is very large and almost empty, or nothing. A log file grows to hold
+        the largest transaction it ever met (a first load's merge of many millions of records) and SQL Server
+        never gives that room back by itself. Over 50 GB with under 5% in use, the installer says so and gives
+        the commands; it shrinks nothing. The size it names is 16 GB, or ten times what is in use now where
+        that is more, so the next merges do not have to grow it again at once. Pure, for the tests.
+    #>
+    param([string] $Name, [long] $SizeMB, [double] $UsedMB, [string] $Database, [string] $RecoveryModel = 'SIMPLE')
+    if ($SizeMB -le 51200 -or $UsedMB -lt 0 -or $UsedMB -ge $SizeMB * 0.05) { return $null }
+    $target = [long] ([Math]::Max(16384, [Math]::Ceiling($UsedMB * 10 / 1024) * 1024))
+    $db = '[' + $Database.Replace(']', ']]') + ']'
+    $file = $Name.Replace("'", "''")
+    $backup = if ($RecoveryModel -ne 'SIMPLE') { " This database's recovery model is ${RecoveryModel}: back up the log first, or the space is not free to give back." } else { '' }
+    return ("The log file $Name is $('{0:N0}' -f ($SizeMB / 1024)) GB with $('{0:N1}' -f ($UsedMB / 1024)) GB in use. It grew for a large load and stays that size until it is shrunk; " +
+            "nothing in it is needed. Once loads are small, and with no load running, a database owner can give the room back:$backup " +
+            "USE $db; CHECKPOINT; DBCC SHRINKFILE (N'$file', $target);   -- to $('{0:N0}' -f ($target / 1024)) GB. " +
+            'If it stops above that size, run the two commands again: the part in use was at the end of the file. ' +
+            'A merge that needs more grows the file again by its growth step. This installer shrinks nothing.')
+}
+
+function Get-LogUse {
+    <# The log's space in use, in MB, and the recovery model; -1 where the account cannot see it. #>
+    try {
+        $row = [string] (Invoke-InstallSql -Scalar -Sql "SELECT CONCAT(CAST(used_log_space_in_bytes / 1048576.0 AS DECIMAL(18, 1)), N'|', (SELECT recovery_model_desc FROM sys.databases WHERE database_id = DB_ID())) FROM sys.dm_db_log_space_usage")
+        $used, $model = $row.Split('|')
+        return [pscustomobject]@{ UsedMB = [double]::Parse($used, [cultureinfo]::InvariantCulture); RecoveryModel = $model }
+    }
+    catch { return [pscustomobject]@{ UsedMB = -1.0; RecoveryModel = 'SIMPLE' } }
+}
+
+# The intake rules: the most the installer stores without -OverrideIntakeLimit.
+$script:IntakeFirstLoadDays = 7
+$script:IntakeRetentionDays = 30
+
+function Get-InstallIntake {
+    <#
+        What this run stores for RetentionDays and FirstLoadDays, and what of it is over the intake rules.
+
+        A database this run creates gets the rules' own values where none is given. One that exists keeps what
+        it has, and a value given that is the one already stored is no change and is not judged: an
+        installation holding 36 days, or a first load of 25, is left alone by an upgrade. A first load of 0
+        starts at the retention boundary, so it reaches as far back as the records are kept.
+
+        Returns RetentionDays and FirstLoadDays (what to store; $null: leave as it is), RetentionDefault (what
+        an existing database with nothing stored reads as), and Over, one line for each value over its limit.
+        Pure, for the tests.
+    #>
+    param([bool] $Created, $GivenRetention, $GivenFirstLoad, $StoredRetention, $StoredFirstLoad)
+    $over = [System.Collections.Generic.List[string]]::new()
+    $default = if ($Created) { $script:IntakeRetentionDays } else { 180 }
+    $retention = if ($null -ne $GivenRetention) { [int] $GivenRetention } elseif ($null -ne $StoredRetention) { [int] $StoredRetention } else { $default }
+    if ($null -ne $GivenRetention -and [int] $GivenRetention -gt $script:IntakeRetentionDays -and ($null -eq $StoredRetention -or [int] $StoredRetention -ne [int] $GivenRetention)) {
+        $over.Add("records kept $([int] $GivenRetention) day(s), over the limit of $($script:IntakeRetentionDays)")
+    }
+    $first = $null
+    if ($null -ne $GivenFirstLoad) {
+        $first = [int] $GivenFirstLoad
+        $reach = if ($first -gt 0) { [Math]::Min($first, $retention) } else { $retention }
+        # Nothing stored in a database that exists reads as 0, the retention boundary.
+        $was = if ($null -ne $StoredFirstLoad) { [int] $StoredFirstLoad } elseif ($Created) { $null } else { 0 }
+        if ($reach -gt $script:IntakeFirstLoadDays -and ($null -eq $was -or $was -ne $first)) {
+            $over.Add("a first load reaching $reach day(s) back$(if ($first -eq 0) { ' (the retention boundary)' }), over the limit of $($script:IntakeFirstLoadDays)")
+        }
+    }
+    elseif ($Created) { $first = $script:IntakeFirstLoadDays }
+    return [pscustomobject]@{
+        RetentionDays = $(if ($null -ne $GivenRetention) { [int] $GivenRetention }); RetentionDefault = [string] $default
+        FirstLoadDays = $first; Over = @($over)
+    }
+}
+
+function Get-InstallRecordsPast {
+    <#
+        About how many records held are older than a number of days, from the daily counts; at least 1 where the
+        record table holds any. 0 in a database with no record table yet. The time limit is short: a merge that
+        holds the counts is no reason to wait, and what cannot be read is not taken for none ($null).
+    #>
+    param([Parameter(Mandatory)][int] $Days)
+    try {
+        return [long] (Invoke-InstallSql -Scalar -TimeoutSeconds 30 -Parameters @{ '@d' = $Days } -Sql @'
+IF OBJECT_ID(N'audit.AuditRecord', N'U') IS NULL OR OBJECT_ID(N'audit.OperationDaily', N'U') IS NULL SELECT CAST(0 AS BIGINT);
+ELSE
+BEGIN
+    DECLARE @cut DATETIME2(0) = DATEADD(DAY, -@d, SYSUTCDATETIME()), @n BIGINT;
+    SET @n = (SELECT CAST(ISNULL(SUM(CASE WHEN Day < CAST(@cut AS DATE) THEN CAST(Records AS FLOAT)
+                                          ELSE Records * (DATEDIFF(SECOND, CAST(@cut AS DATE), @cut) / 86400.0) END), 0) AS BIGINT)
+              FROM audit.OperationDaily WITH (NOLOCK) WHERE Day <= CAST(@cut AS DATE));
+    IF @n < 1 AND EXISTS (SELECT 1 FROM audit.AuditRecord WITH (NOLOCK) WHERE CreatedUtc < @cut) SET @n = 1;
+    SELECT @n;
+END;
+'@)
+    }
+    catch {
+        Write-Verbose "The records held could not be counted: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Write-IntakeOverride {
+    <# One override of an intake rule, in the site's access log, where an administrator reads changes. #>
+    param([Parameter(Mandatory)][string] $What, [string] $Reason)
+    $sid = try { [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { 'unknown' }
+    $why = if ([string]::IsNullOrWhiteSpace($Reason)) { 'no reason given' } else { $Reason.Trim() }
+    $detail = "Intake limit overridden: $What. Reason: $why"
+    Invoke-InstallSql -Parameters @{ '@sid' = $sid; '@detail' = $detail } -Sql "INSERT INTO app.AccessLog (UserSid, UserName, Action, Path, Detail) VALUES (@sid, SUSER_SNAME(), 'Admin', N'Install-AuditSearch.ps1', @detail);"
+    Write-Step "$detail (written to the access log)"
+}
+
 function Invoke-Main {
     [CmdletBinding(SupportsShouldProcess)]
     param()
+    if ($PartitionByDay -and $NoPartitionByDay) { throw 'Give -PartitionByDay or -NoPartitionByDay, not both.' }
     $version = [int] (Invoke-InstallSql -Catalog 'master' -Scalar -Sql "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS INT)")
     if ($version -lt 14) { throw "SQL Server 2017 or later is needed; $SqlServer is version $version." }
 
     $exists = [int] (Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.databases WHERE name = @d' -Parameters @{ '@d' = $Database })
+
+    # The intake rules, asked before anything is made or changed: a refusal leaves no database behind.
+    $storedRetention = $null; $storedFirstLoad = $null
+    if ($exists -gt 0) {
+        $row = [string] (Invoke-InstallSql -Scalar -Sql "IF OBJECT_ID(N'audit.PipelineSetting', N'U') IS NULL SELECT N'|' ELSE SELECT CONCAT((SELECT TRY_CONVERT(INT, Value) FROM audit.PipelineSetting WHERE Name = N'RetentionDays'), N'|', (SELECT TRY_CONVERT(INT, Value) FROM audit.PipelineSetting WHERE Name = N'FirstLoadDays'))")
+        $r, $f = $row.Split('|')
+        if ($r) { $storedRetention = if ([int] $r -lt 1 -or [int] $r -gt 180) { 180 } else { [int] $r } }
+        if ($f) { $storedFirstLoad = [int] $f }
+    }
+    $intake = Get-InstallIntake -Created ($exists -eq 0) -StoredRetention $storedRetention -StoredFirstLoad $storedFirstLoad `
+        -GivenRetention $(if ($script:Given.ContainsKey('RetentionDays')) { $RetentionDays }) -GivenFirstLoad $(if ($script:Given.ContainsKey('FirstLoadDays')) { $FirstLoadDays })
+    if ($intake.Over.Count -gt 0 -and -not $OverrideIntakeLimit) {
+        throw "Over the intake rules: $($intake.Over -join '; '). Nothing was changed. To go past them give -OverrideIntakeLimit, with -OverrideReason saying why: the override is written to the access log."
+    }
+
+    # A shorter retention deletes records for good at the next purge, so it is asked for in so many words.
+    $keptNow = if ($null -ne $storedRetention) { $storedRetention } else { 180 }
+    if ($exists -gt 0 -and $script:Given.ContainsKey('RetentionDays') -and $RetentionDays -lt $keptNow -and -not $DeleteOlderRecords) {
+        $past = Get-InstallRecordsPast -Days $RetentionDays
+        if ($null -eq $past -or $past -gt 0) {
+            $many = if ($null -eq $past) { 'the records older than that (they could not be counted)' } else { 'about {0:N0} record(s) older than that' -f $past }
+            throw "Records are kept $keptNow days now. With $RetentionDays the next purge deletes $many, for good. Nothing was changed. If that is meant, give -DeleteOlderRecords as well."
+        }
+    }
+
     if ($exists -eq 0) {
         if ($PSCmdlet.ShouldProcess($SqlServer, "Create database $Database")) {
             $db = ConvertTo-SqlName $Database
@@ -287,6 +447,10 @@ function Invoke-Main {
             throw "A load or the pipeline is using $Database now. Nothing was changed. Run this again when it has finished. $(Get-RunLockHolder $lock.ConnectionString)"
         }
 
+        # New: the record table is not there yet, so there is nothing to rebuild and the split costs nothing. Asked
+        # before the scripts run, which create it. A database that has it is in use, and is left as it is.
+        $new = [int] (Invoke-InstallSql -Scalar -Sql "SELECT CASE WHEN OBJECT_ID(N'audit.AuditRecord', N'U') IS NULL THEN 1 ELSE 0 END") -eq 1
+
         foreach ($name in $script:SqlScripts) {
             $path = Join-Path $PSScriptRoot 'sql' $name
             if (-not (Test-Path -LiteralPath $path)) { throw "Missing script: $path. Copy the whole release folder." }
@@ -297,12 +461,16 @@ function Invoke-Main {
             $ok = Invoke-InstallSql -Catalog 'master' -Scalar -Sql 'SELECT COUNT(*) FROM sys.time_zone_info WHERE name = @z' -Parameters @{ '@z' = $ReportingTimeZone }
             if ([int] $ok -eq 0) { throw "'$ReportingTimeZone' is not a time zone SQL Server knows. Use a Windows zone name, as in: SELECT name FROM sys.time_zone_info." }
         }
-        $days = Set-InstallSetting -Name 'RetentionDays' -Given $(if ($script:Given.ContainsKey('RetentionDays')) { $RetentionDays }) -Default '180'
+        $days = Set-InstallSetting -Name 'RetentionDays' -Given $intake.RetentionDays -Default $intake.RetentionDefault
         $zone = Set-InstallSetting -Name 'ReportingTimeZone' -Given $ReportingTimeZone -Default 'UTC'
         Write-Step "Records are kept $days day(s). Times are shown in $zone."
-        if ($script:Given.ContainsKey('FirstLoadDays')) {
-            [void] (Set-InstallSetting -Name 'FirstLoadDays' -Given ([string] $FirstLoadDays) -Default '0')
-            Write-Step $(if ($FirstLoadDays -gt 0) { "A source never loaded starts $FirstLoadDays day(s) back; records build up to $days day(s) from there." } else { 'A source never loaded starts at the retention boundary.' })
+        if ($null -ne $intake.FirstLoadDays) {
+            [void] (Set-InstallSetting -Name 'FirstLoadDays' -Given ([string] $intake.FirstLoadDays) -Default '0')
+            Write-Step $(if ($intake.FirstLoadDays -gt 0) { "A source never loaded starts $($intake.FirstLoadDays) day(s) back; records build up to $days day(s) from there." } else { 'A source never loaded starts at the retention boundary.' })
+        }
+        # After the scripts, which make the access log, and after the values are stored: what is logged is what was done.
+        foreach ($what in $intake.Over) {
+            if ($PSCmdlet.ShouldProcess("$Database app.AccessLog", "Log the intake override: $what")) { Write-IntakeOverride -What $what -Reason $OverrideReason }
         }
 
         if ($script:Given.ContainsKey('DatabaseMaxDop')) {
@@ -313,7 +481,19 @@ function Invoke-Main {
         $cores = Get-DatabaseMaxDop
         Write-Step $cores.Text
 
-        foreach ($line in @(Get-DatabaseFile | ForEach-Object { Get-FileGrowthAdvice -Name $_.Name -Type $_.Type -SizeMB $_.SizeMB -GrowthMB $_.GrowthMB -GrowthPercent $_.GrowthPercent -Database $Database } | Where-Object { $_ })) { Write-Step $line }
+        $files = @(Get-DatabaseFile)
+        foreach ($line in @($files | ForEach-Object { Get-FileGrowthAdvice -Name $_.Name -Type $_.Type -SizeMB $_.SizeMB -GrowthMB $_.GrowthMB -GrowthPercent $_.GrowthPercent -Database $Database } | Where-Object { $_ })) { Write-Step $line }
+        # A log file left very large by a first load, and almost empty since: said, with the commands, never done.
+        $logs = @($files | Where-Object { $_.Type -eq 'LOG' })
+        if (@($logs | Where-Object { $_.SizeMB -gt 51200 }).Count -gt 0) {
+            $logUse = Get-LogUse
+            $logTotal = [long] ($logs | Measure-Object -Property SizeMB -Sum).Sum
+            # What is in use is known for the log as a whole: each file is given its share by size.
+            foreach ($f in $logs) {
+                $line = Get-LogShrinkAdvice -Name $f.Name -SizeMB $f.SizeMB -UsedMB $(if ($logUse.UsedMB -lt 0) { -1 } else { $logUse.UsedMB * $f.SizeMB / $logTotal }) -Database $Database -RecoveryModel $logUse.RecoveryModel
+                if ($line) { Write-Step $line }
+            }
+        }
 
         # A statistics refresh on a table of hundreds of millions of rows can take minutes; done in the background,
         # the merge or search that set it off does not wait for it.
@@ -334,7 +514,19 @@ function Invoke-Main {
                 Invoke-InstallSql -Sql 'EXEC audit.usp_PartitionByDay;'
             }
         }
+        elseif ($new -and -not $NoPartitionByDay) {
+            if ($PSCmdlet.ShouldProcess($Database, 'Split the new record table by day')) {
+                # Not worth failing a new install over: unsplit, everything works, and the purge deletes in batches.
+                try {
+                    Write-Step 'A new database: its records are split by day, so the purge empties whole days at once (-NoPartitionByDay leaves it unsplit).'
+                    Invoke-InstallSql -Sql 'EXEC audit.usp_PartitionByDay;'
+                }
+                catch { Write-Step "The records could not be split by day ($($_.Exception.GetBaseException().Message)). The database works unsplit; tools\Convert-AuditSearchToDaily.ps1 can split it later." }
+            }
+        }
         elseif ($byDay -gt 0) { Write-Step 'Records are split by day: the purge empties whole days at once.' }
+        elseif ($new) { Write-Step 'Records are not split by day (-NoPartitionByDay): the purge deletes rows in batches.' }
+        else { Write-Step 'Records are not split by day: the purge deletes rows in batches. tools\Convert-AuditSearchToDaily.ps1 reports what splitting this database would take.' }
 
         # The scheduled load runs the schema scripts at every start and bulk loads: it owns the build.
         if ($ServiceAccount) { Grant-DatabaseAccess -Account $ServiceAccount -Role 'db_owner' }

@@ -122,8 +122,8 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     {
         var page = await Get("/?run=1&Range=7d&Location=contoso-test.crm.dynamics.com");
         Assert.Contains("Everything in Dataverse, last 7 days, in the environment at https://contoso-test.crm.dynamics.com.", page);
-        Assert.Contains("unqcontosotest", page);
-        Assert.DoesNotContain("in unqcontoso<", page);
+        Assert.Contains("record in contoso-test.crm.dynamics.com<", page);   // a result says the environment by its address
+        Assert.DoesNotContain("record in unqcontoso", page);
         Assert.Contains("Environment: https://contoso-test.crm.dynamics.com", page);           // the chip that removes it
         Assert.Contains("Location=https%3A%2F%2Fcontoso-test.crm.dynamics.com", page);      // paging and export keep it
         Assert.Contains("<b>Environment address</b> https://contoso-test.crm.dynamics.com", await Get("/Admin/Log?Action=Search"));
@@ -156,7 +156,8 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     public async Task The_form_uses_Purviews_own_names()
     {
         var page = await Get("/");
-        foreach (var name in new[] { "Date and time range Start <", "Date and time range End <", "Workloads", "Activities - friendly names", "Users <", "Activities - operation names <", "ObjectId (File, folder, or site) <" })
+        Assert.Contains("id=\"workloads-name\">Workloads</span>", page);   // a group of boxes to tick, named as Purview names its list
+        foreach (var name in new[] { "Date and time range Start <", "Date and time range End <", "Activities - friendly names", "Users <", "Activities - operation names <", "ObjectId (File, folder, or site) <" })
             Assert.Contains("<label>" + name, page);
         foreach (var before in new[] { "<label>Person", "<label>Service", "<label>Kind of activity", "<label>From", "<label>To " })
             Assert.DoesNotContain(before, page);
@@ -191,8 +192,12 @@ public class SearchFormTests(PreviewFactory factory) : IClassFixture<PreviewFact
     }
 
     [Fact]
-    public async Task Two_users_at_once_get_a_reason_not_an_empty_result() =>
-        Assert.Contains("Give one user at a time", await Get("/?run=1&Range=7d&User=ann@contoso.com,drew@contoso.com"));
+    public async Task Two_users_at_once_find_the_records_of_either()
+    {
+        var page = await Get("/?run=1&Range=7d&User=avery@contoso.com,drew@contoso.com");
+        Assert.DoesNotContain("Give one user at a time", page);
+        Assert.Equal(Found(await Get("/?run=1&Range=7d&User=avery@contoso.com")) + Found(await Get("/?run=1&Range=7d&User=drew@contoso.com")), Found(page));
+    }
 
     [Fact]
     public void An_ObjectId_matches_any_part_so_a_star_at_its_ends_is_dropped() =>

@@ -21,6 +21,56 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     [BindProperty(SupportsGet = true, Name = "wait")] public bool Wait { get; set; }
     /// <summary>Set when the search was not run because it would read this many records; the page offers the background.</summary>
     public long? HeavyRecords { get; private set; }
+    /// <summary>The search has a keyword, so it was not run here: the page says why and offers the background.</summary>
+    public bool KeywordNotRun { get; private set; }
+    /// <summary>The form's dates were filled in by the site in this request, not given: sent back untouched, they are filled in again.</summary>
+    public bool DatesFilledIn { get; private set; }
+    /// <summary>Said when dates the form had filled in, left untouched, were moved to now.</summary>
+    public string? DatesNote { get; private set; }
+    /// <summary>The longest time range a keyword search may have, in days.</summary>
+    public int KeywordMaxDays => search.KeywordMaxDays;
+    /// <summary>The record types held, by workload: what "Record types" offers.</summary>
+    public List<RecordTypeHeld> TypesHeld { get; private set; } = [];
+
+    /// <summary>
+    /// The record types the form lists, each with the numbers of the workloads that hold it (the style sheet shows
+    /// those of the workloads ticked) and its records. A type asked for that no workload holds is listed too, so
+    /// the form shows what is searched.
+    /// </summary>
+    public List<(string RecordType, string Workloads, long Records, bool Chosen)> TypeChoices()
+    {
+        var list = TypesHeld.GroupBy(t => t.RecordType, StringComparer.OrdinalIgnoreCase)
+            .Select(g => (RecordType: g.Key,
+                          Workloads: g.Select(t => Sources.FindIndex(s => s.SourceKey == t.SourceKey) + 1).Distinct().Order().ToList() is var ns && ns.All(n => n is > 0 and <= StyledWorkloads)
+                                         ? string.Join(' ', ns) : "",   // a workload the style sheet has no rule for: its types are always listed
+                          Records: g.Sum(t => t.Records),
+                          Chosen: Q.RecordTypes.Contains(g.Key, StringComparer.OrdinalIgnoreCase)))
+            .OrderBy(t => t.RecordType, StringComparer.OrdinalIgnoreCase).ToList();
+        foreach (var asked in Q.RecordTypes.Where(a => !list.Any(t => string.Equals(t.RecordType, a, StringComparison.OrdinalIgnoreCase))))
+            list.Add((asked, "", 0, true));
+        return list;
+    }
+
+    /// <summary>The style sheet ties this many workloads to their groups of activities and their record types.</summary>
+    public const int StyledWorkloads = 30;
+
+    /// <summary>
+    /// The address of an environment, for the place a result names by its internal name: learned from the records on
+    /// this page, which hold both. Null for a place none of them names an address for.
+    /// </summary>
+    public string? AddressOf(string? location)
+    {
+        if (location is null || Result is null) return null;
+        _addresses ??= Result.Rows.Where(r => r.Location is not null)
+            .Select(r => (r.Location, Address: Plain.EnvironmentAddress(r.AuditData))).Where(x => x.Address is not null)
+            .GroupBy(x => x.Location!, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First().Address!, StringComparer.OrdinalIgnoreCase);
+        return _addresses.GetValueOrDefault(location);
+    }
+    Dictionary<string, string>? _addresses;
+
+    /// <summary>An activity's friendly name in whichever of the chosen workloads names it.</summary>
+    public string ActivityName(string operation) =>
+        Q.AllSources().Select(s => Cat.Find(s, operation)).FirstOrDefault(i => i is not null)?.Name ?? Cat.NameOf(Q.Source, operation);
 
     /// <summary>
     /// A search that has to read every record of its time range: text anywhere in the address or a refine row, with
@@ -30,7 +80,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     {
         static bool Has(string? s) => !string.IsNullOrWhiteSpace(s);
         var scans = Has(q.ObjectContains) || Has(q.Environment) || (Has(q.Field) && Has(q.FieldValue)) || q.F.Any(f => Has(f.Field) && Has(f.Value));
-        return scans && !Has(q.User) && !Has(q.Item) && !Has(q.Location) && !Has(q.ClientIp) && !Has(q.RecordId);
+        return scans && !Has(q.User) && !Has(q.UserIs) && !Has(q.Item) && !Has(q.Location) && !Has(q.ClientIp) && !Has(q.RecordId);
     }
 
     public Catalog Cat { get; private set; } = Catalog.Empty;
@@ -45,15 +95,20 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     /// What the search could not look at: for each service searched, the part of the time range it holds no record
     /// for. A load that is behind holds nothing recent, and "0 records" would then read as "nothing happened".
     /// </summary>
-    public List<string> CoverageNotes() => Asked is { } a ? CoverageNotes(Held, Q.Source, a.FromUtc, a.ToUtc, SourceName, Zone) : [];
+    public List<string> CoverageNotes() => Asked is { } a ? CoverageNotes(Held, Q.AllSources(), a.FromUtc, a.ToUtc, SourceName, Zone) : [];
 
     public static List<string> CoverageNotes(List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> held, string? source,
+        DateTime fromUtc, DateTime toUtc, Func<string, string> name, ReportingZone zone) =>
+        CoverageNotes(held, source is null ? [] : [source], fromUtc, toUtc, name, zone);
+
+    /// <param name="sources">The workloads searched; none is every workload.</param>
+    public static List<string> CoverageNotes(List<(string SourceKey, DateTime OldestUtc, DateTime NewestUtc)> held, IReadOnlyCollection<string> sources,
         DateTime fromUtc, DateTime toUtc, Func<string, string> name, ReportingZone zone)
     {
         var notes = new List<string>();
         var slack = TimeSpan.FromHours(1);
         string T(DateTime utc) => zone.ToLocal(utc).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-        foreach (var h in held.Where(h => source is null || h.SourceKey == source))
+        foreach (var h in held.Where(h => sources.Count == 0 || sources.Contains(h.SourceKey)))
         {
             var early = fromUtc < h.OldestUtc - slack;
             var late = toUtc > h.NewestUtc + slack;
@@ -65,7 +120,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
                 notes.Add($"{who}: only {T(early ? h.OldestUtc : fromUtc)} to {T(late ? h.NewestUtc : toUtc)} of this time range is held. "
                           + (late ? $"Nothing after {T(h.NewestUtc)} is loaded yet." : $"Nothing before {T(h.OldestUtc)} is held."));
         }
-        if (source is not null && held.Count > 0 && held.All(h => h.SourceKey != source))
+        foreach (var source in sources.Where(s => held.Count > 0 && held.All(h => h.SourceKey != s)))
             notes.Add($"{name(source)}: no record is held yet.");
         return notes;
     }
@@ -153,22 +208,24 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     {
         var parts = new List<string>();
         string what;
-        if (Q.AllOperations() is { Count: > 0 } ops) what = Join(ops.Select(o => "“" + Cat.NameOf(Q.Source, o) + "”"), "or");
+        if (Q.AllOperations() is { Count: > 0 } ops) what = Join(ops.Select(o => "“" + ActivityName(o) + "”"), "or");
         else if (Q.Category == Catalog.OtherCategoryCode) what = "Activity not named in the catalog";
         else if (Q.Category is not null) what = $"Any activity in the group “{Q.Category}”";
         else what = "Everything";
         if (Q.OperationStart() is { } start) what += $" (operation name {start})";
-        var head = what + (Q.Source is null ? " in all workloads" : $" in {SourceName(Q.Source)}");
+        var head = what + (Q.AllSources() is { Count: > 0 } sources ? " in " + Join(sources.Select(SourceName), "or") : " in all workloads");
         var range = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
         head += range.Code is not null ? $", {Plain.LowerFirst(range.Text)}" : $", {Zone.Name} {Q.From:yyyy-MM-dd HH:mm} to {Q.To:yyyy-MM-dd HH:mm}";
         parts.Add(head);
-        if (Q.User is not null) parts.Add($"by {Q.User}");
+        if (Q.RecordTypes.Count > 0) parts.Add($"of record type {Join(Q.RecordTypes, "or")}");
+        if (Q.Users() is { Count: > 0 } users) parts.Add($"by {Join(users, "or")}");
         if (Q.Item is not null) parts.Add($"on {Q.Item}");
         if (Q.Location is not null) parts.Add($"in {PlaceSaid(Q.Location)}");
         if (Q.Environment is not null) parts.Add($"in the environment at {Q.Environment}");
         if (Q.ClientIp is not null) parts.Add($"from {Q.ClientIp}");
         if (Q.ObjectContains is not null) parts.Add($"with “{Q.ObjectContains}” in its ObjectId");
         if (Q.RecordId is not null) parts.Add($"record {Q.RecordId}");
+        if (Q.Keyword is not null) parts.Add($"with “{Q.Keyword}” anywhere in the record");
         if (Q.F.Count > 0) parts.Add("where " + Join(Q.F.Select(Describe), "and"));
         return string.Join(", ", parts) + ".";
     }
@@ -194,11 +251,21 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     {
         var chips = new List<(string, Dictionary<string, string>)>();
         void Add(string text, Action<SearchCriteria> remove) => chips.Add((text, RouteOf(Q.With(remove))));
-        if (Q.Source is not null) Add(SourceName(Q.Source), c => { c.Source = null; c.Kind = null; c.F = []; c.Environment = null; });
+        if (Q.Source is not null) Add(SourceName(Q.Source), c => { c.Source = null; c.Sources = []; c.Kind = null; c.F = []; c.Environment = null; });
+        else
+            foreach (var s in Q.Sources)
+                Add(SourceName(s), c =>
+                {
+                    c.Sources.Remove(s);
+                    /* The group of activities goes with its workload: left behind, it would choose that workload again. */
+                    if (c.Kind is not null && c.Kind.StartsWith(s + "|", StringComparison.Ordinal)) { c.Kind = null; c.Ops = []; }
+                });
         if (Q.Category is not null) Add(Q.Category == Catalog.OtherCategoryCode ? "Not named in the catalog" : Q.Category, c => { c.Kind = null; c.Ops = []; });
-        foreach (var o in Q.Ops) Add(Cat.NameOf(Q.Source, o), c => c.Ops.Remove(o));
+        foreach (var o in Q.Ops) Add(ActivityName(o), c => c.Ops.Remove(o));
         if (Q.Operation is not null) Add($"Operation names: {Q.Operation}", c => c.Operation = null);
-        if (Q.User is not null) Add($"User: {Q.User}", c => c.User = null);
+        foreach (var t in Q.RecordTypes) Add($"Record type: {t}", c => c.RecordTypes.Remove(t));
+        foreach (var u in Q.Users()) Add($"User: {u}", c => c.RemoveUser(u));
+        if (Q.Keyword is not null) Add($"Keyword: {Q.Keyword}", c => c.Keyword = null);
         if (Q.Item is not null) Add($"Item: {Q.Item}", c => c.Item = null);
         if (Q.Location is not null) Add($"Place: {PlaceSaid(Q.Location)}", c => c.Location = null);
         if (Q.Environment is not null) Add($"Environment: {Q.Environment}", c => c.Environment = null);
@@ -221,16 +288,20 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         RetentionDays = await admin.RetentionDaysAsync();
         Saved = await admin.SavedSearchesAsync(Viewer.Sid);
         Held = await admin.HeldAsync();
+        TypesHeld = await search.RecordTypesAsync();
         if (P < 1) P = 1;
+        /* Each workload ticked arrives as a value of its own (Source=SharePoint&Source=PowerBI), of which the
+           binder keeps the first: all of them are read here. A link gives them in one value, separated by commas. */
+        if (Request.Query["Source"] is { Count: > 1 } ticked) Q.Source = string.Join(',', ticked.ToArray());
         Q = Q.Normalized();
         /* A kind belongs to one source: a refine row needs a source, so the kind's source is taken. */
-        if (Q.Source is null && Q.Category is not null && Q.Category != Catalog.OtherCategoryCode)
+        if (Q.Sources.Count == 0 && Q.Category is not null && Q.Category != Catalog.OtherCategoryCode)
         {
             var owners = Cat.SourcesOf(Q.Category);
-            if (owners.Count == 1) Q.Source = owners[0];
+            if (owners.Count == 1) { Q.Source = owners[0]; Q.Sources = [owners[0]]; }
         }
         /* Only one service's records name their environment's address: asked for, it is that service that is meant. */
-        if (Q.Source is null && Q.Environment is not null && AddressSources() is [var only]) Q.Source = only;
+        if (Q.Sources.Count == 0 && Q.Environment is not null && AddressSources() is [var only]) { Q.Source = only; Q.Sources = [only]; }
         /* A date a person could not have meant (year 1, year 9999) is refused, not computed with: AddHours on it throws. */
         if (!Plausible(Q.From) || !Plausible(Q.To)) { _badDates = true; Q.From = Q.To = null; }
         var quick = SearchCriteria.Ranges.FirstOrDefault(r => r.Code == Q.Range);
@@ -239,6 +310,7 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             /* The form opens on "Custom", with the last 24 hours filled in to be changed or kept. */
             Q.Range = "custom";
             quick = SearchCriteria.Ranges.First(r => r.Code == "24h");
+            DatesFilledIn = !_badDates;
         }
         if (quick.Code is not null)
         {
@@ -258,6 +330,10 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             Q.To ??= SearchCriteria.StepUp(Zone.ToLocal(DateTime.UtcNow));
             Q.From ??= Q.To.Value.AddHours(-24);
         }
+        /* Dates the form filled in when it was opened, sent back as they were, have been filled in again from now
+           (SearchCriteria.Normalized): said, never done silently. Nothing is said when they come to the same. */
+        if (DatesFilledIn && Q.DatesWere is { } were && (were.From != Q.From || were.To != Q.To))
+            DatesNote = $"The Start and End were still the ones filled in when the form was opened ({were.From:yyyy-MM-dd HH:mm} to {were.To:yyyy-MM-dd HH:mm}), so they were moved to the 24 hours up to now. To search fixed dates, change a date or a time: dates you set are never moved.";
     }
 
     /// <summary>The services whose records name the address of their environment.</summary>
@@ -275,9 +351,27 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             Error = "Those activities cannot be searched together: choose their group instead."; return null;
         }
         if (Q.MixesOperationStart()) { Error = "An operation name ending in * is searched on its own: give it alone, or give whole names separated by commas."; return null; }
-        /* Purview's Users box takes several people; this one takes one, and two in it would match nobody without a word. */
-        if (Q.User?.Split(',', ';') is { Length: > 1 } people && people.Count(p => p.Contains('@')) > 1) { Error = "Give one user at a time. For several, search for one, then change the user."; return null; }
-        if (Q.Source is not null && Sources.All(s => s.SourceKey != Q.Source)) { Error = "That workload is not one of the workloads collected."; return null; }
+        /* Several users are whole names, any of which matches: the user index is looked up once for each. A start of
+           a name (ann*) reads a range of that index, and is taken alone, as an operation name ending in * is. */
+        if (Q.MixesUserStart()) { Error = "A user name ending in * is searched on its own: give it alone, or give whole user names separated by commas."; return null; }
+        if (Q.Users().Count > SearchCriteria.MaxUsers) { Error = $"Search for at most {SearchCriteria.MaxUsers} users at once."; return null; }
+        var chosen = Q.AllSources();
+        if (chosen.Count > SearchCriteria.MaxSources || chosen.Any(c => Sources.All(s => s.SourceKey != c))) { Error = chosen.Count == 1 ? "That workload is not one of the workloads collected." : "One of those workloads is not one of the workloads collected."; return null; }
+        if (Q.RecordTypes.Count > SearchCriteria.MaxRecordTypes || string.Join(',', Q.RecordTypes).Length > 4000) { Error = $"Search for at most {SearchCriteria.MaxRecordTypes} record types at once."; return null; }
+        if (Q.Keyword is not null)
+        {
+            if (Q.Keyword.Length < SearchCriteria.MinKeyword) { Error = $"Give a keyword of at least {SearchCriteria.MinKeyword} characters: a shorter one is in nearly every record."; return null; }
+            /* It reads the whole of every record of the time range: the range is bounded here, and by the procedure. */
+            var (kf, kt) = _quickUtc ?? (Zone.ToUtc(Q.From!.Value), Zone.ToUtc(Q.To!.Value));
+            if (kt > DateTime.UtcNow) kt = DateTime.UtcNow;
+            /* A quick range is held to what it says ("Last 30 days"), not to the few minutes its ends are rounded by. */
+            var quick = _quickUtc is null ? null : SearchCriteria.Ranges.Where(r => r.Code == Q.Range).Select(r => (TimeSpan?)r.Span).FirstOrDefault();
+            if ((quick ?? kt - kf) > TimeSpan.FromDays(KeywordMaxDays))
+            {
+                Error = $"A keyword search reads the whole of every record in its time range, so the time range may be at most {KeywordMaxDays} days. Shorten the time range, or clear Keyword Search.";
+                return null;
+            }
+        }
         if (Q.AllOperations().Count > SearchCriteria.MaxOperations) { Error = $"Search for at most {SearchCriteria.MaxOperations} activities at once, or choose their group instead."; return null; }
         if (Q.F.Count > SearchCriteria.MaxFilters) { Error = $"Use at most {SearchCriteria.MaxFilters} refine rows."; return null; }
         if (Q.Environment is not null)
@@ -293,7 +387,8 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         }
         if (Q.F.Count > 0 && Q.Source is null)
         {
-            Error = "To refine by a value of the record, choose a workload or a group of activities first: each workload names its values its own way.";
+            Error = chosen.Count > 1 ? "To refine by a value of the record, tick one workload only: each workload names its values its own way."
+                : "To refine by a value of the record, choose a workload or a group of activities first: each workload names its values its own way.";
             return null;
         }
         foreach (var f in Q.F)
@@ -340,10 +435,15 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         if (!Run) return Page();
         if (Check() is not { } range) return Page();
         Asked = range;
+        /* A keyword is never looked for while the page waits, whatever the link says: the page says why and offers
+           the background export, which is the only way it runs. */
+        if (Q.Keyword is not null) { KeywordNotRun = true; return Page(); }
         var limit = options.Value.BackgroundSearchRecords;
         if (!Wait && limit > 0 && ReadsEveryRecord(Q))
         {
-            var held = await admin.RecordsInRangeAsync(range.FromUtc, range.ToUtc, Q.Source);
+            long held = 0;
+            if (Q.Sources.Count > 1) foreach (var s in Q.Sources) held += await admin.RecordsInRangeAsync(range.FromUtc, range.ToUtc, s);
+            else held = await admin.RecordsInRangeAsync(range.FromUtc, range.ToUtc, Q.Source);
             if (held >= limit) { HeavyRecords = held; return Page(); }
         }
         var result = await TrySearchAsync(range, P, SearchService.PageSize, raw: true, facets: true);
@@ -359,6 +459,14 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
         await PrepareAsync();
         if (Check() is not { } range) return Page();
         var max = Raw ? MaxExportRaw : MaxExport;
+        if (Q.Keyword is not null)
+            return await QueueAsync(range, Raw, "A keyword search reads the whole of every record, so it is not run while a page waits.");
+        /* A file of this many rows or more belongs in the background (BackgroundExportRows; 0: any size is written
+           here). The results page offers that for such a result, but a link kept from before, or a result that has
+           grown, still arrives here: it is queued when its rows reach the number, and when it runs into the page's
+           time limit, in place of holding the request or failing. */
+        var tooMany = options.Value.BackgroundExportRows;
+        long rows = 0;
 
         /* The rows go from SQL Server into a temporary file as they arrive, so a million rows never sit in memory.
            Nothing is sent until the file is whole and the export is logged with the rows it holds: a failure on the
@@ -370,12 +478,27 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             ExportResult? result;
             await using (var w = new StreamWriter(file, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), 1 << 16, leaveOpen: true))
             {
-                result = await CsvExport.WriteAsync(w, Cat, Zone, Raw, max, write => TryExportAsync(range, max, Raw, write));
+                result = await CsvExport.WriteAsync(w, Cat, Zone, Raw, max, write => TryExportAsync(range, max, Raw, async row =>
+                {
+                    if (tooMany > 0 && ++rows >= tooMany) throw new ExportTooLargeException();
+                    await write(row);
+                }));
             }
-            if (result is null) { await file.DisposeAsync(); return Page(); }
+            if (result is null)
+            {
+                await file.DisposeAsync();
+                if (!TimedOut) return Page();
+                Error = null;
+                return await QueueAsync(range, Raw, "The export took longer than a page waits and was stopped.");
+            }
             await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=Export", Q.Describe(result.FromUtc, result.ToUtc) + (Raw ? " +raw" : ""), result.Written);
             file.Position = 0;
             return File(file, "text/csv", $"audit-search-{DateTime.UtcNow:yyyyMMdd-HHmmss}Z.csv");   // disposed, so deleted, once sent
+        }
+        catch (ExportTooLargeException)
+        {
+            await file.DisposeAsync();
+            return await QueueAsync(range, Raw, $"This export holds {tooMany:N0} rows or more, too many to write while a page waits.");
         }
         catch
         {
@@ -383,6 +506,9 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
             throw;
         }
     }
+
+    /// <summary>The direct export reached the number of rows that belongs in the background: it is stopped and queued.</summary>
+    sealed class ExportTooLargeException : Exception;
 
     /// <summary>The file holds as many rows as it may, and the count, taken to one past that, found more.</summary>
     public static bool StoppedAtLimit(ExportResult result, int max) => CsvExport.StoppedAtLimit(result, max);
@@ -396,17 +522,29 @@ public sealed class IndexModel(SearchService search, AdminData admin, CatalogSer
     {
         await PrepareAsync();
         if (Check() is not { } range) return Page();
-        var max = Raw ? MaxExportRaw : MaxExport;
+        return await QueueAsync(range, Raw, because: null);
+    }
+
+    /// <summary>
+    /// Queues this search as a background export and goes to My exports, which says so.
+    /// </summary>
+    /// <param name="because">Why the site sent it to the background itself, said first; null when the person asked for the background.</param>
+    async Task<IActionResult> QueueAsync((DateTime FromUtc, DateTime ToUtc) range, bool raw, string? because)
+    {
+        var max = raw ? MaxExportRaw : MaxExport;
+        var say = because is null ? "" : because + " ";
         var waiting = await jobs.OpenCountAsync(Viewer.Sid);
         if (waiting >= ExportJobs.MaxOpenPerPerson)
         {
-            Message = $"You have {waiting} exports waiting or running: wait for one to finish, or cancel one on My exports.";
+            Message = because is null ? $"You have {waiting} exports waiting or running: wait for one to finish, or cancel one on My exports."
+                : $"{say}It was not queued: you have {waiting} exports waiting or running. Wait for one to finish, or cancel one here, then ask for the export again.";
             return RedirectToPage("/Exports");
         }
-        var detail = Q.Describe(range.FromUtc, range.ToUtc) + (Raw ? " +raw" : "") + " (background)";
-        await Log.WriteAsync(Viewer, AccessLog.Export, "/?handler=QueueExport", "queued: " + detail);
-        var id = await jobs.QueueAsync(Viewer, Q, Summary(), range.FromUtc, range.ToUtc, Raw, max);
-        Message = $"Export {id} is queued. It runs in the background; this page shows when it is ready to download.";
+        var detail = Q.Describe(range.FromUtc, range.ToUtc) + (raw ? " +raw" : "") + " (background)" + (because is null ? "" : " (sent to the background by the site)");
+        await Log.WriteAsync(Viewer, AccessLog.Export, because is null ? "/?handler=QueueExport" : "/?handler=Export", "queued: " + detail);
+        var id = await jobs.QueueAsync(Viewer, Q, Summary(), range.FromUtc, range.ToUtc, raw, max);
+        Message = because is null ? $"Export {id} is queued. It runs in the background; this page shows when it is ready to download."
+            : $"{say}It was queued as export {id} and runs in the background; this page shows when it is ready to download.";
         return RedirectToPage("/Exports");
     }
 

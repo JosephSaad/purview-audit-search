@@ -40,6 +40,13 @@ public sealed class AppOptions
     /// </summary>
     public long BackgroundExportRows { get; set; } = 100_000;
 
+    /// <summary>
+    /// The longest time range a keyword search may have, in days (1 to 180). A keyword is looked for in the whole of
+    /// every record of the time range that the other filters leave, which no index helps, so it runs only as a
+    /// background export and only over a time range this long or shorter.
+    /// </summary>
+    public int KeywordSearchMaxDays { get; set; } = 31;
+
     /// <summary>How long one background export may run (My exports). The page's own limit does not apply to it.</summary>
     public int BackgroundExportTimeoutSeconds { get; set; } = 3600;
 

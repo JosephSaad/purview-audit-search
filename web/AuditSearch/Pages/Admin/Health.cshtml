@@ -5,7 +5,8 @@
     string T(DateTime? d) => d is { } v ? Model.Zone.Show(v) : "never";
 }
 <h1>Health</h1>
-<p class="lede">What is loaded, how far, and what the last runs did. Times are @Model.Zone.Name. Records are kept @Model.RetentionDays days.</p>
+<p class="lede">What is loaded, how far, and what the last runs did. Times are @Model.Zone.Name. @Model.Kept</p>
+<partial name="_Messages" />
 
 @if (Model.Waiting.Count > 0)
 {
@@ -17,18 +18,76 @@
 }
 @if (Model.Pending is { } p)
 {
-    <p class="notice">Load @p.LoadId (@p.SourceKey) is in progress or waiting to resume: @T(p.RangeStartUtc) to @T(p.RangeEndUtc), started @T(p.StartedUtc)@(p.DownloadedUtc is null ? "" : ", downloaded, waiting to merge"). The next run finishes it before any other source loads.</p>
-    @if (p.DownloadedUtc is not null && p.MergeStartedUtc is { } ms && p.MergeStep is { } step)
-    {
-        <p>Merging into the record table since @T(ms): <strong>@step</strong>@(p.MergeStepUtc is { } su ? $" (reached {T(su)})" : ""). Each step gives its counts when it ends; one over millions of records takes minutes. Reload the page to update it.</p>
-    }
-    @if (Model.Progress is { Windows: > 0 } g)
-    {
-        <p>Progress: <strong>@g.Covered.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)</strong> of the range loaded.
-            @(g.Searching > 0 ? $"Purview is running {g.Searching} search(es)" + (g.OldestSearchUtc is { } o ? $", the longest since {T(o)}" : "") + ". " : "")
-            @g.Done of @g.Windows search(es) finished, finding about @Plain.Count(g.RecordsFound) record(s); @Plain.Count(g.RowsWritten) written so far.
-            @(g.LastChangeUtc is { } c ? $"Last change {T(c)}." : "") Reload the page to update it.</p>
-    }
+    var g = Model.Progress is { Windows: > 0 } ? Model.Progress : null;
+    var moving = g?.LastChangeUtc is { } changed && changed > Model.Now.AddMinutes(-15);
+    var left = g?.DownloadLeft(Model.Now);
+    <section class="panel" aria-labelledby="loadnow">
+        <h2 id="loadnow">Load in progress</h2>
+        <p>Load @p.LoadId (@p.SourceKey) is in progress or waiting to resume: @T(p.RangeStartUtc) to @T(p.RangeEndUtc), started @T(p.StartedUtc)@(p.DownloadedUtc is null ? "" : ", downloaded, waiting to merge"). The next run finishes it before any other source loads.</p>
+        <dl class="fields">
+            <dt>Now</dt>
+            <dd>
+                @if (p.DownloadedUtc is not null && p.MergeStartedUtc is { } ms && p.MergeStep is { } step)
+                {
+                    <text>Merging into the record table since @T(ms): <strong>@step</strong>@(p.MergeStepUtc is { } su ? $" (reached {T(su)})" : ""). Each step gives its counts when it ends; one over millions of records takes minutes.</text>
+                }
+                else if (p.DownloadedUtc is not null)
+                {
+                    <text>Downloaded @T(p.DownloadedUtc); the merge has not started.</text>
+                }
+                else if (g is null)
+                {
+                    <text>@(Model.Waiting.Any(w => w.Contains("progress")) ? "Not shown this time." : "Planning its searches: none is sent yet.")</text>
+                }
+                else if (moving)
+                {
+                    <text>Downloading: the last change was @T(g.LastChangeUtc).</text>
+                }
+                else
+                {
+                    <text>Nothing has changed since @T(g.LastChangeUtc): the load is stopped, or waiting for Purview to finish a search. A stopped load is carried on by the next run.</text>
+                }
+            </dd>
+            @if (g is not null)
+            {
+                <dt>Records written</dt>
+                <dd><strong>@Plain.Count(g.RowsWritten)</strong> of about @Plain.Count(g.RecordsFound) found so far@(g.AllCounted ? "" : "; more will be found, as not every search has reported its count"). Microsoft's own count for the searches that have reported is @Plain.Count(g.Reported).</dd>
+                <dt>Searches</dt>
+                <dd>@g.Loaded of @g.Windows written@(g.Searching > 0 ? $"; Purview is running {g.Searching}" + (g.OldestSearchUtc is { } o ? $", the longest since {T(o)}" : "") : "")@(g.Waiting > 0 ? $"; {g.Waiting} not sent yet" : "")@(g.Failed > 0 ? $"; {g.Failed} failed and will be tried again" : ""). This load has sent @g.Submissions search(es), counting any sent again.</dd>
+                <dt>Time range</dt>
+                <dd><strong>@g.Covered.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)</strong> of the hours it covers are written.</dd>
+                <dt>Merged while downloading</dt>
+                <dd>@(g.Merged == 0 ? "None yet: the merge takes the searches in rounds as they are written, or all at the end." : $"{g.Merged} of {g.Windows} search(es), {Plain.Count(g.RowsMerged)} record(s), are already in the record table.")</dd>
+            }
+            <dt>Audit searches used</dt>
+            <dd>@Model.Searches of the @Model.Budget allowed in 24 hours, all sources together.</dd>
+            <dt>Time left</dt>
+            <dd>
+                @if (p.DownloadedUtc is not null || g is { Downloaded: true })
+                {
+                    <text>The download is done. How long the merge takes is not known in advance: its step is shown above as it moves.</text>
+                }
+                else if (left is { } t)
+                {
+                    <text>@Plain.UpperFirst(AuditSearch.Pages.Admin.HealthModel.About(t)) of downloading, at the pace of the last hour. The merge after it is not counted.</text>
+                }
+                else
+                {
+                    <text>Not known@(g is { AllCounted: false } ? ": not every search has reported how many records it found" : g is { RecentRows: 0 } ? ": nothing was written in the last hour to measure a pace from" : "").</text>
+                }
+                @if (Model.Run is { } run && Model.MaxRunHours > 0)
+                {
+                    var until = run.StartedUtc.AddHours(Model.MaxRunHours);
+                    <text> Run @run.RunId started @T(run.StartedUtc) and may load for @Model.MaxRunHours.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) hours (until @T(until)); what is not loaded by then is left to the next run.</text>
+                }
+                else if (Model.Run is null)
+                {
+                    <text> No pipeline run is recorded as under way: a load started by hand shows no run here.</text>
+                }
+            </dd>
+        </dl>
+        <p class="hint">This panel does not update by itself: reload the page to see the latest. It reads only what the load has written to the database; it does not ask Microsoft.</p>
+    </section>
 }
 <p>Audit searches submitted in the last 24 hours: <strong>@Model.Searches</strong> of the @Model.Budget this site allows itself. Microsoft allows about 200 for the whole tenant, shared with every other tool that searches the audit log.</p>
 
@@ -160,22 +219,98 @@ else
     }
 }
 
-<h2>Retention purges</h2>
+<h2 id="purges">Retention purges</h2>
+@if (Model.PurgeBoard.Current is { } now)
+{
+    <section class="panel" aria-label="The purge that is running">
+        <p><strong>A purge is running</strong>, started @T(now.StartedUtc): @PurgeBoard.Step(now.Phase).@(Model.PurgeBoard.StopRequested ? " It has been asked to stop, and does so after the batch in hand." : "")</p>
+        <dl class="fields">
+            <dt>Records deleted</dt><dd>@((now.RecordsDeleted ?? 0).ToString("N0"))</dd>
+            <dt>Field table in hand</dt><dd>@(now.FieldTable is { Length: > 0 } ft ? ft : now.Phase == "Fields" ? "between tables" : "none yet: the field tables come after the records")</dd>
+            <dt>Field tables done</dt><dd>@(now.FieldTablesTotal is { } total ? $"{now.FieldTablesDone ?? 0} of {total}" : "not counted yet")</dd>
+            <dt>Field rows deleted</dt><dd>@((now.FieldRowsDeleted ?? 0).ToString("N0"))</dd>
+            <dt>Last batch</dt><dd>@(now.LastProgressUtc is { } last ? T(last) : "none yet")</dd>
+        </dl>
+        @if (Model.PurgeBoard.StopRequested)
+        {
+            <form method="post" asp-page-handler="StopPurge" class="inline">
+                <input type="hidden" name="withdraw" value="true" />
+                <span><strong>Stop requested.</strong> The purge stops after the batch in hand.</span>
+                <button type="submit" class="quiet">Take the request back</button>
+            </form>
+        }
+        else
+        {
+            <form method="post" asp-page-handler="StopPurge" class="inline">
+                <input type="hidden" name="withdraw" value="false" />
+                <button type="submit">Stop after this batch</button>
+                <span class="hint">Nobody has to close a window. What is deleted stays deleted; the next purge does the rest.</span>
+            </form>
+        }
+        <p class="hint">This does not update by itself: reload the page to see the latest.</p>
+    </section>
+}
+else if (Model.PurgeBoard.Converting)
+{
+    <p class="notice" role="status">A field table is being converted. No purge runs until that ends, and there is nothing to stop here: records past retention are hidden from search meanwhile, and the next purge deletes them.</p>
+}
+else if (Model.PurgeBoard.Running)
+{
+    <p class="notice">A purge is running; it has no row among the last ten below yet. Reload the page in a moment.</p>
+}
 @if (Model.Purges.Count == 0)
 {
-    <p class="empty">No purge yet. The pipeline purges after every load.</p>
+    <p class="empty">@(Model.Waiting.Any(w => w.Contains("purges")) ? "Not shown this time." : "No purge yet. The pipeline purges after every load.")</p>
 }
 else
 {
     <div class="tablewrap">
     <table>
-        <thead><tr><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">Deleted records older than</th><th scope="col" class="num">Days kept</th><th scope="col" class="num">Records deleted</th></tr></thead>
+        <thead><tr><th scope="col">Started</th><th scope="col">Ended</th><th scope="col">How it ended</th><th scope="col">Deleted records older than</th><th scope="col" class="num">Days kept</th><th scope="col" class="num">Records deleted</th><th scope="col" class="num">Field rows deleted</th></tr></thead>
         <tbody>
         @foreach (var x in Model.Purges)
         {
-            <tr><td class="nowrap">@T(x.StartedUtc)</td><td class="nowrap">@(x.EndedUtc is null ? "not finished" : T(x.EndedUtc))</td><td class="nowrap">@T(x.CutoffUtc)</td><td class="num">@x.RetentionDays</td><td class="num">@x.RecordsDeleted?.ToString("N0")@(x.WhatIf ? " (report only)" : "")</td></tr>
+            var state = Model.PurgeBoard.StateOf(x, Model.Now);
+            <tr>
+                <td class="nowrap">@T(x.StartedUtc)</td>
+                <td class="nowrap">@(x.EndedUtc is { } ended ? T(ended) : state == PurgeState.Running ? "running" : state == PurgeState.Counting ? "counting" : state == PurgeState.NotFinishedOld ? "not finished (before this version)" : state == PurgeState.Abandoned ? "not known" : "not finished")</td>
+                <td class="how @(state is PurgeState.Failed or PurgeState.Abandoned or PurgeState.EndedUnmarked ? "bad" : "")">
+                    @switch (state)
+                    {
+                        case PurgeState.Running:
+                            <text><strong>Running</strong>@(Model.PurgeBoard.StopRequested ? ", asked to stop" : ""): see above.</text>
+                            break;
+                        case PurgeState.Completed:
+                            <text>Completed@(x.WhatIf ? " (report only: nothing was deleted)" : "").</text>
+                            @if (x.Detail is { Length: > 0 } own) { <div class="hint">@own</div> }
+                            break;
+                        case PurgeState.Stopped:
+                            <text>Stopped. @(x.Detail ?? "Stopped on request.") It stopped while @PurgeBoard.Step(x.Phase); what it deleted stays deleted, and the next purge does the rest.</text>
+                            break;
+                        case PurgeState.Failed:
+                            <text>Failed while @PurgeBoard.Step(x.Phase). What it deleted stays deleted, and the next purge carries on. The error is not shown here: it is in the run's detail under Pipeline runs for the same time, and in audit.PurgeRun (Detail).</text>
+                            break;
+                        case PurgeState.Abandoned:
+                            <text>Abandoned: its session ended without a word (a window closed, a restart)@(x.Phase is { Length: > 0 } ? $" while {PurgeBoard.Step(x.Phase)}" : ""). @(x.EndedUtc is null ? "When it ended is not known." : "The end shown is the time of its last batch.") What it deleted stays deleted.</text>
+                            break;
+                        case PurgeState.Counting:
+                            <text>Counting what a purge would delete (report only).</text>
+                            break;
+                        case PurgeState.NotFinishedOld:
+                            <text>Not finished (before this version): it kept no record of how it ended.</text>
+                            break;
+                        default:
+                            <text>Neither ended nor running: it stopped without a word@(x.LastProgressUtc is { } lp ? $", its last batch at {T(lp)}" : ""). The next purge marks it Abandoned and carries on.</text>
+                            break;
+                    }
+                </td>
+                <td class="nowrap">@T(x.CutoffUtc)</td><td class="num">@x.RetentionDays</td>
+                <td class="num">@x.RecordsDeleted?.ToString("N0")@(x.WhatIf ? " (report only)" : "")</td>
+                <td class="num">@x.FieldRowsDeleted?.ToString("N0")</td>
+            </tr>
         }
         </tbody>
     </table>
     </div>
+    <p class="hint">A purge deletes the records past retention, then their searchable fields, table by table. "Field rows" are the rows of those field tables. A purge that is stopped, fails or is abandoned loses nothing: the next one carries on from there.</p>
 }

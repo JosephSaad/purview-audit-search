@@ -1,7 +1,7 @@
 # What is retrieved, and how to add to it
 
-The load asks Microsoft Purview for five sets of audit records. Each set is a **source**: one row of
-`audit.Source`, one audit-search filter, and one shredded table (`shred.<SourceKey>`).
+The load asks Microsoft Purview for five sets of audit records as installed, and offers four more, switched off. Each
+set is a **source**: one row of `audit.Source`, one audit-search filter, and one shredded table (`shred.<SourceKey>`).
 
 To see the sources as your database has them, with any changes made since install:
 
@@ -9,7 +9,7 @@ To see the sources as your database has them, with any changes made since instal
 ./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -List
 ```
 
-## The five sources as shipped
+## The five sources switched on as shipped
 
 A source takes **every operation its filter matches**, not a list of operations, except Copilot Studio, which
 is a list. The operations named below are the common ones Microsoft documents, to show what each source holds.
@@ -86,11 +86,61 @@ on: it can be the largest source after SharePoint.
 These are authoring events: agents created, published, shared, changed and deleted. Conversations people have
 with an agent are **not** here; those are `CopilotInteraction` records, which copilot-audit-backfill loads.
 
+The same records can also arrive in a Power Platform load, and are then filed under Power Platform. To file them under
+Copilot Studio in place of that, a database owner sets it once:
+
+```sql
+INSERT INTO audit.PipelineSetting (Name, Value) VALUES (N'SourcesFiledByOperation', N'CopilotStudio');
+EXEC audit.usp_RefileRecordsByOperation;               -- counts the records already held that it would move
+EXEC audit.usp_RefileRecordsByOperation @WhatIf = 0;   -- moves them, 20,000 at a time; refuses while a load is unfinished
+```
+
+From then on a new record filed under Copilot Studio is kept or left out by that source's exclusion rules, personal-site
+choice and retention, not by those of the source it arrived with. A change to the setting during a merge holds from the
+next merge.
+
+`audit.usp_RefileRecordsByOperation` applies none of this to the records it moves. If Copilot Studio keeps fewer days than
+the source they came from, the next purge deletes the older ones.
+
+## The four sources offered, switched off
+
+| Source | Key | Filter | Kept |
+|---|---|---|---|
+| OneDrive | `OneDrive` | service `OneDrive` | records whose own service is exactly that, personal sites included |
+| Microsoft Teams | `Teams` | service `MicrosoftTeams` | the same, for its service |
+| Exchange Online | `Exchange` | service `Exchange` | the same |
+| Microsoft Entra ID | `Entra` | service `AzureActiveDirectory` | the same |
+
+Switch one on in Admin > Sources, or:
+
+```powershell
+./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey Teams -Enable
+```
+
+It starts 7 days back, or nearer where the first load is set shorter. Switch on one at a time and let its first load finish. An installation that had added one of
+these by hand keeps its own: the installer adds none whose key is there, and none where a source asks for that service
+alone. The names of their activities are unconfirmed until a load shows them.
+
+**Rules offered with them, off** (Admin > Sources > Exclusion rules). Measured over 180 days in one small tenant; yours
+will differ. **A record left out is not kept, so decide before you switch the source on.**
+
+| Source | Activity | Share of the source's records | Before you leave it out |
+|---|---|---|---|
+| Exchange | `MailItemsAccessed` | 85% (120,528 of about 142,000) | It says which mail was read in a mailbox that was broken into |
+| Teams | `TeamsSessionStarted` | 24.1% of 7,563 | Keep it if you report on client versions or on who uses Teams |
+| Teams | `MessagesListed` | 23.8% | An app or an administrator listing messages: evidence in an investigation |
+| Teams | `MessageReadReceiptReceived` | 16.6% | |
+| Teams | `ReactedToMessage` | 6.6% | |
+| Teams | `MessageRead` | 1.9% | A message read through the API: evidence in an investigation |
+
+**OneDrive and SharePoint.** Records on a personal site that Microsoft labels `SharePoint` (2.4% of SharePoint records
+in one tenant) are in neither source: SharePoint leaves them out by address, and OneDrive takes only the service
+`OneDrive`. `tools/measure/Measure-ServiceBySite.ps1` counts them on your tenant.
+
 ## What is not retrieved
 
-OneDrive, Exchange, Teams, Entra ID sign-ins and directory changes, Microsoft 365 Copilot interactions, Defender,
-Purview's own DLP and eDiscovery activity, Viva, Forms, Stream, Planner and every other workload. Any of them can
-be added as a source.
+Microsoft 365 Copilot interactions, Defender, Purview's own DLP and eDiscovery activity, Viva, Forms, Stream, Planner
+and every other workload not named above. Any of them can be added as a source.
 
 ## Personal (OneDrive) sites
 
@@ -126,18 +176,10 @@ search, keeps every value you do not give, and can be run again.
 ### Add a workload
 
 ```powershell
-./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey Teams -DisplayName 'Microsoft Teams' -Services MicrosoftTeams
+./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey Forms -DisplayName 'Microsoft Forms' -Services MicrosoftForms -RequiredService MicrosoftForms
 ```
 
-```powershell
-./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey Exchange -DisplayName 'Exchange' -Services Exchange
-```
-
-```powershell
-./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey OneDrive -DisplayName 'OneDrive' -Services OneDrive -RequiredService OneDrive
-```
-
-The service is the workload name Purview writes in the record (`Workload` in the raw JSON): `Exchange`,
+`-RequiredService` keeps only records whose own service is exactly that. The service is the workload name Purview writes in the record (`Workload` in the raw JSON): `Exchange`,
 `MicrosoftTeams`, `OneDrive`, `AzureActiveDirectory`, `MicrosoftForms`, `Yammer`, `SecurityComplianceCenter`
 and so on. Open any record of that workload in the Purview portal to read its exact spelling.
 
@@ -187,6 +229,18 @@ Operations on a source that has a service keep only those operations of that ser
 To leave out accounts or operations without narrowing the search, add an exclusion rule in Admin > Sources
 instead. To bring back SharePoint's system accounts, remove their two rules there.
 
+### Keep one source for fewer days
+
+```powershell
+./tools/Set-AuditSearchSource.ps1 -SqlServer sql01 -SourceKey SharePoint -RetentionDays 14 -DeleteOlderRecords
+```
+
+The database's `RetentionDays` is the outer limit: a source can be kept for fewer days, never more. For 30 days of
+SharePoint and 90 of the rest, set the database to 90 and SharePoint to 30. The tool takes 1 to 30, and more with
+`-OverrideIntakeLimit -OverrideReason '<why>'`; 0 takes the source's own value away. Admin > Sources > Days kept does the
+same. The next purge deletes what is past it, so a value shorter than now has to be confirmed: `-DeleteOlderRecords`
+here, a second button on the page. Without it the tool says about how many records would go and changes nothing.
+
 ### Turn a source off or on
 
 ```powershell
@@ -197,8 +251,10 @@ Admin > Sources does the same.
 
 ## What happens when you add or change a source
 
-- **A new source starts 180 days back**, at the next scheduled run, oldest first, taking turns with the other
-  sources. It draws on the same allowance of audit searches (100 in any 24 hours by default). Add one source at
+- **A source added or switched on, and never loaded, starts 7 days back**, at the next scheduled run, oldest first,
+  taking turns with the other sources (nearer, where the first load or the retention is set shorter). With the tool,
+  `-StartDaysBack 1` to `7` chooses the day. More, up to the days records are kept, needs `-OverrideIntakeLimit
+  -OverrideReason '<why>'`, which is written to the access log (Admin > Log). It draws on the same allowance of audit searches (100 in any 24 hours by default). Add one source at
   a time and let its first load finish: Admin > Health shows "Data ends" reach the present.
 - **Its fields appear by themselves.** The source gets a table `shred.<SourceKey>`, and every value in its
   records' JSON, at any depth, becomes a column as it is first met; each list becomes a table of its own. Admin > Fields lists them; the search form's field filter
@@ -211,4 +267,4 @@ Admin > Sources does the same.
 - **A source with record types takes one service at most**, and a source must have at least one filter. The tool
   refuses anything else and says why.
 - **Size.** Exchange and Entra ID produce many records in most tenants. Read the sizing table in
-  [DEPLOYMENT.md](DEPLOYMENT.md) before adding either.
+  [DEPLOYMENT.md](DEPLOYMENT.md) before switching on either.

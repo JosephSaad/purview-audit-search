@@ -8,7 +8,8 @@
 
       1. Opens a load from where that source's data ends, less a lookback over what Purview may have delivered
          late, up to the start of the current hour. A source never loaded starts at the retention boundary
-         (180 days back unless set), or FirstLoadDays back when that setting is set and is later. A long range
+         (180 days back unless set, or the source's own retention where it has one), or FirstLoadDays back when
+         that setting is set and is later. A long range
          is loaded oldest first as several loads of about -TargetRecordsPerLoad records each, one a source in
          turn, so no merge is unbounded and no source waits behind another. A load a previous run left
          unfinished is resumed first, whichever source it belongs to.
@@ -393,17 +394,102 @@ function Get-AutoSearchSize {
         as about a dozen searches side by side: one search is one stream of pages, and a load of millions of
         records as a single search ran at half the pace. But each search is one of the day's, so a load may spend
         only its share of them: half of what the day allows for the hours the load adds (NewHours of 24), shared among
-        the sources that are on (Sources), and never more than half of what is left of the day's searches now. ExpectedRecords is what the load is expected to
+        the sources that are on, and never more than half of what is left of the day's searches now. The source's
+        part of that is NeedShare (Get-SourceNeedShare: by the records each source brings a day), or with none given
+        an even part among Sources. ExpectedRecords is what the load is expected to
         hold, as Microsoft counts it. Between Min and Max; Max when nothing is known of the source. Pure.
     #>
     param([Nullable[double]] $ExpectedRecords, [double] $NewHours = 24, [int] $Budget = 100, [int] $Used = 0,
-          [int] $Lanes = 12, [long] $Min = 100000, [long] $Max = 1000000, [int] $Sources = 1)
+          [int] $Lanes = 12, [long] $Min = 100000, [long] $Max = 1000000, [int] $Sources = 1, [double] $NeedShare = 0)
     if ($null -eq $ExpectedRecords -or $ExpectedRecords -le 0) { return $Max }
-    $share = [double] $Budget * [Math]::Max(1.0, [Math]::Min(24.0, $NewHours)) / 24 / 2 / [Math]::Max(1, $Sources)
+    $part = if ($NeedShare -gt 0) { [Math]::Min(1.0, $NeedShare) } else { 1.0 / [Math]::Max(1, $Sources) }
+    $share = [double] $Budget * [Math]::Max(1.0, [Math]::Min(24.0, $NewHours)) / 24 / 2 * $part
     $left = [Math]::Max(0, $Budget - $Used) / 2
     $searches = [Math]::Max(1, [Math]::Min($Lanes, [Math]::Floor([Math]::Min($share, $left))))
     $size = [Math]::Ceiling([double] $ExpectedRecords / $searches / 10000) * 10000
     return [long] [Math]::Max($Min, [Math]::Min($Max, $size))
+}
+
+function Get-SourceNeedShare {
+    <#
+        A source's part of the day's searches, by need: RecordsPerDay holds, for each source that is on, the records
+        a day its recent loads brought. Half of the day's searches is shared evenly, so a small source is never
+        left with under half of an even part (FloorShare), and the other half by the records each brings: of five
+        sources, one that brings nine tenths of the records gets 55%, and each of the others at least 10% where an
+        even part is 20%. Nothing known of any source, or one source: an even part. Pure, for the tests.
+    #>
+    param([hashtable] $RecordsPerDay, [Parameter(Mandatory)][string] $SourceKey, [double] $FloorShare = 0.5)
+    $n = if ($RecordsPerDay) { $RecordsPerDay.Count } else { 0 }
+    if ($n -le 1) { return 1.0 }
+    $even = 1.0 / $n
+    $total = 0.0
+    foreach ($k in $RecordsPerDay.Keys) { $total += [Math]::Max(0.0, [double] $RecordsPerDay[$k]) }
+    if ($total -le 0 -or -not $RecordsPerDay.ContainsKey($SourceKey)) { return $even }
+    $floor = [Math]::Max(0.0, [Math]::Min(1.0, $FloorShare))
+    return $floor * $even + (1 - $floor) * [Math]::Max(0.0, [double] $RecordsPerDay[$SourceKey]) / $total
+}
+
+function Get-SourceNeed {
+    <#
+        Records a day from each source that is on, over its merged loads of the last 14 days, for sharing the day's
+        searches by need. $null when the setting SearchShareByNeed is 0 (an even part, as before) or the figures
+        cannot be read. Never throws.
+    #>
+    try {
+        if ([int] (Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'SearchShareByNeed', 1)") -eq 0) { return $null }
+        $t = Invoke-Sql -As Table -Sql @'
+SELECT s.SourceKey,
+       ISNULL((SELECT SUM(CAST(l.RowsStaged AS FLOAT)) / NULLIF(SUM(DATEDIFF(MINUTE, l.RangeStartUtc, l.RangeEndUtc)) / 1440.0, 0)
+               FROM audit.Load AS l
+               WHERE l.SourceKey = s.SourceKey AND l.MergedUtc IS NOT NULL AND l.RowsStaged IS NOT NULL
+                 AND l.RangeEndUtc >= DATEADD(DAY, -14, SYSUTCDATETIME())), 0) AS PerDay
+FROM audit.Source AS s
+WHERE s.Enabled = 1;
+'@
+        $need = @{}
+        foreach ($r in $t.Rows) { $need[[string] $r.SourceKey] = [double] $r.PerDay }
+        return $need
+    }
+    catch { Write-Log "The sources' records a day could not be read ($($_.Exception.Message)); the day's searches are shared evenly." -Level WARN; return $null }
+}
+
+function Test-ProbeFirst {
+    <#
+        Whether a load sends its newest two searches first and plans the rest from their counts. Worth the wait
+        (the time Purview takes to run a search) only where the load is long, reaches the present, would take
+        several searches, and the source's recent loads may not show what today holds: under 14 days of loads are
+        kept (HasOlderLoads false), or the busiest of the last 14 days (RecentRate, records an hour) was well under
+        the busiest of the weeks before (OlderRate), as after a holiday. An ordinary load is never held up: one
+        under MinHours long, one that is a piece of a long catch-up (its end over 6 hours back), one of a source
+        whose last two weeks were as busy as the weeks before. MinHours 0 turns it off. Pure, for the tests.
+    #>
+    param([double] $RangeHours, [double] $HoursBehindNow, [Nullable[double]] $ExpectedRecords, [long] $TargetRecords = 1000000,
+          [Nullable[double]] $RecentRate, [Nullable[double]] $OlderRate, [bool] $HasOlderLoads, [int] $MinHours = 24, [int] $MinSearches = 5)
+    if ($MinHours -le 0 -or $RangeHours -lt $MinHours -or $HoursBehindNow -gt 6) { return $false }
+    if ($null -eq $ExpectedRecords -or $TargetRecords -le 0 -or ($ExpectedRecords / $TargetRecords) -lt $MinSearches) { return $false }
+    if (-not $HasOlderLoads) { return $true }
+    return ($null -ne $OlderRate -and $null -ne $RecentRate -and $OlderRate -ge 1.5 * $RecentRate)
+}
+
+function Get-SourceCutoff {
+    <#
+        The retention boundary a source's load starts from: the source's own (audit.SourceRetentionCutoffUtc, for a
+        source kept for fewer days than the setting) where the database has that function, else the setting's, as
+        a database not yet upgraded has it.
+    #>
+    param([Parameter(Mandatory)][string] $SourceKey)
+    $t = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceKey } -Sql @'
+DECLARE @own DATETIME2(0) = NULL;
+IF OBJECT_ID(N'audit.SourceRetentionCutoffUtc') IS NOT NULL
+    EXEC sys.sp_executesql N'SELECT @o = audit.SourceRetentionCutoffUtc(@k);', N'@k VARCHAR(32), @o DATETIME2(0) OUTPUT', @k = @s, @o = @own OUTPUT;
+SELECT audit.RetentionCutoffUtc() AS CutoffUtc, @own AS SourceCutoffUtc;
+'@
+    $r = $t.Rows[0]
+    $global = [datetime]::SpecifyKind([datetime] $r.CutoffUtc, [DateTimeKind]::Utc)
+    if ($r.SourceCutoffUtc -is [DBNull]) { return $global }
+    $own = [datetime]::SpecifyKind([datetime] $r.SourceCutoffUtc, [DateTimeKind]::Utc)
+    if ([Math]::Abs(($own - $global).TotalMinutes) -gt 1) { Write-Log ('{0}: has a retention of its own: nothing before {1:yyyy-MM-dd HH:mm}Z is loaded (the setting alone gives {2:yyyy-MM-dd HH:mm}Z).' -f $SourceKey, $own, $global) -Level DEBUG }
+    return $own
 }
 
 function Resolve-LoadRange {
@@ -426,7 +512,8 @@ function Resolve-LoadRange {
         be searched. Never more than 12 hours.
 
         NotBeforeUtc (audit.Source.SkipToUtc): the load starts no earlier than this, cut to its hour, whether the
-        source has data or not: the time before it is skipped, and stays unloaded.
+        source has data or not: the time before it is skipped, and stays unloaded. For a source with no data it
+        stands in place of FirstLoadDays, nearer or further back: a start set on the source itself is the one meant.
         Returns $null when there is nothing to load. Pure, for the tests.
     #>
     param(
@@ -446,7 +533,7 @@ function Resolve-LoadRange {
     $floor = [datetime]::new($c.Year, $c.Month, $c.Day, $c.Hour, 0, 0, [DateTimeKind]::Utc)
     if ($null -eq $BaseEndUtc) {
         $start = $floor
-        if ($FirstLoadDays -gt 0 -and $end.AddDays(-$FirstLoadDays) -gt $start) { $start = $end.AddDays(-$FirstLoadDays) }
+        if ($FirstLoadDays -gt 0 -and $null -eq $NotBeforeUtc -and $end.AddDays(-$FirstLoadDays) -gt $start) { $start = $end.AddDays(-$FirstLoadDays) }
     }
     else {
         $base = [datetime]::SpecifyKind([datetime] $BaseEndUtc, [DateTimeKind]::Utc)
@@ -491,6 +578,237 @@ function Get-BusySetting {
     $hours = if ($null -eq $h -or $h -is [DBNull] -or [int] $h -lt 0 -or [int] $h -gt 168) { 6 } else { [int] $h }
     $records = if ($null -eq $r -or $r -is [DBNull] -or [long] $r -lt 0) { 1000000 } else { [long] $r }
     return [pscustomobject]@{ Hours = $hours; RecordsPerDay = $records }
+}
+
+function Test-BusySource {
+    <# Whether the source's last load averaged BusyRecordsPerDay or more: the sources Get-SourceLookback reads back less for. Pure. #>
+    param([long] $BusyRecordsPerDay = 1000000, [Nullable[double]] $LastHours, [Nullable[long]] $LastRecords)
+    if ($null -eq $LastHours -or $LastHours -le 0 -or $null -eq $LastRecords -or $BusyRecordsPerDay -le 0) { return $false }
+    return ([double] $LastRecords / [double] $LastHours * 24) -ge $BusyRecordsPerDay
+}
+
+$script:LateArrivalEpoch = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+
+function ConvertFrom-LateArrivalText {
+    <#
+        What is kept of how late a source's records arrive (the setting LateArrival.<source>): one entry a day,
+        "day:hours back:hours read back:records", days counted from 2000-01-01, entries parted by ";". An entry
+        that does not read is dropped. Pure, for the tests.
+    #>
+    param([AllowNull()][string] $Text)
+    $list = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($Text)) { return ,@() }
+    $inv = [cultureinfo]::InvariantCulture
+    foreach ($e in $Text.Split(';')) {
+        $p = $e.Split(':')
+        if ($p.Count -ne 4) { continue }
+        $day = 0; $late = 0.0; $span = 0.0; $n = 0L
+        if (-not [int]::TryParse($p[0], [System.Globalization.NumberStyles]::Integer, $inv, [ref] $day)) { continue }
+        if (-not [double]::TryParse($p[1], [System.Globalization.NumberStyles]::Float, $inv, [ref] $late)) { continue }
+        if (-not [double]::TryParse($p[2], [System.Globalization.NumberStyles]::Float, $inv, [ref] $span)) { continue }
+        if (-not [long]::TryParse($p[3], [System.Globalization.NumberStyles]::Integer, $inv, [ref] $n)) { continue }
+        if ($day -lt 0 -or $late -lt 0 -or $span -lt 0 -or $n -lt 0) { continue }
+        $list.Add([pscustomobject]@{ Day = $day; LateHours = $late; SpanHours = $span; Records = $n })
+    }
+    return ,$list.ToArray()
+}
+
+function ConvertTo-LateArrivalText {
+    <# The entries as the setting keeps them, oldest first. Pure. #>
+    param([object[]] $History)
+    $inv = [cultureinfo]::InvariantCulture
+    return (@($History | Sort-Object Day | ForEach-Object {
+        '{0}:{1}:{2}:{3}' -f $_.Day, ([double] $_.LateHours).ToString('0.#', $inv), ([double] $_.SpanHours).ToString('0', $inv), [Math]::Min([long] $_.Records, 999999999)
+    }) -join ';')
+}
+
+function Update-LateArrival {
+    <#
+        Adds one load's measure to the history: the day keeps the latest arrival it saw, the longest read-back and
+        the records the read-backs added. Days more than KeepDays before this one are dropped. Pure, for the tests.
+    #>
+    param([object[]] $History, [Parameter(Mandatory)][datetime] $DayUtc, [double] $LateHours, [double] $SpanHours, [long] $Records, [int] $KeepDays = 14)
+    $day = [int] [Math]::Floor(($DayUtc - $script:LateArrivalEpoch).TotalDays)
+    $out = [System.Collections.Generic.List[object]]::new()
+    $found = $false
+    foreach ($h in @($History)) {
+        if ($null -eq $h -or $h.Day -le $day - $KeepDays -or $h.Day -gt $day) { continue }
+        if ($h.Day -eq $day) {
+            $found = $true
+            $out.Add([pscustomobject]@{ Day = $day; LateHours = [Math]::Max([double] $h.LateHours, $LateHours); SpanHours = [Math]::Max([double] $h.SpanHours, $SpanHours); Records = [long] $h.Records + $Records })
+        }
+        else { $out.Add($h) }
+    }
+    if (-not $found) { $out.Add([pscustomobject]@{ Day = $day; LateHours = $LateHours; SpanHours = $SpanHours; Records = $Records }) }
+    return ,@($out | Sort-Object Day)
+}
+
+function Get-AdaptiveLookback {
+    <#
+        The hours a busy source reads back when its lateness has been measured. Hours is what the next load reads
+        back; Would is what the measure alone gives, for the log while the setting is off.
+
+        Each load notes how far back the oldest record lay that its read-back added (a record the load before had
+        not been given), counted from where the source's data ended before the load. The furthest over the last 14
+        days, rounded up to a whole hour, plus MarginHours, is enough to read back; never under FloorHours and
+        never over FullHours. It is taken only when all of these hold: the setting is on (Enabled); at least MinDays of the
+        last 14 held a read-back of the full span, so the measure rests on what a full read-back finds; and today
+        (UTC) has had its full read-back already, so the full span is still read once a day and goes on being
+        measured. Else the full span. Missing a late record is worse than a slow load: where anything is in doubt
+        the answer is FullHours. Pure, for the tests.
+    #>
+    param([Parameter(Mandatory)][int] $FullHours, [object[]] $History, [bool] $Enabled, [Parameter(Mandatory)][datetime] $NowUtc,
+          [int] $FloorHours = 2, [int] $MarginHours = 1, [int] $MinDays = 7)
+    $today = [int] [Math]::Floor(($NowUtc - $script:LateArrivalEpoch).TotalDays)
+    $recent = @(@($History) | Where-Object { $null -ne $_ -and $_.Day -gt $today - 14 -and $_.Day -le $today })
+    $fullDays = @($recent | Where-Object { $_.SpanHours -ge $FullHours - 1 })
+    $would = $FullHours; $why = "under $MinDays of the last 14 days hold a full read-back"
+    if ($fullDays.Count -ge $MinDays) {
+        $late = ($recent | Measure-Object -Property LateHours -Maximum).Maximum
+        $would = [int] [Math]::Min($FullHours, [Math]::Max([Math]::Max(1, $FloorHours), [Math]::Ceiling([double] $late) + [Math]::Max(0, $MarginHours)))
+        $why = 'the furthest back a read-back added a record in the last 14 days was {0:N1} h' -f $late
+    }
+    $fullToday = @($recent | Where-Object { $_.Day -eq $today -and $_.SpanHours -ge $FullHours - 1 }).Count -gt 0
+    $hours = if ($Enabled -and $fullToday) { $would } else { $FullHours }
+    return [pscustomobject]@{ Hours = [int] $hours; Would = [int] $would; Reason = $why; FullToday = $fullToday }
+}
+
+function Get-AdaptiveSetting {
+    <# AdaptiveLookback (0 or 1; off unless 1), AdaptiveLookbackFloorHours (1 to 168, 2) and AdaptiveLookbackMarginHours (0 to 24, 1). #>
+    $t = Invoke-Sql -As Table -Sql "SELECT audit.SettingInt(N'AdaptiveLookback', 0) AS E, audit.SettingInt(N'AdaptiveLookbackFloorHours', 2) AS F, audit.SettingInt(N'AdaptiveLookbackMarginHours', 1) AS M"
+    $r = $t.Rows[0]
+    $floor = if ([int] $r.F -lt 1 -or [int] $r.F -gt 168) { 2 } else { [int] $r.F }
+    $margin = if ([int] $r.M -lt 0 -or [int] $r.M -gt 24) { 1 } else { [int] $r.M }
+    return [pscustomobject]@{ Enabled = ([int] $r.E -eq 1); FloorHours = $floor; MarginHours = $margin }
+}
+
+function Get-LateArrival {
+    <# The source's kept history of late arrivals; empty when none is kept or it cannot be read. Never throws. #>
+    param([Parameter(Mandatory)][string] $SourceKey)
+    try {
+        $v = Invoke-Sql -As Scalar -Parameters @{ '@n' = "LateArrival.$SourceKey" } -Sql 'SELECT Value FROM audit.PipelineSetting WHERE Name = @n'
+        if ($null -eq $v -or $v -is [DBNull]) { return ,@() }
+        $kept = ConvertFrom-LateArrivalText ([string] $v)
+        return ,$kept
+    }
+    catch { Write-Log "How late the source's records arrive could not be read ($($_.Exception.Message)); the full hours are read back." -Level WARN; return ,@() }
+}
+
+function Save-PipelineValue {
+    <# One row of audit.PipelineSetting, written or replaced. Throws as Invoke-Sql does. #>
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][AllowEmptyString()][string] $Value)
+    Invoke-Sql -Parameters @{ '@n' = $Name; '@v' = $Value } -Sql @'
+MERGE audit.PipelineSetting WITH (HOLDLOCK) AS t
+USING (SELECT @n AS Name, @v AS Value) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = s.Value, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = SUSER_SNAME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
+'@
+}
+
+function Get-ReadBackMark {
+    <#
+        Where the source's next load has to start reading back from, kept while a shortened read-back is not yet
+        known to have missed nothing (the setting ReadBackFrom.<source>); $null when none stands. Throws when it
+        cannot be read: a load that went on without it could leave late records unread for good.
+    #>
+    param([Parameter(Mandatory)][string] $SourceKey)
+    $v = Invoke-Sql -As Scalar -Parameters @{ '@n' = "ReadBackFrom.$SourceKey" } -Sql 'SELECT Value FROM audit.PipelineSetting WHERE Name = @n'
+    return (ConvertFrom-ReadBackMark $v)
+}
+
+function ConvertFrom-ReadBackMark {
+    <# The mark's text as a UTC time; $null for none, or for text that is not one. Pure, for the tests. #>
+    param([AllowNull()] $Text)
+    if ($null -eq $Text -or $Text -is [DBNull] -or [string]::IsNullOrWhiteSpace([string] $Text)) { return $null }
+    $at = [datetime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    if (-not [datetime]::TryParse([string] $Text, [cultureinfo]::InvariantCulture, $styles, [ref] $at)) { return $null }
+    return $at
+}
+
+function Save-ReadBackMark {
+    param([Parameter(Mandatory)][string] $SourceKey, [Parameter(Mandatory)][datetime] $FromUtc)
+    Save-PipelineValue -Name "ReadBackFrom.$SourceKey" -Value ($FromUtc.ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture))
+}
+
+function Test-ReadBackSettled {
+    <#
+        Whether a merged load settles the mark a shortened read-back left. It does when it read from the mark or
+        before, so nothing after the mark is left unread; or when its own, shorter read-back found no record in the
+        oldest hour it read. Pure, for the tests.
+    #>
+    param([Parameter(Mandatory)][datetime] $MarkUtc, [Parameter(Mandatory)][datetime] $LoadStartUtc, [bool] $Edge)
+    return ($LoadStartUtc -le $MarkUtc -or -not $Edge)
+}
+
+function Test-ReadBackEdge {
+    <#
+        Whether the oldest late record a read-back found lies in the oldest hour it read, so that older ones may lie
+        before it. A read-back of one hour has that hour only: any record in it says so. Pure, for the tests.
+    #>
+    param([Parameter(Mandatory)][datetime] $LoadStartUtc, [Nullable[datetime]] $OldestUtc)
+    return ($null -ne $OldestUtc -and [datetime] $OldestUtc -lt $LoadStartUtc.AddHours(1))
+}
+
+function Measure-LateArrival {
+    <#
+        After a load's merge: what its read-back added. The records the load itself added whose time lies in the
+        hours it read again (from its start to where the source's data ended before it) are records the load before
+        had not been given. Their count, by how many hours before the data's end they lie, and how far back the
+        oldest lies go to the log and into the history the setting LateArrival.<source> keeps, whether
+        AdaptiveLookback is on or not, so the setting can be judged first. A record in the oldest hour read says
+        others may lie further back than was read: the distance is then kept as 168 h, which holds the read-back
+        at its full span, and the source's next load starts where this one's full read-back would have
+        (Get-ReadBackMark). Reads the search index; never fails the load. When it cannot measure, a mark stays.
+    #>
+    param([Parameter(Mandatory)][string] $SourceKey, [Parameter(Mandatory)][int] $LoadId)
+    try {
+        $t = Invoke-Sql -As Table -TimeoutSeconds 300 -Parameters @{ '@id' = $LoadId; '@s' = $SourceKey } -Sql @'
+DECLARE @rs DATETIME2(0), @re DATETIME2(0), @base DATETIME2(0), @started DATETIME2(0);
+SELECT @rs = RangeStartUtc, @re = RangeEndUtc, @started = StartedUtc FROM audit.Load WHERE LoadId = @id AND SourceKey = @s AND MergedUtc IS NOT NULL;
+SELECT @base = MAX(RangeEndUtc) FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL AND LoadId < @id AND RangeEndUtc < @re;
+SELECT @rs AS RangeStartUtc, @re AS RangeEndUtc, @base AS BaseUtc, @started AS StartedUtc, x.HoursBack, x.Records, x.Oldest
+FROM (SELECT DATEDIFF(MINUTE, a.CreatedUtc, @base) / 60 AS HoursBack, COUNT_BIG(*) AS Records, MIN(a.CreatedUtc) AS Oldest
+      FROM audit.AuditRecord AS a
+      WHERE @base > @rs AND a.CreatedUtc >= @rs AND a.CreatedUtc < @base AND a.SourceKey = @s AND a.LoadId = @id
+      GROUP BY DATEDIFF(MINUTE, a.CreatedUtc, @base) / 60) AS x
+RIGHT JOIN (SELECT 1 AS One) AS one ON 1 = 1
+ORDER BY x.HoursBack;
+'@
+        $first = $t.Rows[0]
+        if ($first.RangeStartUtc -is [DBNull] -or $first.BaseUtc -is [DBNull]) { return }
+        $rs = [datetime] $first.RangeStartUtc; $base = [datetime] $first.BaseUtc
+        $span = ($base - $rs).TotalHours
+        if ($span -le 0) { return }
+        $records = 0L; $oldest = $null; $byHour = [System.Collections.Generic.List[string]]::new()
+        foreach ($r in $t.Rows) {
+            if ($r.Records -is [DBNull]) { continue }
+            $records += [long] $r.Records
+            if ($null -eq $oldest -or [datetime] $r.Oldest -lt $oldest) { $oldest = [datetime] $r.Oldest }
+            if ($byHour.Count -lt 8) { $byHour.Add(('{0:N0} from {1} h back' -f $r.Records, ([int] $r.HoursBack + 1))) }
+        }
+        $late = 0.0; $edge = $false
+        if ($null -ne $oldest) {
+            $late = ($base - $oldest).TotalHours
+            $edge = Test-ReadBackEdge -LoadStartUtc $rs -OldestUtc $oldest
+        }
+        $kept = if ($edge) { 168.0 } else { $late }
+        # The day is the one the load started on, when it chose how far to read back: a full read-back that merged
+        # after midnight counted as the next day's, which then had none of its own.
+        $history = Update-LateArrival -History (Get-LateArrival -SourceKey $SourceKey) -DayUtc ([datetime]::SpecifyKind([datetime] $first.StartedUtc, [DateTimeKind]::Utc)) -LateHours $kept -SpanHours $span -Records $records
+        Save-PipelineValue -Name "LateArrival.$SourceKey" -Value (ConvertTo-LateArrivalText -History $history)
+        if ($records -eq 0) { Write-Log ('{0}: the {1:N0} h read back added no record the load before had not seen.' -f $SourceKey, $span) }
+        else {
+            Write-Log ('{0}: the {1:N0} h read back added {2:N0} record(s) the load before had not seen ({3}); the oldest lies {4:N1} h before where the data ended.{5}' -f
+                       $SourceKey, $span, $records, ($byHour -join ', '), $late,
+                       $(if ($edge) { ' It lies in the oldest hour read, so older ones may lie before it: the next loads read back the full hours, and where this one read back less, the next starts where the full hours would have.' } else { '' }))
+        }
+        $mark = Get-ReadBackMark -SourceKey $SourceKey
+        if ($null -ne $mark -and (Test-ReadBackSettled -MarkUtc $mark -LoadStartUtc $rs -Edge $edge)) {
+            Invoke-Sql -Parameters @{ '@n' = "ReadBackFrom.$SourceKey" } -Sql 'DELETE FROM audit.PipelineSetting WHERE Name = @n;'
+        }
+    }
+    catch { Write-Log ('How late the records of {0} arrive was not measured after this load: {1}' -f $SourceKey, $_.Exception.GetBaseException().Message) -Level WARN }
 }
 
 function Get-FirstLoadSetting {
@@ -719,6 +1037,100 @@ WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, s.Value);
     catch { Write-Log "The source's usual share of Microsoft's record count could not be kept ($($_.Exception.Message)); the next load learns it again." -Level WARN }
 }
 
+$script:HourShareMaxCount = 2000000   # what one hour of the day keeps at most: as many reported records as two full searches
+
+function ConvertFrom-HourShareText {
+    <#
+        The share of Microsoft's counts by hour of the day as the setting ReportedCountRatioByHour.<source> keeps it:
+        24 values "share:thousands of records reported", for the hours 0 to 23 UTC, parted by commas. Gives Reported
+        and Rows, 24 numbers each, or nothing when the text is not that. Pure, for the tests.
+    #>
+    param([AllowNull()][string] $Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $parts = $Text.Split(',')
+    if ($parts.Count -ne 24) { return $null }
+    $inv = [cultureinfo]::InvariantCulture
+    $reported = [long[]]::new(24); $rows = [long[]]::new(24)
+    for ($h = 0; $h -lt 24; $h++) {
+        $p = $parts[$h].Split(':')
+        if ($p.Count -ne 2) { return $null }
+        $share = 0.0; $k = 0L
+        if (-not [double]::TryParse($p[0], [System.Globalization.NumberStyles]::Float, $inv, [ref] $share)) { return $null }
+        if (-not [long]::TryParse($p[1], [System.Globalization.NumberStyles]::Integer, $inv, [ref] $k)) { return $null }
+        if ($share -lt 0 -or $share -gt 1 -or $k -lt 0 -or $k -gt 1000000) { return $null }
+        $reported[$h] = $k * 1000
+        $rows[$h] = [long] [Math]::Round($share * $k * 1000)
+    }
+    return @{ Reported = $reported; Rows = $rows }
+}
+
+function ConvertTo-HourShareText {
+    <# The 24 hours as the setting keeps them. Pure. #>
+    param([Parameter(Mandatory)][long[]] $Reported, [Parameter(Mandatory)][long[]] $Rows)
+    $inv = [cultureinfo]::InvariantCulture
+    $parts = for ($h = 0; $h -lt 24; $h++) {
+        $k = [long] [Math]::Round($Reported[$h] / 1000.0)
+        $share = if ($Reported[$h] -gt 0) { [Math]::Max(0.0, [Math]::Min(1.0, [double] $Rows[$h] / $Reported[$h])) } else { 0.0 }
+        '{0}:{1}' -f $share.ToString('0.###', $inv), $k
+    }
+    return ($parts -join ',')
+}
+
+function Merge-HourShare {
+    <#
+        What is kept by hour of the day, with one load's counts added. An hour keeps at most MaxCount reported
+        records: past that both of its numbers are brought down together, so its share stays and the newest loads
+        weigh most. Pure, for the tests.
+    #>
+    param($Kept, [long[]] $Reported, [long[]] $Rows, [long] $MaxCount = $script:HourShareMaxCount)
+    $outReported = [long[]]::new(24); $outRows = [long[]]::new(24)
+    for ($h = 0; $h -lt 24; $h++) {
+        $r = 0.0; $w = 0.0
+        if ($Kept) { $r += $Kept.Reported[$h]; $w += [Math]::Min($Kept.Rows[$h], $Kept.Reported[$h]) }
+        if ($Reported -and $Rows -and $Reported.Count -eq 24 -and $Rows.Count -eq 24 -and $Reported[$h] -gt 0) {
+            $r += $Reported[$h]; $w += [Math]::Max(0, [Math]::Min($Rows[$h], $Reported[$h]))
+        }
+        if ($r -gt $MaxCount) { $w = $w * $MaxCount / $r; $r = $MaxCount }
+        $outReported[$h] = [long] [Math]::Round($r); $outRows[$h] = [long] [Math]::Round($w)
+    }
+    return @{ Reported = $outReported; Rows = $outRows }
+}
+
+function Get-HourShare {
+    <# The source's share of Microsoft's counts by hour of the day, from audit.PipelineSetting; nothing when none is kept. Never throws. #>
+    param([Parameter(Mandatory)][string] $SourceKey)
+    try {
+        $v = Invoke-Sql -As Scalar -Parameters @{ '@n' = "ReportedCountRatioByHour.$SourceKey" } -Sql 'SELECT Value FROM audit.PipelineSetting WHERE Name = @n'
+        if ($null -eq $v -or $v -is [DBNull]) { return $null }
+        return (ConvertFrom-HourShareText ([string] $v))
+    }
+    catch { Write-Log "The source's share of Microsoft's record count by hour could not be read ($($_.Exception.Message)); the source's one share is used." -Level WARN; return $null }
+}
+
+function Save-HourShare {
+    <# Keeps what a load counted by hour of the day, added to what was kept. A load that counted nothing keeps what is there. Never throws. #>
+    param([Parameter(Mandatory)][string] $SourceKey, $Kept, [long[]] $Reported, [long[]] $Rows)
+    if (-not $Reported -or -not $Rows -or $Reported.Count -ne 24 -or $Rows.Count -ne 24) { return }
+    if (($Reported | Measure-Object -Sum).Sum -le 0) { return }
+    try {
+        $m = Merge-HourShare -Kept $Kept -Reported $Reported -Rows $Rows
+        Save-PipelineValue -Name "ReportedCountRatioByHour.$SourceKey" -Value (ConvertTo-HourShareText -Reported $m.Reported -Rows $m.Rows)
+    }
+    catch { Write-Log "The source's share of Microsoft's record count by hour could not be kept ($($_.Exception.Message)); the next load goes by what was kept before." -Level WARN }
+}
+
+function Format-HourShare {
+    <# The kept shares in a few words for the log: the lowest and the highest hour that hold enough to count. Pure. #>
+    param($Kept, [long] $MinCount = 500000)
+    if (-not $Kept) { return $null }
+    $known = for ($h = 0; $h -lt 24; $h++) { if ($Kept.Reported[$h] -ge $MinCount) { [pscustomobject]@{ Hour = $h; Share = [double] $Kept.Rows[$h] / $Kept.Reported[$h] } } }
+    $known = @($known)
+    if ($known.Count -eq 0) { return $null }
+    $lo = $known | Sort-Object Share | Select-Object -First 1
+    $hi = $known | Sort-Object Share | Select-Object -Last 1
+    return ('{0} hour(s) of the day have a share of their own, from {1:N0}% (hour {2:D2} UTC) to {3:N0}% (hour {4:D2} UTC)' -f $known.Count, (100 * $lo.Share), $lo.Hour, (100 * $hi.Share), $hi.Hour)
+}
+
 function Wait-LoadEngine {
     <# Runs the engine to completion: drains its log, keeps its token fresh, prints progress. Ctrl+C stops it cleanly. #>
     param(
@@ -824,6 +1236,15 @@ ORDER BY RangeEndUtc DESC;
 '@
     }
     $ratio = Get-ReportedCountRatio -SourceKey $SourceRow.SourceKey
+    # The same share by hour of the day. It stands on the source's one share: with that not kept (a new source, or
+    # its row deleted to make the source learn again), the hours are learned again too.
+    $hourShare = if ($ratio -gt 0) { Get-HourShare -SourceKey $SourceRow.SourceKey } else { $null }
+    if ($hourShare) {
+        $o.HourCountReported = [long[]] $hourShare.Reported
+        $o.HourCountRows     = [long[]] $hourShare.Rows
+        $said = Format-HourShare -Kept $hourShare
+        if ($said) { Write-Log ('{0}: {1}; a search is held against the share of its own hours.' -f $SourceRow.SourceKey, $said) }
+    }
     # Records an hour as Microsoft counts them, which is what a search is sized by: a source whose downloads come
     # to two thirds of the count is searched in windows two thirds as long.
     $rate = Get-BusiestRate -Loads @($prev.Rows)
@@ -834,10 +1255,41 @@ ORDER BY RangeEndUtc DESC;
         $newHours = if ($prev.Rows.Count -gt 0) { [Math]::Max(1.0, ($End - [datetime] $prev.Rows[0].RangeEndUtc).TotalHours) } else { $rangeHours }
         $used = [int] (Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.SearchSubmission WHERE SubmittedUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME())')
         $sources = [int] (Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.Source WHERE Enabled = 1')
+        # This source's part of the day's searches: by the records each source that is on brings a day, with a
+        # floor of half an even part. A source loaded by name while it is off takes an even part.
+        $need = Get-SourceNeed
+        $needShare = if ($need -and $need.ContainsKey([string] $SourceRow.SourceKey)) { Get-SourceNeedShare -RecordsPerDay $need -SourceKey $SourceRow.SourceKey } else { 0.0 }
         $expected = if ($null -ne $rate) { $rate * $rangeHours } else { $null }
-        $target = Get-AutoSearchSize -ExpectedRecords $expected -NewHours $newHours -Budget $MaxSubmissionsPer24h -Used $used -Lanes $MaxQueriesInFlight -Sources $sources
-        Write-Log ('{0}: a search is sized for {1:N0} records, chosen by the load (RecordsPerSearch is not set): {2}, {3} of the day''s {4} searches used.' -f
-                   $SourceRow.SourceKey, $target, $(if ($null -ne $expected) { 'about {0:N0} records expected by Microsoft''s count' -f $expected } else { 'nothing known of the source yet' }), $used, $MaxSubmissionsPer24h)
+        $target = Get-AutoSearchSize -ExpectedRecords $expected -NewHours $newHours -Budget $MaxSubmissionsPer24h -Used $used -Lanes $MaxQueriesInFlight -Sources $sources -NeedShare $needShare
+        Write-Log ('{0}: a search is sized for {1:N0} records, chosen by the load (RecordsPerSearch is not set): {2}, {3} of the day''s {4} searches used{5}.' -f
+                   $SourceRow.SourceKey, $target, $(if ($null -ne $expected) { 'about {0:N0} records expected by Microsoft''s count' -f $expected } else { 'nothing known of the source yet' }), $used, $MaxSubmissionsPer24h,
+                   $(if ($needShare -gt 0 -and $sources -gt 1) { ', {0:N0}% of them this source''s part by the records it brings (an even part is {1:N0}%)' -f (100 * $needShare), (100.0 / $sources) } else { '' }))
+    }
+    # StaggerDownloads = 0: the download streams are shared evenly among the searches, as they were.
+    try { $o.FavorFurthestDownloads = ([int] (Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'StaggerDownloads', 1)") -ne 0) }
+    catch { Write-Log "The setting StaggerDownloads could not be read ($($_.Exception.Message)); it is taken as on." -Level WARN }
+    # The newest two searches first, where the load is long, reaches the present and the source's recent loads may
+    # not show what today holds: the rest is planned from what the two find. Not for a load that is resumed: its
+    # searches are planned already, and the engine sends none ahead of them.
+    $resumed = [int] (Invoke-Sql -As Scalar -Sql 'SELECT COUNT(*) FROM audit.LoadWindow') -gt 0
+    if (-not $resumed -and $null -ne $rate -and $ratio -gt 0 -and -not ($Lanes -and $Lanes.Count -gt 0)) {
+        try {
+            $probeHours = [int] (Invoke-Sql -As Scalar -Sql "SELECT audit.SettingInt(N'ProbeFirstHours', 24)")
+            $older = Invoke-Sql -As Table -Parameters @{ '@s' = $SourceRow.SourceKey; '@e' = $End } -Sql @'
+SELECT DATEDIFF(MINUTE, RangeStartUtc, RangeEndUtc) / 60.0 AS Hours, RowsStaged AS Records
+FROM audit.Load
+WHERE SourceKey = @s AND MergedUtc IS NOT NULL AND RowsStaged IS NOT NULL AND RangeEndUtc >= DATEADD(DAY, -60, @e) AND RangeEndUtc < DATEADD(DAY, -14, @e);
+'@
+            $olderRate = Get-BusiestRate -Loads @($older.Rows)
+            $recentRate = Get-BusiestRate -Loads @($prev.Rows)
+            if (Test-ProbeFirst -RangeHours ($End - $Start).TotalHours -HoursBehindNow ([datetime]::UtcNow - $End).TotalHours -ExpectedRecords ($rate * ($End - $Start).TotalHours) `
+                    -TargetRecords $target -RecentRate $recentRate -OlderRate $olderRate -HasOlderLoads ($older.Rows.Count -gt 0) -MinHours $probeHours) {
+                $o.ProbeSearches = 2
+                Write-Log ('{0}: a long load up to the present, and {1}: the newest two searches are sent first and the rest sized from what they find (ProbeFirstHours).' -f $SourceRow.SourceKey,
+                           $(if ($older.Rows.Count -eq 0) { 'the source has under 14 days of loads to go by' } else { 'the last 14 days were quieter than the weeks before' }))
+            }
+        }
+        catch { Write-Log ('Whether to send the newest searches first could not be worked out ({0}); every search is planned from the recent loads, as before.' -f $_.Exception.Message) -Level WARN }
     }
     $first = $InitialWindowHours
     if ($null -ne $rate) {
@@ -870,9 +1322,12 @@ ORDER BY RangeEndUtc DESC;
     try { $final = Wait-LoadEngine -Engine $engine -Label ($SourceRow.SourceKey + ':') -GetToken { Get-GraphAccessToken } -Reauthenticate { if (-not $AccessToken) { Connect-AuditGraph } } -OnTick { Step-FieldScan -Scan $scan } }
     finally { $engine.Dispose(); Stop-FieldScan -Scan $scan }
 
-    # Kept when the download is whole. A stopped load is resumed and counts its searches again from the start: kept
-    # now, they would count twice.
-    if (-not $script:StopNow) { Save-ReportedCountRatio -SourceKey $SourceRow.SourceKey -Ratio $final.ReportedCountRatio }
+    # Kept when the download is whole. A load that was stopped, or that has a window that failed, is resumed and
+    # counts its searches again from the start: kept now, they would count twice.
+    if (-not $script:StopNow -and $final.WindowsFailed -eq 0) {
+        Save-ReportedCountRatio -SourceKey $SourceRow.SourceKey -Ratio $final.ReportedCountRatio
+        Save-HourShare -SourceKey $SourceRow.SourceKey -Kept $hourShare -Reported $final.HourCountReported -Rows $final.HourCountRows
+    }
 
     $elapsed = [datetime]::UtcNow - $started
     Write-Log ('{0}: download {6} {1}: {2:N0} rows written ({3:N0}/s), {4:N0} searches, {5} throttled requests.' -f $SourceRow.SourceKey,
@@ -992,7 +1447,16 @@ function Stop-FieldScan {
         while (-not $Scan.Run.Task.IsCompleted) { Start-Sleep -Milliseconds 500; foreach ($m in $Scan.Run.Drain()) { Write-Log ('SQL: ' + $m) -Level $(if ($m -like 'Window merge:*') { 'INFO' } else { 'DEBUG' }) } }
         Step-FieldScan -Scan $Scan
     }
-    if ($Scan.Scanned -gt 0) { Write-Log ('{0:N0} record(s) of {1} window(s) scanned for new fields, and {2} round(s) of windows merged, during the download; the merge does the rest.' -f $Scan.Records, $Scan.Scanned, $Scan.Rounds) }
+    if ($Scan.Scanned -gt 0) {
+        # What the rounds took off the merge at the end: where it is little, the load's searches all landed together.
+        $merged = $null
+        if ($Scan.Rounds -gt 0 -and $Scan.LoadId) {
+            try { $merged = [long] (Invoke-Sql -As Scalar -TimeoutSeconds 10 -Parameters @{ '@id' = $Scan.LoadId } -Sql 'SELECT ISNULL(RowsStaged, 0) FROM audit.Load WHERE LoadId = @id') }
+            catch { Write-Verbose "The records merged during the download could not be counted: $($_.Exception.Message)" }
+        }
+        Write-Log ('{0:N0} record(s) of {1} window(s) scanned for new fields, and {2} round(s) of windows merged{3}, during the download; the merge does the rest.' -f $Scan.Records, $Scan.Scanned, $Scan.Rounds,
+                   $(if ($null -ne $merged) { ' ({0:N0} record(s))' -f $merged } else { '' }))
+    }
 }
 
 function Complete-Load {
@@ -1011,6 +1475,7 @@ function Complete-Load {
         Invoke-Sql -Sql 'UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE LoadId = @id' -Parameters @{ '@id' = $Load.LoadId }
     }
     Invoke-MergeWithProgress -LoadId $Load.LoadId
+    Measure-LateArrival -SourceKey $SourceRow.SourceKey -LoadId $Load.LoadId
     Invoke-SearchIndexCompress
 }
 
@@ -1259,7 +1724,7 @@ function New-SourceLoad {
 SELECT TOP (1) RangeStartUtc, RangeEndUtc, StartedUtc, MergedUtc, RowsStaged
 FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEndUtc DESC;
 '@
-    $cutoff = [datetime]::SpecifyKind((Invoke-Sql -As Scalar -Sql 'SELECT audit.RetentionCutoffUtc()'), [DateTimeKind]::Utc)
+    $cutoff = Get-SourceCutoff -SourceKey $SourceRow.SourceKey
     $base = $null; $loaded = $null; $lastHours = $null; $lastRecords = $null; $took = 0.0
     if ($last.Rows.Count -gt 0) {
         $l = $last.Rows[0]
@@ -1276,6 +1741,28 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
         Write-Log ('{0}: a busy source (~{1:N0} records a day in its last load): reads back {2} h for late records, not {3} h (BusyLookbackHours).' -f
                    $SourceRow.SourceKey, ([double] $lastRecords / $lastHours * 24), $back, $LookbackHours)
     }
+    # A read-back that was cut short, and found late records at its very edge or was never measured, left hours
+    # unread: this load starts from where the full one would have, however short the hours it would read itself.
+    $fullBack = $back
+    $mark = if ($null -ne $base) { Get-ReadBackMark -SourceKey $SourceRow.SourceKey } else { $null }
+    # A busy source whose lateness has been measured may read back less than that (AdaptiveLookback, off unless set).
+    if ($null -eq $mark -and (Test-BusySource -BusyRecordsPerDay $busy.RecordsPerDay -LastHours $lastHours -LastRecords $lastRecords)) {
+        try {
+            $adaptive = Get-AdaptiveSetting
+            $a = Get-AdaptiveLookback -FullHours $back -History (Get-LateArrival -SourceKey $SourceRow.SourceKey) -Enabled $adaptive.Enabled -NowUtc ([datetime]::UtcNow) -FloorHours $adaptive.FloorHours -MarginHours $adaptive.MarginHours
+            if ($a.Hours -lt $back) {
+                Write-Log ('{0}: reads back {1} h for late records, not {2} h (AdaptiveLookback): {3}. The full {2} h are read once a day.' -f $SourceRow.SourceKey, $a.Hours, $back, $a.Reason)
+                $back = $a.Hours
+            }
+            elseif ($adaptive.Enabled -and $a.Would -lt $back) {
+                Write-Log ('{0}: reads back the full {1} h this time, as it does once a day (AdaptiveLookback); the loads after it today read back {2} h.' -f $SourceRow.SourceKey, $back, $a.Would)
+            }
+            elseif (-not $adaptive.Enabled -and $a.Would -lt $back) {
+                Write-Log ('{0}: AdaptiveLookback is off. On, this load would read back {1} h in place of {2} h: {3}.' -f $SourceRow.SourceKey, $a.Would, $back, $a.Reason)
+            }
+        }
+        catch { Write-Log ('{0}: the read-back could not be fitted to how late records arrive ({1}); the full {2} h are read back.' -f $SourceRow.SourceKey, $_.Exception.Message, $back) -Level WARN }
+    }
     $skipTo = if ($SourceRow.SkipToUtc -is [DBNull] -or $null -eq $SourceRow.SkipToUtc) { $null } else { [datetime] $SourceRow.SkipToUtc }
     $range = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays -ExpiryMarginHours $took -NotBeforeUtc $skipTo
     $atBoundary = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $back -BaseLoadedUtc $loaded -MaxLoadHours $chunk -FirstLoadDays $firstDays -NotBeforeUtc $skipTo
@@ -1291,6 +1778,29 @@ FROM audit.Load WHERE SourceKey = @s AND MergedUtc IS NOT NULL ORDER BY RangeEnd
     if (-not $range) {
         Write-Log ('{0}: nothing more to load, the data reaches {1:yyyy-MM-dd HH:mm}Z.' -f $SourceRow.SourceKey, $base)
         return $null
+    }
+    if ($null -ne $mark) {
+        # Never before the retention boundary or the point the source skips to; the end stays as it is, so the load
+        # still brings what a load of its size brings.
+        $reach = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours ([int] [Math]::Ceiling([Math]::Max(0, ([datetime] $base - $mark).TotalHours))) -ExpiryMarginHours $took -NotBeforeUtc $skipTo
+        if ($reach -and $reach.Start -lt $range.Start) {
+            Write-Log ('{0}: starts at {1:yyyy-MM-dd HH:mm}Z, not {2:yyyy-MM-dd HH:mm}Z: a load before it read back less than the full hours (AdaptiveLookback), and late records may lie before where it began.' -f
+                       $SourceRow.SourceKey, $reach.Start, $range.Start)
+            $range.Start = $reach.Start
+        }
+        # What lies before this start is past the boundary or skipped: nothing before it is waited for any more.
+        if ($range.Start -gt $mark) { Save-ReadBackMark -SourceKey $SourceRow.SourceKey -FromUtc $range.Start }
+    }
+    elseif ($back -lt $fullBack) {
+        # Kept before the load exists, and taken away once it is merged and measured with nothing at its edge.
+        $whole = Resolve-LoadRange -BaseEndUtc $base -NowUtc $NowUtc -RetentionCutoffUtc $cutoff -LookbackHours $fullBack -BaseLoadedUtc $loaded -ExpiryMarginHours $took -NotBeforeUtc $skipTo
+        if ($whole -and $whole.Start -lt $range.Start) {
+            try { Save-ReadBackMark -SourceKey $SourceRow.SourceKey -FromUtc $whole.Start }
+            catch {
+                Write-Log ('{0}: where the full read-back would have started could not be kept ({1}), so the full {2} h are read back.' -f $SourceRow.SourceKey, $_.Exception.Message, $fullBack) -Level WARN
+                $range.Start = $whole.Start
+            }
+        }
     }
     # Each record type on its own for a big load: expected from the last load's records an hour, unknown on a first.
     $hours = ($range.End - $range.Start).TotalHours
@@ -1310,7 +1820,7 @@ INSERT INTO audit.Load (SourceKey, RangeStartUtc, RangeEndUtc, Filter, Lanes) OU
     if ($null -eq $base -and $behind -ge 1) {
         Write-Log ('{0}: first load, in pieces sized from what each piece finds; the first is {1:N0} h, to measure the source.' -f $SourceRow.SourceKey, ($range.End - $range.Start).TotalHours)
     }
-    $note = if ($null -eq $base) { if ($firstDays -gt 0) { ", the first load, from $firstDays day(s) back at most (FirstLoadDays)" } else { ', the first load' } } elseif ($range.Start -lt $base) { ', the first {0:N0} h a lookback over data already loaded' -f ($base - $range.Start).TotalHours } else { '' }
+    $note = if ($null -eq $base) { if ($null -ne $skipTo) { ', the first load, from the start set on the source' } elseif ($firstDays -gt 0) { ", the first load, from $firstDays day(s) back at most (FirstLoadDays)" } else { ', the first load' } } elseif ($range.Start -lt $base) { ', the first {0:N0} h a lookback over data already loaded' -f ($base - $range.Start).TotalHours } else { '' }
     if ($behind -ge 1) { $note += ', {0:N0} h more behind it' -f $behind }
     Write-Log ('{0}: new load {1}: {2:yyyy-MM-dd HH:mm}Z -> {3:yyyy-MM-dd HH:mm}Z ({4:N0} h{5}).' -f $SourceRow.SourceKey, $id, $range.Start, $range.End,
                ($range.End - $range.Start).TotalHours, $note)
@@ -1344,10 +1854,30 @@ GROUP BY RecordType ORDER BY N DESC;
 # Main
 # ===========================================================================
 
+function Format-LoadFailure {
+    <#
+        The run's last error when sources did not load: which, and why. It is what the scheduled run keeps as its
+        reason and sends, so it stands on its own: sources with one and the same reason are named together, and each
+        reason is cut so that all of them fit. Failures: Source and Reason. Pure, for the tests.
+    #>
+    param([Parameter(Mandatory)][object[]] $Failures)
+    $byReason = [ordered]@{}
+    foreach ($f in $Failures) {
+        $why = ([string] $f.Reason -replace '\s+', ' ').Trim()
+        if (-not $byReason.Contains($why)) { $byReason[$why] = [System.Collections.Generic.List[string]]::new() }
+        $byReason[$why].Add([string] $f.Source)
+    }
+    $most = [Math]::Max(120, [int] (1200 / $byReason.Count))
+    $lines = foreach ($why in $byReason.Keys) {
+        '{0}: {1}' -f ($byReason[$why] -join ', '), $(if ($why.Length -gt $most) { $why.Substring(0, $most) + '...' } else { $why })
+    }
+    return ('These sources did not load: {0}. Run the same command again; it resumes.' -f (@($Failures | ForEach-Object Source) -join ', ')) + "`n" + (@($lines) -join "`n")
+}
+
 function Invoke-Run {
-    $sources = Get-EnabledSource
+    $sources = @(Get-EnabledSource)   # an array also when no source is on
     $allRows = @((Invoke-Sql -As Table -Sql 'SELECT SourceKey, DisplayName, Services, RecordTypes, Operations, RequiredService, Enabled, SkipToUtc FROM audit.Source').Rows)
-    $failed = [System.Collections.Generic.List[string]]::new()
+    $failed = [System.Collections.Generic.List[object]]::new()
     # One "now" for the whole run: a source is done when it reaches this hour, however long the run takes.
     $runStart = [datetime]::UtcNow
     $deadline = if ($MaxRunHours -gt 0) { $runStart.AddHours($MaxRunHours) } else { $null }
@@ -1402,7 +1932,7 @@ TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE 
                 Complete-Load -SourceRow $s -Load $load
             }
             catch {
-                $failed.Add($s.SourceKey)
+                $failed.Add([pscustomobject]@{ Source = [string] $s.SourceKey; Reason = $_.Exception.Message })
                 $todo.Remove($s)
                 Write-Log ('{0}: {1}' -f $s.SourceKey, $_.Exception.Message) -Level ERROR
                 # Its unfinished load holds the load tables: the other sources wait for the next run.
@@ -1420,7 +1950,7 @@ TRUNCATE TABLE audit.LoadStage; TRUNCATE TABLE audit.LoadWindow; TRUNCATE TABLE 
     if ($script:StopNow) { $stopped = $true }
     if ($stopped) { Clear-StopRequest }
     Show-LoadState
-    if ($failed.Count -gt 0) { throw "These sources did not load: $($failed -join ', '). Run the same command again; it resumes." }
+    if ($failed.Count -gt 0) { throw (Format-LoadFailure -Failures $failed.ToArray()) }
     if ($stopped) { Write-Log 'Stopped as asked. Nothing was lost: run the same command again and it carries on from here.' -Level WARN }
     else { Write-Log 'Load complete.' }
 }

@@ -26,6 +26,11 @@
     marked Confirmed = 0 could not be matched to one and is a hypothesis: the
     first loads show which operations really arrive (Admin > Interactions
     lists every operation held, catalogued or not).
+
+    A row marked Hidden = 1 names an activity the site's lists leave out: it
+    is not offered to tick or to narrow by, and its records are still found,
+    shown under its name and searched by operation name. Shipped so for the
+    web calls of Power Platform connectors.
 */
 SET NOCOUNT ON;
 
@@ -50,6 +55,13 @@ IF OBJECT_ID(N'app.Interaction', N'U') IS NULL
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'app.Interaction') AND name = N'IX_Interaction_Category')
     CREATE INDEX IX_Interaction_Category ON app.Interaction (SourceKey, Category) INCLUDE (Name);
+GO
+/*  Left out of the lists the site offers (the activities of a kind to tick, the activities to narrow results by):
+    for an activity that is a machine's, in numbers that push people's activities off the list. The records are
+    untouched: they are found by any search that matches them, read under the activity's name, and can be searched
+    by operation name. To leave the records themselves out, use an exclusion rule (Admin > Sources). */
+IF COL_LENGTH(N'app.Interaction', N'Hidden') IS NULL
+    ALTER TABLE app.Interaction ADD Hidden BIT NOT NULL CONSTRAINT DF_Interaction_Hidden DEFAULT (0);
 GO
 
 IF OBJECT_ID(N'app.InteractionFilter', N'U') IS NULL
@@ -341,8 +353,81 @@ INSERT INTO @interaction (SourceKey, Operation, Category, Name, Sentence, Confir
 ('CopilotStudio', 'BotComponentUpdate', N'Agent building blocks', N'Changed a topic, tool or knowledge source', N'{User} changed a component of the agent {Item}', 0),
 ('CopilotStudio', 'BotComponentDelete', N'Agent building blocks', N'Removed a topic, tool or knowledge source', N'{User} removed a component from the agent {Item}', 0),
 ('CopilotStudio', 'BotComponentCollectionCreate', N'Agent building blocks', N'Created a component collection', N'{User} created a component collection', 0),
-('CopilotStudio', 'BotComponentCollectionDelete', N'Agent building blocks', N'Deleted a component collection', N'{User} deleted a component collection', 0)
+('CopilotStudio', 'BotComponentCollectionDelete', N'Agent building blocks', N'Deleted a component collection', N'{User} deleted a component collection', 0),
+('PowerPlatform', 'ApiEndpointCallEvent', N'Web calls by connectors', N'Web call made by a connector', NULL, 1),
+('Teams', 'TeamCreated', N'Teams and channels', N'Created a team', NULL, 0),
+('Teams', 'TeamDeleted', N'Teams and channels', N'Deleted a team', NULL, 0),
+('Teams', 'TeamSettingChanged', N'Teams and channels', N'Changed a team''s settings', NULL, 0),
+('Teams', 'MemberAdded', N'Teams and channels', N'Added a member', NULL, 0),
+('Teams', 'MemberRemoved', N'Teams and channels', N'Removed a member', NULL, 0),
+('Teams', 'MemberRoleChanged', N'Teams and channels', N'Changed a member''s role', NULL, 0),
+('Teams', 'ChannelAdded', N'Teams and channels', N'Added a channel', NULL, 0),
+('Teams', 'ChannelDeleted', N'Teams and channels', N'Deleted a channel', NULL, 0),
+('Teams', 'ChannelSettingChanged', N'Teams and channels', N'Changed a channel''s settings', NULL, 0),
+('Teams', 'TeamsSessionStarted', N'Meetings and sign-ins', N'Signed in to Teams', NULL, 0),
+('Teams', 'MessagesListed', N'Chats and messages', N'Listed messages through an app or script', NULL, 0),
+('Teams', 'MessageRead', N'Chats and messages', N'Read a message through an app or script', NULL, 0),
+('Teams', 'MessageReadReceiptReceived', N'Chats and messages', N'Got a read receipt', NULL, 0),
+('Teams', 'ReactedToMessage', N'Chats and messages', N'Reacted to a message', NULL, 0),
+('Teams', 'MeetingDetail', N'Meetings and sign-ins', N'Meeting held', NULL, 0),
+('Teams', 'MeetingParticipantDetail', N'Meetings and sign-ins', N'Took part in a meeting', NULL, 0),
+('Teams', 'ChatCreated', N'Chats and messages', N'Started a chat', NULL, 0),
+('Teams', 'MessageSent', N'Chats and messages', N'Sent a message', NULL, 0),
+('Teams', 'MessageUpdated', N'Chats and messages', N'Edited a message', NULL, 0),
+('Teams', 'MessageDeleted', N'Chats and messages', N'Deleted a message', NULL, 0),
+('Teams', 'MessageCreatedHasLink', N'Chats and messages', N'Sent a message with a link', NULL, 0),
+('Teams', 'AppInstalled', N'Apps, tabs and connectors', N'Installed an app', NULL, 0),
+('Teams', 'BotAddedToTeam', N'Apps, tabs and connectors', N'Added a bot to a team', NULL, 0),
+('Teams', 'TabAdded', N'Apps, tabs and connectors', N'Added a tab', NULL, 0),
+('Teams', 'ConnectorAdded', N'Apps, tabs and connectors', N'Added a connector', NULL, 0),
+('Exchange', 'MailItemsAccessed', N'Mail read', N'Mail read or synchronized', NULL, 0),
+('Exchange', 'Send', N'Mail sent and changed', N'Sent a message', NULL, 0),
+('Exchange', 'SendAs', N'Mail sent and changed', N'Sent a message as another mailbox', NULL, 0),
+('Exchange', 'SendOnBehalf', N'Mail sent and changed', N'Sent a message on behalf of another mailbox', NULL, 0),
+('Exchange', 'Create', N'Mail sent and changed', N'Created an item', NULL, 0),
+('Exchange', 'Update', N'Mail sent and changed', N'Changed an item', NULL, 0),
+('Exchange', 'Copy', N'Mail sent and changed', N'Copied an item to another folder', NULL, 0),
+('Exchange', 'Move', N'Mail sent and changed', N'Moved an item to another folder', NULL, 0),
+('Exchange', 'MoveToDeletedItems', N'Mail sent and changed', N'Moved an item to Deleted Items', NULL, 0),
+('Exchange', 'SoftDelete', N'Mail sent and changed', N'Deleted an item from Deleted Items', NULL, 0),
+('Exchange', 'HardDelete', N'Mail sent and changed', N'Purged an item', NULL, 0),
+('Exchange', 'MailboxLogin', N'Mailbox access and rules', N'Signed in to a mailbox', NULL, 0),
+('Exchange', 'New-InboxRule', N'Mailbox access and rules', N'Created an inbox rule', NULL, 0),
+('Exchange', 'Set-InboxRule', N'Mailbox access and rules', N'Changed an inbox rule', NULL, 0),
+('Exchange', 'Remove-InboxRule', N'Mailbox access and rules', N'Removed an inbox rule', NULL, 0),
+('Exchange', 'UpdateInboxRules', N'Mailbox access and rules', N'Changed inbox rules from a mail app', NULL, 0),
+('Exchange', 'Add-MailboxPermission', N'Mailbox access and rules', N'Gave someone access to a mailbox', NULL, 0),
+('Exchange', 'Remove-MailboxPermission', N'Mailbox access and rules', N'Removed someone''s access to a mailbox', NULL, 0),
+('Exchange', 'AddFolderPermissions', N'Mailbox access and rules', N'Gave someone access to a folder', NULL, 0),
+('Exchange', 'Set-Mailbox', N'Mailbox access and rules', N'Changed a mailbox''s settings', NULL, 0),
+('Entra', 'UserLoggedIn', N'Sign-ins', N'Signed in', NULL, 0),
+('Entra', 'UserLoginFailed', N'Sign-ins', N'Sign-in failed', NULL, 0),
+('Entra', 'Add user.', N'Users and groups', N'Created a user', NULL, 0),
+('Entra', 'Update user.', N'Users and groups', N'Changed a user', NULL, 0),
+('Entra', 'Delete user.', N'Users and groups', N'Deleted a user', NULL, 0),
+('Entra', 'Reset user password.', N'Users and groups', N'Reset a user''s password', NULL, 0),
+('Entra', 'Change user password.', N'Users and groups', N'Changed their password', NULL, 0),
+('Entra', 'Change user license.', N'Users and groups', N'Changed a user''s licenses', NULL, 0),
+('Entra', 'Add group.', N'Users and groups', N'Created a group', NULL, 0),
+('Entra', 'Delete group.', N'Users and groups', N'Deleted a group', NULL, 0),
+('Entra', 'Add member to group.', N'Users and groups', N'Added a member to a group', NULL, 0),
+('Entra', 'Remove member from group.', N'Users and groups', N'Removed a member from a group', NULL, 0),
+('Entra', 'Add member to role.', N'Roles and applications', N'Gave someone a directory role', NULL, 0),
+('Entra', 'Remove member from role.', N'Roles and applications', N'Took a directory role away', NULL, 0),
+('Entra', 'Add application.', N'Roles and applications', N'Registered an application', NULL, 0),
+('Entra', 'Update application.', N'Roles and applications', N'Changed an application', NULL, 0),
+('Entra', 'Add service principal.', N'Roles and applications', N'Added an enterprise application', NULL, 0),
+('Entra', 'Consent to application.', N'Roles and applications', N'Consented to an application', NULL, 0),
+('Entra', 'Add delegated permission grant.', N'Roles and applications', N'Granted an application delegated permissions', NULL, 0),
+('Entra', 'Add app role assignment to service principal.', N'Roles and applications', N'Granted an application its own permissions', NULL, 0)
 ;
+
+/*  OneDrive records carry the operations of SharePoint's files, sharing, sync and labels: the same names, on a
+    personal site. The OneDrive source reads them with SharePoint's wording. */
+INSERT INTO @interaction (SourceKey, Operation, Category, Name, Sentence, Confirmed)
+SELECT 'OneDrive', i.Operation, i.Category, i.Name, i.Sentence, i.Confirmed
+FROM @interaction AS i
+WHERE i.SourceKey = 'SharePoint' AND i.Category IN (N'Files and folders', N'Sharing and access', N'Sync', N'Labels and policy');
 
 MERGE app.Interaction AS t
 USING @interaction AS s ON t.SourceKey = s.SourceKey AND t.Operation = s.Operation
@@ -350,6 +435,14 @@ WHEN MATCHED AND t.Edited = 0 AND (t.Category <> s.Category OR t.Name <> s.Name 
     THEN UPDATE SET Category = s.Category, Name = s.Name, Sentence = s.Sentence, Confirmed = s.Confirmed, UpdatedUtc = SYSUTCDATETIME(), UpdatedBy = N'catalog'
 WHEN NOT MATCHED BY TARGET
     THEN INSERT (SourceKey, Operation, Category, Name, Sentence, Confirmed) VALUES (s.SourceKey, s.Operation, s.Category, s.Name, s.Sentence, s.Confirmed);
+
+/*  The activities the site's lists leave out. A row nobody has edited is marked; one an administrator named or
+    changed (Edited = 1) is left as they set it. To offer one again:
+    UPDATE app.Interaction SET Hidden = 0, Edited = 1 WHERE SourceKey = 'PowerPlatform' AND Operation = 'ApiEndpointCallEvent'; */
+UPDATE i SET Hidden = 1
+FROM app.Interaction AS i
+WHERE i.Edited = 0 AND i.Hidden = 0
+  AND ((i.SourceKey = 'PowerPlatform' AND i.Operation = 'ApiEndpointCallEvent'));
 
 DECLARE @filter TABLE (SourceKey VARCHAR(32) NOT NULL, Category NVARCHAR(100) NOT NULL, Label NVARCHAR(100) NOT NULL,
                        Element NVARCHAR(1200) COLLATE Latin1_General_100_BIN2 NOT NULL, Match VARCHAR(16) NOT NULL,
@@ -461,8 +554,18 @@ INSERT INTO @filter (SourceKey, Category, Label, Element, Match, SortOrder, Conf
 ('PowerBI', N'', N'Browser or app', N'UserAgent', 'contains', 900, 1),
 ('PowerBI', N'', N'Workspace', N'WorkSpaceName', 'prefix', 900, 1),
 ('PowerPlatform', N'', N'Any detail', N'PropertyCollection[].Value', 'contains', 900, 1),
-('Dataverse', N'', N'Table', N'EntityName', 'exact', 900, 1)
+('Dataverse', N'', N'Table', N'EntityName', 'exact', 900, 1),
+('Teams', N'', N'Team', N'TeamName', 'prefix', 900, 0),
+('Teams', N'', N'Channel', N'ChannelName', 'prefix', 910, 0),
+('Exchange', N'', N'Mailbox', N'MailboxOwnerUPN', 'prefix', 900, 0),
+('Exchange', N'', N'Mail app', N'ClientInfoString', 'contains', 910, 0)
 ;
+
+/* OneDrive's filters are SharePoint's, for the kinds of activity the two share and for every kind. */
+INSERT INTO @filter (SourceKey, Category, Label, Element, Match, SortOrder, Confirmed)
+SELECT 'OneDrive', f.Category, f.Label, f.Element, f.Match, f.SortOrder, f.Confirmed
+FROM @filter AS f
+WHERE f.SourceKey = 'SharePoint' AND f.Category IN (N'', N'Files and folders', N'Sharing and access', N'Sync', N'Labels and policy');
 
 MERGE app.InteractionFilter AS t
 USING @filter AS s ON t.SourceKey = s.SourceKey AND t.Category = s.Category AND t.Label = s.Label

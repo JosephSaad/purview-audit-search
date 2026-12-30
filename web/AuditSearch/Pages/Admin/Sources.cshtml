@@ -6,19 +6,57 @@
 <h1>Sources and retention</h1>
 <partial name="_Messages" />
 
+@if (Model.Confirm is { } c)
+{
+    <section class="panel" aria-labelledby="confirm">
+        <h2 id="confirm">Delete the older records of @c.What?</h2>
+        <p><strong>Nothing is saved yet.</strong> @(c.Key is null ? "Records are" : $"{c.What} is") kept @c.Was days now. With @c.Days days, the next purge deletes for good every @(c.Key is null ? "" : c.What + " ")record older than <strong>@Model.Zone.Show(c.CutoffUtc)</strong>:
+            @if (c.Past is null) { <text>how many could not be counted just now.</text> }
+            else if (c.Past.Count == 0) { <text>none is held today, by the daily counts.</text> }
+            else { <text><strong>about @c.Records.ToString("N0")</strong> held today.</text> }
+        </p>
+        @if (c.Key is null && c.Past is { Count: > 0 } past)
+        {
+            <ul>
+                @foreach (var p in past) { <li>@(Model.Sources.FirstOrDefault(s => s.SourceKey == p.SourceKey)?.DisplayName ?? p.SourceKey): about @p.Records.ToString("N0")</li> }
+            </ul>
+        }
+        <p>The purge runs at the end of the next pipeline run. Deleted records do not come back, even if the days are raised again later.</p>
+        <form method="post" asp-page-handler="@(c.Key is null ? "Retention" : "SourceRetention")" class="inline">
+            @if (c.Key is not null) { <input type="hidden" name="key" value="@c.Key" /> }
+            <input type="hidden" name="days" value="@c.Days" />
+            <input type="hidden" name="confirm" value="@c.Days" />
+            <input type="hidden" name="was" value="@c.Was" />
+            @if (c.Over)
+            {
+                <input type="hidden" name="over" value="true" />
+                <input type="hidden" name="reason" value="@c.Reason" />
+            }
+            <button type="submit" class="danger">Keep @c.Days days and delete the older records</button>
+            <a asp-page="/Admin/Sources">Change nothing</a>
+        </form>
+    </section>
+}
+
 <h2>Retention</h2>
 <form method="post" asp-page-handler="Retention" class="inline">
     <label>Keep records for <input type="number" name="days" value="@Model.RetentionDays" min="1" max="180" required /> days</label>
+    <label class="override"><input type="checkbox" name="over" value="true" /> Override the limit of @AuditSearch.Pages.Admin.SourcesModel.IntakeRetentionDays days</label>
+    <label>Reason for the override <input name="reason" maxlength="400" class="wide" /></label>
     <button type="submit">Save</button>
 </form>
-<p class="hint">Counted from each record's own time, in UTC. A record older than this is not loaded, is not shown by any search, and is deleted by the next run. Shortening it takes effect on what is shown at once.</p>
+<p class="hint">Counted from each record's own time, in UTC. A record older than this is not loaded, is not shown by any search, and is deleted for good by the next run. A shorter value is not saved at once: you see about how many records it deletes, and confirm it. This is the longest any source is kept: a source can be kept shorter in the table below, never longer.</p>
+<p class="hint">The intake rule: up to @AuditSearch.Pages.Admin.SourcesModel.IntakeRetentionDays days needs nothing more. A new value above that needs the box ticked and a reason, and both are written to the access log. A value already above it@(Model.RetentionDays > AuditSearch.Pages.Admin.SourcesModel.IntakeRetentionDays ? $" (this database keeps {Model.RetentionDays} days)" : "") stays as it is and can be saved again unchanged.</p>
 
 <h2>First load</h2>
 <form method="post" asp-page-handler="FirstLoad" class="inline">
     <label>Start a source's first load <input type="number" name="days" value="@Model.FirstLoadDays" min="0" max="180" required /> days back</label>
+    <label class="override"><input type="checkbox" name="over" value="true" /> Override the limit of @AuditSearch.Pages.Admin.SourcesModel.IntakeFirstLoadDays days</label>
+    <label>Reason for the override <input name="reason" maxlength="400" class="wide" /></label>
     <button type="submit">Save</button>
 </form>
-<p class="hint">For a source that has never been loaded, including one added later. 0 starts at the retention boundary. With 30, the first load reads the last 30 days, and records then build up day by day until they reach the retention above. A source already loaded is not changed: it carries on from where its data ends.</p>
+<p class="hint">For a source that has never been loaded, including one added later. 0 starts at the retention boundary. With 7, the first load reads the last 7 days, and records then build up day by day until they reach the retention above. A source already loaded is not changed: it carries on from where its data ends. A source switched on below that has never been loaded starts @AuditSearch.Pages.Admin.SourcesModel.IntakeFirstLoadDays days back at most, even where this says more; to start one source further back, a database owner runs tools\Set-AuditSearchSource.ps1 with -StartDaysBack.</p>
+<p class="hint">The intake rule: a first load reaches back @AuditSearch.Pages.Admin.SourcesModel.IntakeFirstLoadDays days at most. A new value that reaches further (a larger number, or 0 where records are kept longer than that) needs the box ticked and a reason, and both are written to the access log. The value already stored can be saved again unchanged.</p>
 
 <h2>Time zone shown</h2>
 <form method="post" asp-page-handler="Zone" class="inline">
@@ -28,10 +66,10 @@
 <p class="hint">A Windows zone name, such as Eastern Standard Time. It changes what pages and exports show; records are stored in UTC.</p>
 
 <h2>Sources</h2>
-<p class="hint">Each source is one audit search filter. Switching one off stops its loads; what is held stays until it ages out. Some activity on personal (OneDrive) sites comes labelled with the SharePoint service, so a source can leave out the records of personal sites (an address on the tenant's -my.sharepoint host) by itself; a change applies from its next load.</p>
+<p class="hint">Each source is one audit search filter. Switching one off stops its loads; what is held stays until it ages out. Switching on a source that has never been loaded starts its first load @AuditSearch.Pages.Admin.SourcesModel.IntakeFirstLoadDays days back; it then takes its share of the day's audit searches and of the disk, and Exchange and Entra ID are large in most tenants. "Days kept" is the source's own retention: blank keeps its records as long as the database's @Model.RetentionDays days; a number keeps them shorter, never longer. Records older than that are deleted for good, so a shorter number asks you to confirm it first. Some activity on personal (OneDrive) sites comes labelled with the SharePoint service, so a source can leave out the records of personal sites (an address on the tenant's -my.sharepoint host) by itself; a change applies from its next load.</p>
 <div class="tablewrap">
 <table>
-    <thead><tr><th scope="col">Source</th><th scope="col">What it asks Purview for</th><th scope="col">Kept only when the service is</th><th scope="col">Personal (OneDrive) sites</th><th scope="col">State</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
+    <thead><tr><th scope="col">Source</th><th scope="col">What it asks Purview for</th><th scope="col">Kept only when the service is</th><th scope="col">Personal (OneDrive) sites</th><th scope="col">Days kept</th><th scope="col">State</th><th scope="col"><span class="sr">Change</span></th></tr></thead>
     <tbody>
     @foreach (var s in Model.Sources)
     {
@@ -51,7 +89,15 @@
                     <button type="submit" class="quiet">@(s.ExcludePersonalSites ? "Keep them" : "Leave them out")</button>
                 </form>
             </td>
-            <td>@(s.Enabled ? "On" : "Off")</td>
+            <td>
+                <form method="post" asp-page-handler="SourceRetention" class="setting">
+                    <input type="hidden" name="key" value="@s.SourceKey" />
+                    <input type="number" name="days" value="@s.RetentionDays" min="1" max="180" placeholder="@Model.RetentionDays" aria-label="Days @s.DisplayName is kept; blank for the database's @Model.RetentionDays" />
+                    <button type="submit" class="quiet">Save</button>
+                </form>
+                <span class="hint">@(s.RetentionDays is null ? $"The database's: {Model.RetentionDays} days" : s.RetentionDays >= Model.RetentionDays ? $"Kept {Model.RetentionDays} days: its own {s.RetentionDays} is not shorter than the database's" : $"Kept {s.RetentionDays} days, not the database's {Model.RetentionDays}"). Fewer days: its older records are deleted for good.</span>
+            </td>
+            <td>@(s.Enabled ? "On" : "Off")@(!s.Enabled && !s.EverMerged ? ", never loaded" : "")</td>
             <td>
                 <form method="post" asp-page-handler="Source">
                     <input type="hidden" name="key" value="@s.SourceKey" />

@@ -2,7 +2,8 @@
 
 Loads Microsoft Purview audit records for **SharePoint** (OneDrive left out) and **Power Platform** (Power BI,
 Power Apps, Power Automate, Power Pages, Copilot Studio, Dataverse and Power Platform administration) into SQL
-Server, keeps them for **180 days** (six months, as long as Purview itself keeps them), and gives named people a web page to search them.
+Server, keeps them for **30 days** unless you ask for more (up to 180, as long as Purview itself keeps them), and
+gives named people a web page to search them. OneDrive, Teams, Exchange and Entra ID are built in too, switched off.
 
 - **The raw record is kept.** Every record's full JSON is stored as Purview returned it, compressed, beside the
   columns the search uses.
@@ -12,8 +13,9 @@ Server, keeps them for **180 days** (six months, as long as Purview itself keeps
   per item (`shred.SharePoint__ExtendedProperties`). When a load brings a value or list not seen before, its
   column or table is added before that load is merged. Any value can be searched by its path.
 - **Nothing is stored twice.** One row per Purview record id, enforced by the merge and by a unique index.
-- **180 days, then gone.** One setting (`RetentionDays`) decides what the load accepts, what the purge deletes and
-  what a search can return. Retention is counted from the time of the event, in UTC.
+- **30 days, then gone.** One setting (`RetentionDays`: 30 in a new database, 180 at most) decides what the load
+  accepts, what the purge deletes and what a search can return. A source can be kept for fewer days than that.
+  Retention is counted from the time of the event, in UTC.
 - **Searches are logged.** Every search, record opened and export is written to an access log before the result
   is shown. When the log cannot be written, the page is not served.
 
@@ -33,12 +35,17 @@ It is built on the framework of copilot-audit-backfill
 | `sql/Create-AuditSearchCatalog.sql` | The activities, their kinds and sentences, the refine rows each kind offers, and the labels for values |
 | `web/Install-AuditSearchSite.ps1` | Installs or updates the site on IIS |
 | `tools/Set-AuditSearchSource.ps1` | Lists the sources; adds or changes one |
+| `tools/Update-AuditSearchJobServer.ps1`, `tools/Test-AuditSearchSignIn.ps1` | Upgrades the job server's scripts; checks the load's sign-in |
+| `tools/Stop-AuditSearchPurge.ps1` | Asks a running purge to stop after the batch in hand |
+| `tools/Convert-AuditSearchToDaily.ps1`, `tools/Set-AuditSearchIndexes.ps1`, `tools/Convert-AuditSearchFieldTable.ps1` | Storage of a large database: split it by day, drop indexes nobody uses, keep a field table as a columnstore. Each reports first and changes nothing until told to |
+| `tools/measure/` | Scripts that measure loads, storage and use ([operations](docs/OPERATIONS.md), "Measuring") |
 | `tests/`, `web/AuditSearch.Tests/` | Tests |
 | `docs/` | [Deployment](docs/DEPLOYMENT.md), [what is retrieved and how to add to it](docs/SOURCES.md), [operations](docs/OPERATIONS.md), [decisions](docs/DECISIONS.md) |
 
 ## The sources
 
-Each source is one row of `audit.Source` and one audit-search filter. Turn one off in **Admin > Sources**.
+Each source is one row of `audit.Source` and one audit-search filter. Turn one on or off in **Admin > Sources**,
+where each can also be kept for fewer days than the rest. Load and alert settings are in **Admin > Load settings**.
 [docs/SOURCES.md](docs/SOURCES.md) lists the interactions each one holds and how to add a workload.
 
 | Source | Search filter | Kept |
@@ -48,6 +55,7 @@ Each source is one row of `audit.Source` and one audit-search filter. Turn one o
 | Power Platform | record types for Power Apps, Power Automate, Power Pages and Power Platform administration | All |
 | Dataverse | record type `CRM` | All |
 | Copilot Studio | 14 named operations (`BotCreate`, `BotDelete`, `BotUpdateOperation-BotPublish` …) | All |
+| OneDrive, Teams, Exchange, Entra ID (**switched off**) | service `OneDrive`, `MicrosoftTeams`, `Exchange`, `AzureActiveDirectory`, one source each | Records of exactly that service. Read [docs/SOURCES.md](docs/SOURCES.md) before switching on Exchange or Entra ID: both are large in most tenants. |
 
 ## Install, in short
 
@@ -78,12 +86,13 @@ has the prerequisites and each step.
 
 ## Status
 
-Built for volume: the first load brings in six months oldest first, in loads of about 5 million records, so a
-tenant with hundreds of millions of records is loaded over days without one unbounded transaction.
+Built for volume: a first load, 7 days or six months, comes in oldest first, in loads of about 5 million records, so
+a tenant with hundreds of millions of records is loaded over days without one unbounded transaction.
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) has the sizing and how long the first load takes.
 
 Version 1.1.1 has been installed on one computer, loading a small tenant with delegated sign-in, with the site on
 IIS. The engine, the site's rules and the installers' decisions are tested, and CI installs the database on SQL
-Server Express and the site on IIS on every push. Nothing has run with an app registration, as a scheduled task,
-on a domain or at volume. [CHANGELOG.md](CHANGELOG.md) lists what was checked and what was not, under "Known limits".
+Server Express and the site on IIS on every push. One installation's first load, 237 million records held, was
+measured for 1.1.17. Nothing in 1.2.0 has run against a live tenant or at that size. [CHANGELOG.md](CHANGELOG.md)
+lists what was checked and what was not, under "Known limits".
 Read it before the first install.

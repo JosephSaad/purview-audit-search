@@ -11,12 +11,14 @@
     var facets = Model.Result?.Facets ?? [];
     int CountOf(string? source, string op) => facets.Where(f => f.Dimension == "Interaction" && f.SourceKey == source && f.Value == op).Sum(f => f.Records);
     var choices = Model.FieldChoices();
+    var chosenSources = q.AllSources();
+    var types = Model.TypeChoices();
     var kindItems = q.Source is not null && q.Category is not null && q.Category != Catalog.OtherCategoryCode
-        ? cat.Interactions.Where(i => i.SourceKey == q.Source && i.Category == q.Category).OrderBy(i => i.Name).ToList()
+        ? cat.Interactions.Where(i => i.SourceKey == q.Source && i.Category == q.Category && (!i.Hidden || q.Ops.Contains(i.Operation))).OrderBy(i => i.Name).ToList()
         : [];
 }
 <h1>Search</h1>
-<p class="lede">What people did in SharePoint and Power Platform, in plain words. Records are kept @Model.RetentionDays days. Times are @Model.Zone.Name.</p>
+<p class="lede">What people did in Microsoft 365, in plain words. @(await HttpContext.RequestServices.GetRequiredService<AdminData>().KeptSentenceAsync(Model.RetentionDays)) Times are @Model.Zone.Name.</p>
 @if (Model.Held.Count > 0)
 {
     <p class="held">Held now:
@@ -31,6 +33,10 @@
 @if (Model.Message is not null)
 {
     <p class="notice" role="status">@Model.Message</p>
+}
+@if (Model.DatesNote is not null)
+{
+    <p class="notice" role="status">@Model.DatesNote</p>
 }
 
 @if (!Model.Run)
@@ -75,6 +81,19 @@ else
         <span class="hint">My exports has the results as a file when it is done.</span>
         <a asp-page="/Index" asp-all-route-data="Model.Route()" asp-route-run="1" asp-route-wait="true">Run it here anyway</a>
     </form>
+}
+
+@if (Model.KeywordNotRun)
+{
+    <p class="notice" role="status">This search was not run here. Keyword Search looks for “@q.Keyword” in the whole of every record in the time range that the other filters leave, and no index helps it, so it runs in the background only. Run it in the background: My exports has the records found as a file when it is done. A workload, a user, an activity or a shorter time range makes it quicker.</p>
+    <span class="export">Run it in the background:</span>
+    <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route()" class="inline-form">
+        <button type="submit">summary and fields</button>
+    </form>
+    <form method="post" asp-page="/Index" asp-page-handler="QueueExport" asp-all-route-data="Model.Route(raw: true)" class="inline-form">
+        <button type="submit" class="quiet">with raw JSON</button>
+    </form>
+    <span class="hint">(up to @Model.MaxExport.ToString("N0") rows; @Model.MaxExportRaw.ToString("N0") with raw JSON)</span>
 }
 
 @if (Model.Error is not null)
@@ -124,24 +143,25 @@ else
             </span>
             <input type="hidden" name="From0" value="@Local(q.From)" />
             <input type="hidden" name="To0" value="@Local(q.To)" />
+            @* The dates above were filled in by the site, not chosen: sent back as they are, they are filled in again from now. *@
+            @if (Model.DatesFilledIn) { <input type="hidden" name="Auto" value="1" /> }
         </div>
-        <p class="hint">Set Start and End, or pick a time range such as "Last 7 days" and leave the dates as they are. Dates you change are always the ones searched: Time range becomes "Custom". The search stops just before the End time, so for the whole of a day choose the next day at 00:00.</p>
+        <p class="hint">Set Start and End, or pick a time range such as "Last 7 days" and leave the dates as they are. Dates you change are always the ones searched: Time range becomes "Custom". The search stops just before the End time, so for the whole of a day choose the next day at 00:00.@(Model.DatesFilledIn ? " The dates filled in here are the last 24 hours: left as they are, they are moved up to the time you search, and the page says so." : "")</p>
     </fieldset>
 
     <fieldset class="band">
         <legend>What happened</legend>
+        <div class="choices" role="group" aria-labelledby="workloads-name">
+            <span class="groupname" id="workloads-name">Workloads</span>
+            @for (var si = 0; si < Model.Sources.Count; si++)
+            {
+                var s = Model.Sources[si];
+                <label class="check"><input type="checkbox" name="Source" value="@s.SourceKey" data-n="@(si + 1)" checked="@chosenSources.Contains(s.SourceKey)" /> @s.DisplayName</label>
+            }
+            <span class="hint">Tick one workload or several; none ticked searches all workloads.</span>
+        </div>
         <div class="row">
-            <label>Workloads
-                <select name="Source">
-                    <option value="">All workloads</option>
-                    @for (var si = 0; si < Model.Sources.Count; si++)
-                    {
-                        var s = Model.Sources[si];
-                        <option value="@s.SourceKey" data-n="@(si + 1)" selected="@(s.SourceKey == q.Source)">@s.DisplayName</option>
-                    }
-                </select>
-            </label>
-            @* Every workload's groups are sent; the style sheet shows only the chosen workload's (no script), by data-n. *@
+            @* Every workload's groups are sent; the style sheet shows only those of the workloads ticked (no script), by data-n. *@
             <label>Activities - friendly names
                 <select name="Kind">
                     <option value="">All activities</option>
@@ -180,25 +200,49 @@ else
             <div class="choices" role="group" aria-label="Activities chosen">
                 @foreach (var op in q.Ops)
                 {
-                    <label class="check"><input type="checkbox" name="Ops" value="@op" checked /> @cat.NameOf(q.Source, op)</label>
+                    <label class="check"><input type="checkbox" name="Ops" value="@op" checked /> @Model.ActivityName(op)</label>
                 }
             </div>
         }
         else
         {
-            <p class="hint">Choose a group of activities and search, and its activities are listed here to tick.</p>
+            <p class="hint">Choose a group of activities and search, and its activities are listed here to tick.@(chosenSources.Count > 1 ? " With several workloads ticked, a group finds the activities of that name in each of them." : "")</p>
         }
     </fieldset>
+
+    <details class="band" open="@(q.RecordTypes.Count > 0)">
+        <summary>Record types</summary>
+        @if (types.Count == 0)
+        {
+            <p class="hint">No record type can be listed yet: no record is held, or the database has not answered. The search runs without this filter.</p>
+        }
+        else
+        {
+            @* Every type held is sent, with the numbers of the workloads that hold it; the style sheet shows those of the workloads ticked. *@
+            <p class="hint">Tick the record types to find; none ticked finds every type. The list holds the types of the workloads ticked above, by Purview's own names, with the records held of each.</p>
+            <div class="choices" role="group" aria-label="Record types">
+                @foreach (var t in types)
+                {
+                    <label class="check@(t.Workloads.Length > 0 ? " rt" : "")" data-w="@t.Workloads"><input type="checkbox" name="RecordTypes" value="@t.RecordType" checked="@t.Chosen" /> @t.RecordType @if (t.Records > 0) { <span class="count">@t.Records.ToString("N0")</span> }</label>
+                }
+            </div>
+        }
+    </details>
 
     <fieldset class="band">
         <legend>Who and where</legend>
         <div class="row">
-            <label>Users <input name="User" value="@q.User" placeholder="ann@contoso.com, or ann*" maxlength="512" /></label>
+            <label>Users <input name="User" value="@q.User" placeholder="ann@contoso.com, ben@contoso.com; or ann*" maxlength="4000" /></label>
             <label>Item name <input name="Item" value="@q.Item" placeholder="Budget.xlsx, or Budget*" maxlength="400" /></label>
             <label>Site, workspace, or environment <input name="Location" value="@(q.Location ?? q.Environment)" placeholder="Address or name" maxlength="1000" /></label>
             <label>IP address <input name="ClientIp" value="@q.ClientIp" maxlength="128" /></label>
         </div>
-        <p class="hint">These match exactly; end a value with * to match what starts with it. For a place, give a SharePoint site's address (https://contoso.sharepoint.com/sites/finance), a Power BI workspace or environment by name, or a Dataverse environment's address (https://contoso.crm.dynamics.com), which may be copied from any of its pages.</p>
+        @if (q.UserIs is not null)
+        {
+            @* A name from a result that the Users box cannot hold: kept while ticked, and searched exactly as it is. *@
+            <label class="check"><input type="checkbox" name="UserIs" value="@q.UserIs" checked /> The user named exactly <strong>@q.UserIs</strong></label>
+        }
+        <p class="hint">These match exactly; end a value with * to match what starts with it. Users takes several whole names separated by commas and finds any of them; a name ending in * is searched alone. For a place, give a SharePoint site's address (https://contoso.sharepoint.com/sites/finance), a Power BI workspace or environment by name, or a Dataverse environment's address (https://contoso.crm.dynamics.com), which may be copied from any of its pages.</p>
     </fieldset>
 
     <details class="band refineband" open="@(q.F.Count > 0)">
@@ -245,14 +289,15 @@ else
         <p class="hint">Every row must hold. A value in a list (several people shared with, several details) matches when any item has it. "Is more than" and "is before" compare numbers, or dates such as 2026-03-01T14:00Z. Search again to get more empty rows, up to @SearchCriteria.MaxFilters.</p>
     </details>
 
-    <details class="band" open="@(q.Operation is not null || q.ObjectContains is not null || q.RecordId is not null)">
+    <details class="band" open="@(q.Operation is not null || q.ObjectContains is not null || q.RecordId is not null || q.Keyword is not null)">
         <summary>By Purview's own terms</summary>
         <div class="row">
             <label>Activities - operation names <input name="Operation" value="@q.Operation" placeholder="Enter operation values, separated by commas" maxlength="4000" /></label>
             <label>ObjectId (File, folder, or site) <input name="ObjectContains" value="@q.ObjectContains" placeholder="All or part of the name of a file, folder or site" maxlength="400" /></label>
             <label>Record ID <input name="RecordId" value="@q.RecordId" maxlength="64" /></label>
+            <label>Keyword Search <input name="Keyword" value="@q.Keyword" placeholder="Text anywhere in the record" maxlength="150" /></label>
         </div>
-        <p class="hint">An operation name can also end in *, on its own: File* finds every name that starts with File. ObjectId reads every record the other filters leave: pair it with a short time range.</p>
+        <p class="hint">An operation name can also end in *, on its own: File* finds every name that starts with File. ObjectId reads every record the other filters leave: pair it with a short time range. Keyword Search finds the text anywhere in the record, in any letter case. It reads the whole of every record the other filters leave, so it runs in the background only, as an export, and over a time range of at most @Model.KeywordMaxDays days.</p>
     </details>
 
     <div class="row">
@@ -333,7 +378,7 @@ else
                     <p class="hint">Counted over the latest @res.Facets[0].Sampled.ToString("N0") matches.</p>
                 }
                 @{
-                    var acts = facets.Where(f => f.Dimension == "Interaction").ToList();
+                    var acts = facets.Where(f => f.Dimension == "Interaction" && cat.Find(f.SourceKey, f.Value)?.Hidden != true).ToList();
                     var kinds = acts.GroupBy(f => (f.SourceKey, Kind: cat.CategoryOf(f.SourceKey, f.Value))).OrderByDescending(g => g.Sum(f => f.Records)).ToList();
                 }
                 @if (q.Category is null && kinds.Count > 1)
@@ -364,7 +409,7 @@ else
                     <ul>
                         @foreach (var f in people)
                         {
-                            <li><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.User = f.Value))">@f.Value</a> <span class="count">@f.Records.ToString("N0")</span></li>
+                            <li><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.OnlyUser(f.Value)))">@f.Value</a> <span class="count">@f.Records.ToString("N0")</span></li>
                         }
                     </ul>
                 }
@@ -375,7 +420,8 @@ else
                     <ul>
                         @foreach (var f in places)
                         {
-                            <li class="wrap"><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.Location = f.Value))" title="@f.Value">@Plain.Place(f.Value)</a> <span class="count">@f.Records.ToString("N0")</span></li>
+                            @* An environment is said by its address where a record on this page names it; the link still narrows by the name the records are indexed by. *@
+                            <li class="wrap"><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.Location = f.Value))" title="@f.Value">@Plain.Place(Model.AddressOf(f.Value) ?? f.Value)</a> <span class="count">@f.Records.ToString("N0")</span></li>
                         }
                     </ul>
                 }
@@ -387,10 +433,10 @@ else
                         <div class="when nowrap">@Model.Zone.Show(row.CreatedUtc)</div>
                         <div class="what">
                             <span class="tag" title="Operation name: @row.Operation">@cat.NameOf(row.SourceKey, row.Operation)</span>
-                            <span class="sentence">@cat.Sentence(row)</span>
+                            <span class="sentence">@cat.Sentence(row, placeByAddress: true)</span>
                             <div class="meta">
                                 @Model.SourceName(row.SourceKey)
-                                @if (row.UserId is not null) { <text> · </text><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.User = row.UserId))" title="Only this user">only this user</a> }
+                                @if (row.UserId is not null) { <text> · </text><a asp-page="/Index" asp-all-route-data="IndexModel.RouteOf(q.With(c => c.OnlyUser(row.UserId)))" title="Only this user">only this user</a> }
                                 @if (row.ClientIp is not null) { <text> · from </text>@row.ClientIp }
                                 @if (row.ResultStatus is not null && row.ResultStatus != "Succeeded") { <text> · </text><span class="bad">@cat.ValueOf(row.SourceKey, "ResultStatus", row.ResultStatus)</span> }
                                 · <a asp-page="/Record" asp-route-id="@row.RecordId">details</a>

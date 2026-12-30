@@ -1,0 +1,99 @@
+@page
+@model AuditSearch.Pages.Admin.SettingsModel
+@using AuditSearch.Pages.Admin
+@{
+    ViewData["Title"] = "Load settings";
+}
+<h1>Load settings</h1>
+<p class="lede">How the load asks Microsoft for records, how far it reads back, and where alerts go. Each change is checked against what the load accepts and written to the access log with the old and the new value. A change takes effect at the next run; a run under way keeps the values it started with. Retention, the first load and the time zone are on <a asp-page="/Admin/Sources">Sources and retention</a>.</p>
+<partial name="_Messages" />
+
+@foreach (var group in LoadSettings.All.GroupBy(d => d.Group))
+{
+    <h2>@group.Key</h2>
+    @if (group.Key == LoadSettings.Alerts)
+    {
+        <p class="hint">An alert is sent at the end of a run when the run failed, a source has fallen behind, or a database file or its disk is nearly full. Nothing is sent until a webhook address is saved, or the mail server, the sender and a recipient are all filled in. Both can be used together.</p>
+    }
+    <div class="tablewrap">
+    <table class="settings">
+        <thead><tr><th scope="col">Setting</th><th scope="col">Value</th><th scope="col">Default</th><th scope="col">Allowed</th><th scope="col">Last changed</th></tr></thead>
+        <tbody>
+        @foreach (var d in group)
+        {
+            var row = Model.RowOf(d);
+            var stored = row?.Value;
+            var id = "s-" + d.Name;
+            var secret = d.Kind == SettingKind.SecretUrl;
+            var set = !string.IsNullOrWhiteSpace(stored);
+            <tr>
+                <td class="what">
+                    @if (d.Kind == SettingKind.ServerOnly) { <strong>@d.Label</strong> } else { <label for="@id"><strong>@d.Label</strong></label> }
+                    <p class="hint help" id="@(id)-help"><span class="i" aria-hidden="true">i</span> @d.Help</p>
+                    @if (!d.Valid(stored) && secret)
+                    {
+                        @* Never with the value: it may be the right address but for its first letters, and works as a password. *@
+                        <p class="bad">The value stored is not a whole web address starting with https://, so nothing is posted. It is not shown here. Paste the address again, or use Remove.</p>
+                    }
+                    else if (!d.Valid(stored))
+                    {
+                        <p class="bad">The value stored, "@stored", is not one the load takes as written, so the load may use a value of its own in its place. Save a value that is allowed.</p>
+                    }
+                </td>
+                <td>
+                    @if (d.Kind == SettingKind.ServerOnly)
+                    {
+                        <span class="state" id="@id">@(SettingsModel.SignInState(stored, Model.Rows))</span>
+                    }
+                    else
+                    {
+                    <form method="post" asp-page-handler="Save" class="setting">
+                        <input type="hidden" name="name" value="@d.Name" />
+                        @switch (d.Kind)
+                        {
+                            case SettingKind.OnOff:
+                                var on = (stored ?? d.Default).Trim() != "0";
+                                <select id="@id" name="value" aria-describedby="@(id)-help">
+                                    <option value="1" selected="@on">On</option>
+                                    <option value="0" selected="@(!on)">Off</option>
+                                </select>
+                                break;
+                            case SettingKind.Choice:
+                                var now = set ? stored!.Trim() : d.Default;
+                                <select id="@id" name="value" aria-describedby="@(id)-help">
+                                    @foreach (var c in d.Choices ?? [])
+                                    {
+                                        <option value="@c.Value" selected="@(string.Equals(c.Value, now, StringComparison.OrdinalIgnoreCase))">@c.Text</option>
+                                    }
+                                </select>
+                                break;
+                            case SettingKind.SecretUrl:
+                                <span class="state">@(!set ? "Not set." : d.Valid(stored) ? $"Set, at {SettingDef.HostOf(stored)}. The rest of the address is not shown." : "Set, but not to an address that can be used.")</span>
+                                <input id="@id" name="value" type="password" autocomplete="off" maxlength="@SettingDef.MaxLength" placeholder="@(set ? "Paste a new address to replace it" : "https://...")" aria-describedby="@(id)-help" />
+                                break;
+                            case SettingKind.Text:
+                                <input id="@id" name="value" value="@stored" maxlength="@SettingDef.MaxLength" class="wide" aria-describedby="@(id)-help" />
+                                break;
+                            default:
+                                <input id="@id" name="value" value="@(stored is null ? d.Display(d.Default) : d.Valid(stored) ? d.Display(stored) : stored)" maxlength="24" inputmode="@(d.Kind == SettingKind.AutoOrWhole ? "text" : "decimal")" class="number" required aria-describedby="@(id)-help" />
+                                @if (d.Unit is not null) { <span class="unit">@d.Unit</span> }
+                                break;
+                        }
+                        <button type="submit">Save</button>
+                        @if (secret && set)
+                        {
+                            <button type="submit" name="remove" value="true" class="quiet danger" formnovalidate>Remove</button>
+                        }
+                    </form>
+                    }
+                </td>
+                <td>@(d.Default.Length == 0 ? "Not set" : d.Display(d.Default))</td>
+                <td>@(d.IsNumber ? d.Range : d.Kind switch { SettingKind.OnOff => "On or Off", SettingKind.Choice => string.Join(" or ", (d.Choices ?? []).Select(c => c.Text)), SettingKind.SecretUrl => "A web address (https://)", SettingKind.ServerOnly => "Set on the job server", _ => "Text" })</td>
+                <td>@(row is null ? "Never: the default is in use" : $"{Model.Zone.Show(row.UpdatedUtc)} by {row.UpdatedBy}")</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    </div>
+}
+<p class="hint">These are rows of audit.PipelineSetting. The load keeps other rows there for its own use (what it has measured, what it has sent). A few settings that are seldom changed are not listed either, and are changed by script: docs/OPERATIONS.md names them.</p>

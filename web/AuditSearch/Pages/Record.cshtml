@@ -24,7 +24,7 @@ else
         <dt>Date (@Model.Zone.Name)</dt><dd>@Model.Zone.Show(r.CreatedUtc) <span class="muted">(@r.CreatedUtc.ToString("yyyy-MM-dd HH:mm:ss.fff") UTC)</span></dd>
         <dt>User</dt><dd>@r.UserId @(r.UserType is null ? "" : $"({Model.Cat.ValueOf(r.SourceKey, "UserType", r.UserType)})")</dd>
         @foreach (var (label, value, cls) in new (string, string?, string)[] {
-            ("Item", r.ItemName, ""), ("Site, workspace or environment", r.Location, ""), ("ObjectId", r.ObjectId, "wrap"),
+            ("Item", r.ItemName, ""), ("Site, workspace or environment", Model.Address is null ? r.Location : $"{Model.Address} ({r.Location})", ""), ("ObjectId", r.ObjectId, "wrap"),
             ("IP address", r.ClientIp, ""), ("Outcome", r.ResultStatus is null ? null : Model.Cat.ValueOf(r.SourceKey, "ResultStatus", r.ResultStatus), "") })
         {
             if (!string.IsNullOrWhiteSpace(value)) { <dt>@label</dt><dd class="@cls">@value</dd> }
