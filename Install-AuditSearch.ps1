@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Safe to run again at any time: it creates what is missing, upgrades what is there, and keeps every setting it is
-    not given. Run it once before the first load, and again after copying in a newer version.
+    not given, but for how statistics are refreshed (Get-StatisticsRefreshPlan says why). Run it once before the first load, and again after copying in a newer version.
 
       1. Creates the database when it does not exist (SIMPLE recovery: the bulk loads are minimally logged, and the
          data can be loaded again from Purview for as long as Purview keeps it).
@@ -210,6 +210,55 @@ function Enable-RowVersioning {
         }
     }
     finally { $probe.Dispose() }
+}
+
+function Get-StatisticsRefreshPlan {
+    <#
+        What to change in how this database refreshes its statistics, and the words for it. In the background, a
+        merge or a search does not wait for a refresh, which on hundreds of millions of rows can take minutes. But
+        a background refresh that is ready to write waits for whatever holds the statistics, and everything that
+        needs them then waits behind it. Index maintenance (ALTER INDEX ... REORGANIZE) holds them for as long as
+        it works on the index, so a purge, a merge and every search stood still for hours. SQL Server 2022 and
+        later can have the refresh wait at low priority, where nothing queues behind it; before that, the refresh
+        is left to the query that needs it: slower now and then, and never stuck.
+
+        Background: AUTO_UPDATE_STATISTICS_ASYNC. LowPriority: ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY, 0 or 1, or
+        -1 where SQL Server has no such setting. Sql is in the order to run it: low priority first, so that the
+        background refresh is never turned on without it. Pure, for the tests.
+    #>
+    param([Parameter(Mandatory)][bool] $Background, [Parameter(Mandatory)][int] $LowPriority)
+    if ($LowPriority -lt 0) {
+        return [pscustomobject]@{
+            Sql  = [string[]] @(if ($Background) { 'ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS_ASYNC OFF;' })
+            Text = 'Statistics are refreshed by the query that needs them, no longer in the background: before SQL Server 2022, a background refresh waiting for index maintenance holds up the purge, the merge and every search until the maintenance ends.'
+        }
+    }
+    return [pscustomobject]@{
+        Sql  = [string[]] @(if ($LowPriority -eq 0) { 'ALTER DATABASE SCOPED CONFIGURATION SET ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY = ON;' }
+                            if (-not $Background) { 'ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS_ASYNC ON;' })
+        Text = 'Statistics are refreshed in the background, at low priority: a merge or a search does not wait for a refresh, and a refresh waiting for index maintenance holds nothing up.'
+    }
+}
+
+function Set-StatisticsRefresh {
+    <# Puts the plan above into the database, and says so only where something changed. Never a reason to fail an install. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    $now = [string] (Invoke-InstallSql -Scalar -Sql @'
+SELECT CONCAT((SELECT CAST(is_auto_update_stats_async_on AS INT) FROM sys.databases WHERE database_id = DB_ID()), N'|',
+              ISNULL((SELECT CAST(value AS INT) FROM sys.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY'), -1));
+'@)
+    $background, $low = $now.Split('|') | ForEach-Object { [int] $_ }
+    $plan = Get-StatisticsRefreshPlan -Background ($background -eq 1) -LowPriority $low
+    if ($plan.Sql.Count -eq 0 -or -not $PSCmdlet.ShouldProcess($Database, "Change how statistics are refreshed ($($plan.Sql -join ' '))")) { return }
+    try {
+        foreach ($sql in $plan.Sql) { Invoke-InstallSql -Sql $sql -TimeoutSeconds 60 }
+        Write-Step $plan.Text
+    }
+    catch {
+        $why = if ($background -eq 1) { 'Until it is, index maintenance on this database can hold up a purge, a merge and searches.' } else { 'Not needed to run: a merge or a search now and then waits for a refresh.' }
+        Write-Step "How statistics are refreshed could not be changed ($($_.Exception.GetBaseException().Message)). $why A database owner can run: USE $(ConvertTo-SqlName $Database); $($plan.Sql -join ' ')"
+    }
 }
 
 function Get-DatabaseMaxDop {
@@ -495,17 +544,7 @@ function Invoke-Main {
             }
         }
 
-        # A statistics refresh on a table of hundreds of millions of rows can take minutes; done in the background,
-        # the merge or search that set it off does not wait for it.
-        if ([int] (Invoke-InstallSql -Scalar -Sql 'SELECT CAST(is_auto_update_stats_async_on AS INT) FROM sys.databases WHERE database_id = DB_ID()') -eq 0) {
-            if ($PSCmdlet.ShouldProcess($Database, 'Refresh statistics in the background (AUTO_UPDATE_STATISTICS_ASYNC ON)')) {
-                try {
-                    Invoke-InstallSql -Sql 'ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS_ASYNC ON;' -TimeoutSeconds 60
-                    Write-Step 'Statistics are now refreshed in the background, so a merge or a search does not wait for a refresh.'
-                }
-                catch { Write-Step "Statistics could not be set to refresh in the background ($($_.Exception.GetBaseException().Message)). Not needed to run; a database owner can run: ALTER DATABASE $(ConvertTo-SqlName $Database) SET AUTO_UPDATE_STATISTICS_ASYNC ON;" }
-            }
-        }
+        Set-StatisticsRefresh
 
         $byDay = [int] (Invoke-InstallSql -Scalar -Sql "SELECT COUNT(*) FROM sys.indexes AS i JOIN sys.data_spaces AS d ON d.data_space_id = i.data_space_id WHERE i.object_id = OBJECT_ID(N'audit.AuditRecord') AND i.index_id = 1 AND d.name = N'psAuditDay'")
         if ($PartitionByDay) {

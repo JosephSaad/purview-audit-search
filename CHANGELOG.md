@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.1 - 2026-12-31
+
+Index maintenance on the database no longer stops a purge, a merge and every search.
+
+**Install over 1.2.0:** the database installer only, `./Install-AuditSearch.ps1 -SqlServer <server>`, between runs, with no index maintenance running on the database. On SQL Server 2017 and 2019, replace every other copy of `Install-AuditSearch.ps1` too, as on the job server: the one of 1.2.0 sets the old way again. The site and the load's scripts are those of 1.2.0 but for the version of the site's file, so nothing has to be copied to the web servers. Over an older release, install as 1.2.0 says below, with this release's files.
+
+### Fixed
+
+- **A purge stood still for hours, and searches with it, while `ALTER INDEX ... REORGANIZE` ran on the database.** The installer had statistics refreshed in the background. Such a refresh waits for index maintenance to let go of the statistics it is about to replace, and SQL Server makes everything that needs those statistics wait behind it: each batch of a purge, a merge, a search. The installer now has the refresh wait at low priority (`ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY`), where nothing queues behind it. That needs SQL Server 2022 or later. On 2017 and 2019 it turns the background refresh off, which avoids the same stop: now and then a search or a merge waits for a refresh itself. It says which it did, and only when it changed something.
+
+### Added
+
+- **`tools/measure/Check-PurgeBlocked.sql`** says what a purge that does not move is waiting for: index maintenance, a transaction left open, or a purge that was cancelled and whose window still holds its lock; and whether index maintenance can hold this database up at all. The database role `db_owner` is enough for the oldest open change; the whole line of sessions needs a right on the server. It replaces the copy attached to 1.2.0, which listed every run that had ever ended without a word as running, did not know index maintenance, and could say "No open change found" while SQL Server's own background work was the oldest one.
+- **`Check-ServerActivity.sql` and `Check-Storage.sql`** show whether the background refresh waits at low priority.
+
+### Known limits
+
+- **Shown on made-up records, on SQL Server 2025 Developer edition.** With 1.2.0's setting, a purge of 400,000 records froze after one batch for as long as the reorganize ran, and a search timed out; with either of the new settings both went on. The setting for 2017 and 2019 was tried on that same server, not on those versions. On the installation where a purge stopped, index maintenance was seen running; that the statistics refresh was the link between the two was worked out here, not seen there.
+- **On SQL Server 2017 and 2019 a search or a merge can wait for a statistics refresh.** How long on a table of hundreds of millions of records was not measured.
+- **A transaction somebody leaves open still holds a purge up**, for as long as it is open. Nothing here ends another session.
+- **A refresh that waits at low priority gives up after some minutes** and is tried again later, so statistics can be older while long maintenance runs.
+- **With `db_owner` alone the check file can miss index maintenance**, which has no change open while it works through pages that are compact already. It says so; run it a few times, or have a database administrator run it.
+- **The installer sets this on every run.** On 2017 and 2019, an administrator who wants the background refresh back sets it again after each install.
+- The limits of 1.2.0, below, stand.
+
 ## 1.2.0 - 2026-12-30
 
 A merge of large records no longer stops itself; a purge shows its progress and can be stopped; load and alert settings have a page; the search takes several workloads and users, record types and a keyword; Teams, Exchange, Entra ID and OneDrive are built in, switched off; and a new database keeps 30 days and starts 7 days back.

@@ -714,6 +714,17 @@ Assert-That ($r.Start -eq [datetime]::new(2026, 11, 29, 22, 0, 0)) 'so does a so
 $r = Resolve-LoadRange -BaseEndUtc ([datetime]::new(2026, 12, 10, 8, 0, 0)) -NowUtc $nowX -RetentionCutoffUtc $cutX -LookbackHours 6 -BaseLoadedUtc $nowX.AddHours(-2) -MaxLoadHours 10 -NotBeforeUtc ([datetime]::new(2026, 11, 29, 22, 0, 0))
 Assert-That ($r.Start -eq [datetime]::new(2026, 12, 10, 8, 0, 0)) 'and a source whose data is past the skip point is not moved'
 
+# How the installer has statistics refreshed: in the background only where the refresh can wait at low priority.
+# In a scope of its own: the installer has functions of the same names as the loader's.
+$plan = & { . (Join-Path $root 'Install-AuditSearch.ps1') -SqlServer none -Database none
+            @{ Was120 = Get-StatisticsRefreshPlan -Background $true -LowPriority 0; New = Get-StatisticsRefreshPlan -Background $false -LowPriority 0
+               Old = Get-StatisticsRefreshPlan -Background $true -LowPriority -1; OldRight = Get-StatisticsRefreshPlan -Background $false -LowPriority -1
+               Right = Get-StatisticsRefreshPlan -Background $true -LowPriority 1 } }
+Assert-That ($plan.Was120.Sql.Count -eq 1 -and $plan.Was120.Sql[0] -match 'WAIT_AT_LOW_PRIORITY = ON' -and $plan.Was120.Text -match 'low priority') 'a database refreshed in the background, as 1.2.0 left it, gets the low priority'
+Assert-That ($plan.New.Sql.Count -eq 2 -and $plan.New.Sql[0] -match 'WAIT_AT_LOW_PRIORITY = ON' -and $plan.New.Sql[1] -match 'STATISTICS_ASYNC ON') 'one that is not gets the low priority first, then the background'
+Assert-That ($plan.Old.Sql.Count -eq 1 -and $plan.Old.Sql[0] -match 'STATISTICS_ASYNC OFF' -and $plan.Old.Text -match 'before SQL Server 2022') 'where SQL Server has no low priority, the background refresh is turned off'
+Assert-That ($plan.OldRight.Sql.Count -eq 0 -and $plan.Right.Sql.Count -eq 0) 'and a database that is right already is left alone'
+
 # How many cores a query in the database may use.
 $t = Format-MaxDop -Database 0 -Server 1 -Cpus 16
 Assert-That ($t -match 'use 1 of the server''s 16' -and $t -match 'one core' -and $t -match '-DatabaseMaxDop') "a server at MAXDOP 1 says one core and names the fix ($t)"

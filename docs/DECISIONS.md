@@ -146,6 +146,12 @@ the last.
 | 10 | **Alerts store no password.** Mail goes without a sign-in, or as the job's own account to one server that the job server's administrator names; the site cannot name it. | Nothing here stores a password: the load signs in with a certificate, the site with Windows. If the site could name the server, whoever administers it could have the job's account sign in to a server of their own. |
 | 11 | **A shorter retention is confirmed, with the number of records it deletes**, in the site, the installer and the source tool. | The deletion is for good. |
 
+## Decided in 1.2.1 (2026-12-31)
+
+| # | Decision | Why |
+|---|---|---|
+| 1 | **Statistics are refreshed in the background only where the refresh can wait at low priority** (SQL Server 2022 and later). Before that the query that needs a refresh does it. | A purge stood still for hours beside index maintenance on one installation. Reproduced here: a background refresh waited for the maintenance, and every purge batch and search behind the refresh. A wait now and then is better than a stop. The installer sets it on every run, also where someone had set it otherwise: it cannot tell its own earlier setting from theirs. |
+
 ### Looked into, not built: the Management Activity API
 
 Read from Microsoft's documentation only. Nothing was tried against a tenant.

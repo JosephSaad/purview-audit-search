@@ -267,6 +267,7 @@ release with `.txt` added, for a server that takes no other kind of file.
 | `Check-IndexUse.sql` | How often each index of the record table is read and written |
 | `Check-SiteUse.sql` | Who uses the site, and for what |
 | `Check-ServerActivity.sql` | What the server is busy with. Results 1 to 7 need a right on the server; without it each says so, result 8 reads SQL Server Agent's history in msdb, and results 9 to 11 answer from the database alone |
+| `Check-PurgeBlocked.sql` | What a purge that does not move is waiting for. The database role `db_owner` is enough for the oldest open change, which mostly names it; the whole line of sessions needs a right on the server |
 | `Set-RecordsPerSearch.sql` | Changes the size of a search (the one file here that writes) |
 | `Measure-JobServer.ps1` | The job server while a load runs: processor, memory, disk and network, sampled, and the load's own process |
 | `Measure-LoadLog.ps1` | A load's log read into figures: time per search, per merge step, rounds merged |
@@ -293,6 +294,23 @@ core it cannot happen. The value to put back is kept in `audit.PipelineSetting` 
 merge runs, so a run that is killed meanwhile has it put back by the next. If the load's account may not change
 the setting, the log says so and the merge is repeated as it was; then set it by hand
 (`ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 1;`), run the pipeline, and set it back when the load is merged.
+
+**A purge that does not move, or searches that hang while a purge or a merge stands still.** Admin > Health shows the
+purge running and its "Last batch" time stays the same. Something holds what it needs: run
+`tools/measure/Check-PurgeBlocked.sql`, and run it again a few seconds later. Three causes are known:
+
+- *A transaction left open*, most often in a query window. Commit or roll back there.
+- *Index maintenance* (`ALTER INDEX ... REORGANIZE`, often a nightly job of the database administrators) on a database
+  last installed before 1.2.1. A statistics refresh waited in the background for the maintenance to let go, and every
+  batch, merge and search queued behind the refresh. Stop the maintenance (it keeps what it has done), then run
+  `Install-AuditSearch.ps1` of 1.2.1 or later. On SQL Server 2022 and later it has the refresh wait at low priority,
+  where nothing queues behind it. Before that it turns the background refresh off
+  (`AUTO_UPDATE_STATISTICS_ASYNC`), so now and then a search or a merge waits for a refresh itself.
+- *A purge cancelled in a query window.* The window still holds the purge's lock, so the purge reads as running, and it
+  will not go on. Close the window; the next purge carries on from there.
+
+In the first two the purge goes on by itself; it need not be started again. "Stop after this batch" is read between
+batches, so it does nothing until the purge moves.
 
 **"Searching these hours again as two halves" in the log.** A search downloaded far fewer records than Purview
 said it had found, so its hours are searched again as two smaller searches; the records already downloaded are
