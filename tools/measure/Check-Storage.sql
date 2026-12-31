@@ -16,7 +16,8 @@
 /* 1. Settings. */
 SELECT d.name AS DatabaseName, d.recovery_model_desc AS RecoveryModel, d.is_read_committed_snapshot_on AS RowVersioningOn,
        d.compatibility_level AS CompatibilityLevel, d.is_auto_create_stats_on AS AutoCreateStats, d.is_auto_update_stats_on AS AutoUpdateStats,
-       d.is_auto_update_stats_async_on AS AutoUpdateStatsAsync, d.delayed_durability_desc AS DelayedDurability,
+       d.is_auto_update_stats_async_on AS AutoUpdateStatsAsync,
+       (SELECT CAST(value AS INT) FROM sys.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY') AS AsyncAtLowPriority, d.delayed_durability_desc AS DelayedDurability,
        (SELECT CAST(value AS INT) FROM sys.database_scoped_configurations WHERE name = N'MAXDOP') AS DatabaseMaxDop,
        (SELECT CAST(value_in_use AS INT) FROM sys.configurations WHERE name = N'max degree of parallelism') AS ServerMaxDop
 FROM sys.databases AS d

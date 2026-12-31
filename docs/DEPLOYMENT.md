@@ -286,7 +286,9 @@ folder:
 Then enable the task again.
 
 - **No setting is needed, and none is changed.** An existing database keeps its retention, its first load and its
-  partitioning. New sources, exclusion rules and storage choices arrive switched off.
+  partitioning. New sources, exclusion rules and storage choices arrive switched off. One exception, since 1.2.1:
+  every run of the database installer sets how statistics are refreshed, so that index maintenance cannot hold up a
+  purge ([OPERATIONS.md](OPERATIONS.md), "A purge that does not move").
 - **The database installer stops at once if a load is running**; run it again when the load has finished.
 - **The job server's update refuses while a run is in progress.** Run it in an elevated window, so that it can see the
   scheduled task. It takes the database from `-SqlServer` and `-Database`, else from the installed

@@ -93,6 +93,7 @@ a tenant with hundreds of millions of records is loaded over days without one un
 Version 1.1.1 has been installed on one computer, loading a small tenant with delegated sign-in, with the site on
 IIS. The engine, the site's rules and the installers' decisions are tested, and CI installs the database on SQL
 Server Express and the site on IIS on every push. One installation's first load, 237 million records held, was
-measured for 1.1.17. Nothing in 1.2.0 has run against a live tenant or at that size. [CHANGELOG.md](CHANGELOG.md)
+measured for 1.1.17. What 1.2.0 added had not run against a live tenant or at that size when it was
+released, and 1.2.1 was tried on made-up records only. [CHANGELOG.md](CHANGELOG.md)
 lists what was checked and what was not, under "Known limits".
 Read it before the first install.

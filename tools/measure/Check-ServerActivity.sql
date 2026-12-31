@@ -166,6 +166,7 @@ END CATCH;
 BEGIN TRY
     SELECT d.name AS DatabaseName, d.compatibility_level AS CompatibilityLevel, d.recovery_model_desc AS RecoveryModel,
            d.is_read_committed_snapshot_on AS ReadCommittedSnapshot, d.is_auto_update_stats_async_on AS StatisticsInBackground,
+           (SELECT CAST(c.value AS INT) FROM sys.database_scoped_configurations AS c WHERE c.name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY') AS AtLowPriority,
            d.log_reuse_wait_desc AS LogWaitsFor,
            (SELECT CAST(c.value AS INT) FROM sys.database_scoped_configurations AS c WHERE c.name = N'MAXDOP') AS DatabaseMaxDop,
            CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(40)) AS Version, CAST(SERVERPROPERTY('Edition') AS NVARCHAR(80)) AS Edition

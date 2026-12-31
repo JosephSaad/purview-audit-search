@@ -830,7 +830,15 @@ UPDATE audit.Load SET DownloadedUtc = SYSUTCDATETIME() WHERE Filter = N'rounds';
     $grow = @(Invoke-TestSql -Sql "SELECT type_desc, growth / 128 AS GrowthMB, is_percent_growth FROM sys.database_files WHERE type_desc IN (N'ROWS', N'LOG')")
     if ($existed) { Write-Host 'SKIP  the growth step of a new database: this one was made before the test' }
     else { Check (@($grow | Where-Object { ($_.type_desc -eq 'ROWS' -and $_.GrowthMB -eq 1024) -or ($_.type_desc -eq 'LOG' -and $_.GrowthMB -eq 512) }).Count -eq $grow.Count) 'a database the installer creates grows 1 GB at a time (data) and 512 MB (log)' }
-    Check ([int] (Invoke-TestSql -Scalar -Sql 'SELECT CAST(is_auto_update_stats_async_on AS INT) FROM sys.databases WHERE database_id = DB_ID()') -eq 1) 'and refreshes its statistics in the background'
+    # In the background only at low priority (SQL Server 2022 and later): else index maintenance holds up a purge and every search.
+    $refresh = "SELECT CONCAT((SELECT CAST(is_auto_update_stats_async_on AS INT) FROM sys.databases WHERE database_id = DB_ID()), '/', ISNULL((SELECT CAST(value AS INT) FROM sys.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY'), -1))"
+    $lowKnown = [int] (Invoke-TestSql -Scalar -Sql "SELECT COUNT(*) FROM sys.database_scoped_configurations WHERE name = N'ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY'") -eq 1
+    $right = if ($lowKnown) { '1/1' } else { '0/-1' }
+    Check ((Invoke-TestSql -Scalar -Sql $refresh) -eq $right) "and refreshes its statistics where index maintenance cannot hold up a purge ($right)"
+    if ($lowKnown) { Invoke-TestSql -Sql 'ALTER DATABASE SCOPED CONFIGURATION SET ASYNC_STATS_UPDATE_WAIT_AT_LOW_PRIORITY = OFF;' | Out-Null }
+    Invoke-TestSql -Sql 'ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS_ASYNC ON;' | Out-Null     # as 1.2.0 left it
+    $said = @(& { . (Join-Path $root 'Install-AuditSearch.ps1') @installArgs; Set-StatisticsRefresh; '--'; Set-StatisticsRefresh } 6>&1 | ForEach-Object { "$_" })
+    Check ((Invoke-TestSql -Scalar -Sql $refresh) -eq $right -and $said.Count -eq 2 -and $said[0] -match 'Statistics are refreshed' -and $said[1] -eq '--') 'a database left as 1.2.0 left it is put right by the installer, which says so once'
     $advice = & { . (Join-Path $root 'Install-AuditSearch.ps1') @installArgs
                   @((Get-FileGrowthAdvice -Name 'Data' -Type 'ROWS' -SizeMB 1048576 -GrowthMB 64 -GrowthPercent 0 -Database 'Audit'),
                     (Get-FileGrowthAdvice -Name 'Data' -Type 'ROWS' -SizeMB 648 -GrowthMB 64 -GrowthPercent 0 -Database 'Audit'),
